@@ -1,0 +1,85 @@
+package com.agent.app;
+
+import java.io.IOException;
+
+import com.agent.app.handlers.OpenaiHandler;
+import com.agent.app.router.DispatcherHandler;
+import com.agent.app.router.Router;
+import com.agent.app.services.LLMService;
+
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.ChannelPipeline;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.CharsetUtil;
+
+public class App {
+    private static final int port = 8082;
+
+    public static void main(String[] args) throws IOException {
+        
+        LLMService llmService = new LLMService();
+        Router router = new Router();
+
+        router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
+            byte[] bytes = "{\"status\":\"ok\"}".getBytes(CharsetUtil.UTF_8);
+            FullHttpResponse res = new DefaultFullHttpResponse(
+                    HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(bytes));
+            res.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON);
+            res.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+            if (HttpUtil.isKeepAlive(req)) {
+                res.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+                ctx.writeAndFlush(res);
+            } else {
+                ctx.writeAndFlush(res).addListener(ChannelFutureListener.CLOSE);
+            }
+        });
+        
+        router.addRoute(HttpMethod.POST, "/chat", new OpenaiHandler(llmService));
+
+        EventLoopGroup bossGroup = new NioEventLoopGroup(1); //for now 1thread acccepts
+        EventLoopGroup workerGroup = new NioEventLoopGroup(); //2xCpu cores default
+
+        try {
+            ServerBootstrap b = new ServerBootstrap()
+                    .group(bossGroup, workerGroup)
+                    .channel(NioServerSocketChannel.class)
+                    .childOption(ChannelOption.SO_KEEPALIVE, true)
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        protected void initChannel(SocketChannel ch) {
+                            ChannelPipeline p = ch.pipeline();
+                            p.addLast(new HttpServerCodec()); // bytes -> httpRequest
+                            p.addLast(new HttpObjectAggregator(65536)); // chunks httpRequest to FullHttpRequest
+                            p.addLast(new DispatcherHandler(router));
+                        }
+                    });
+
+            ChannelFuture f = b.bind(port).sync();
+            System.out.println("Server started on port " + port);
+            f.channel().closeFuture().sync(); //server alive, (like a while loop)
+
+        } catch (Exception e) {
+            System.out.print(e);
+        } finally {
+            workerGroup.shutdownGracefully();
+            bossGroup.shutdownGracefully();
+        }   
+    }
+}
