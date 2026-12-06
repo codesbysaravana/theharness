@@ -1,11 +1,14 @@
 package com.agent.app;
 
 import java.io.IOException;
+import java.time.ZonedDateTime;
 
 import com.agent.app.handlers.OpenaiHandler;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
 import com.agent.app.services.LLMService;
+import com.agent.app.tools.Tool;
+import com.agent.app.tools.ToolRegistry;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
@@ -34,8 +37,15 @@ public class App {
     private static final int port = 8082;
 
     public static void main(String[] args) throws IOException {
-        
-        LLMService llmService = new LLMService();
+        ToolRegistry tools = new ToolRegistry();
+        tools.register(new Tool(
+                "get_current_time",
+                "Returns the current server date and time with timezone.",
+                null,
+                argsNode -> ZonedDateTime.now().toString()
+        ));
+
+        LLMService llmService = new LLMService(tools);
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
