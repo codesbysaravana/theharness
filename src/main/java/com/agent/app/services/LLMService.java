@@ -1,6 +1,11 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.runs.RunRecord;
+import com.agent.app.runs.RunRecord.ToolCall;
+import com.agent.app.runs.RunRecord.ToolCallStatus;
+import com.agent.app.runs.RunStatus;
+import com.agent.app.runs.RunStore;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -13,12 +18,20 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 public class LLMService {
+
+    public record RunResult(String runId, String response) {}
 
     private static final URI RESPONSES_URI = URI.create("https://api.openai.com/v1/responses");
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
@@ -28,28 +41,39 @@ public class LLMService {
     private final ObjectMapper mapper;
     private final String apiKey;
     private final ToolRegistry toolRegistry;
+    private final RunStore runStore;
 
     public LLMService() {
         this(new ToolRegistry());
     }
 
     public LLMService(ToolRegistry toolRegistry) {
+        this(toolRegistry, inMemoryRunStore());
+    }
+
+    public LLMService(ToolRegistry toolRegistry, RunStore runStore) {
         this(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build(),
                 Config.getOpenAiApiKey(),
-                toolRegistry);
+                toolRegistry,
+                runStore);
     }
 
     LLMService(HttpClient httpClient, String apiKey) {
-        this(httpClient, apiKey, new ToolRegistry());
+        this(httpClient, apiKey, new ToolRegistry(), inMemoryRunStore());
     }
 
     LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry) {
+        this(httpClient, apiKey, toolRegistry, inMemoryRunStore());
+    }
+
+    LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry, RunStore runStore) {
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
         this.apiKey = apiKey;
         this.toolRegistry = toolRegistry;
+        this.runStore = runStore;
     }
 
     public CompletableFuture<String> generateAsync(String prompt) {
@@ -62,39 +86,99 @@ public class LLMService {
         }, VIRTUAL_EXECUTOR);
     }
 
+    public CompletableFuture<RunResult> startAsync(String prompt) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return start(prompt);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    public CompletableFuture<RunResult> resumeAsync(String runId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return resume(runId);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
     public String generate(String prompt) throws Exception {
+        return start(prompt).response();
+    }
+
+    public RunResult start(String prompt) throws Exception {
         if (prompt == null || prompt.isBlank()) {
             throw new IllegalArgumentException("Prompt must not be blank");
         }
 
-        String previousResponseId = null;
-        ArrayNode pendingOutputs = null;
+        RunRecord record = new RunRecord(UUID.randomUUID().toString(), prompt);
+        runStore.save(record);
+        return continueRun(record);
+    }
 
-        for (int step = 0; step < MAX_TOOL_STEPS; step++) {
-            ObjectNode body = mapper.createObjectNode();
-            body.put("model", "gpt-5-nano");
-            if (!toolRegistry.isEmpty()) {
-                body.set("tools", toolRegistry.toToolsJson(mapper));
-            }
-            if (previousResponseId == null) {
-                body.put("input", prompt);
-            } else {
-                body.put("previous_response_id", previousResponseId);
-                body.set("input", pendingOutputs);
-            }
-
-            JsonNode root = sendResponsesRequest(body);
-            ArrayNode toolOutputs = executeToolCalls(root);
-
-            if (toolOutputs.isEmpty()) {
-                return extractOutputText(root);
-            }
-
-            previousResponseId = root.path("id").asText();
-            pendingOutputs = toolOutputs;
+    public RunResult resume(String runId) throws Exception {
+        if (runId == null || runId.isBlank()) {
+            throw new IllegalArgumentException("runId must not be blank");
         }
 
-        throw new RuntimeException("Exceeded max tool call steps (" + MAX_TOOL_STEPS + ")");
+        RunRecord record = runStore.load(runId)
+                .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
+
+        if (record.status == RunStatus.COMPLETED) {
+            return new RunResult(record.runId, record.finalResponse);
+        }
+
+        return continueRun(record);
+    }
+
+    private RunResult continueRun(RunRecord record) throws Exception {
+        try {
+            while (record.step < MAX_TOOL_STEPS) {
+                ArrayNode pendingOutputs = null;
+                if (record.currentToolCalls != null && !record.currentToolCalls.isEmpty()) {
+                    pendingOutputs = executeAndCheckpointToolCalls(record);
+                }
+
+                ObjectNode body = mapper.createObjectNode();
+                body.put("model", "gpt-5-nano");
+                if (!toolRegistry.isEmpty()) {
+                    body.set("tools", toolRegistry.toToolsJson(mapper));
+                }
+                if (record.lastResponseId == null) {
+                    body.put("input", record.prompt);
+                } else {
+                    body.put("previous_response_id", record.lastResponseId);
+                    body.set("input", pendingOutputs);
+                }
+
+                JsonNode root = sendResponsesRequest(body);
+                List<ToolCall> nextCalls = extractToolCalls(root);
+
+                if (nextCalls.isEmpty()) {
+                    record.finalResponse = extractOutputText(root);
+                    record.currentToolCalls = new ArrayList<>();
+                    record.status = RunStatus.COMPLETED;
+                    runStore.save(record);
+                    return new RunResult(record.runId, record.finalResponse);
+                }
+
+                record.lastResponseId = root.path("id").asText();
+                record.currentToolCalls = nextCalls;
+                record.step++;
+                record.status = RunStatus.RUNNING;
+                runStore.save(record);
+            }
+
+            throw new RuntimeException("Exceeded max tool call steps (" + MAX_TOOL_STEPS + ")");
+        } catch (Exception e) {
+            record.status = RunStatus.FAILED;
+            runStore.save(record);
+            throw e;
+        }
     }
 
     JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
@@ -117,21 +201,58 @@ public class LLMService {
         return mapper.readTree(response.body());
     }
 
-    private ArrayNode executeToolCalls(JsonNode root) {
-        ArrayNode outputs = mapper.createArrayNode();
+    private List<ToolCall> extractToolCalls(JsonNode root) {
+        List<ToolCall> calls = new ArrayList<>();
         for (JsonNode item : root.path("output")) {
             if (!"function_call".equals(item.path("type").asText())) {
                 continue;
             }
-            String name = item.path("name").asText();
-            String callId = item.path("call_id").asText();
-            String rawArgs = item.path("arguments").asText("{}");
+            calls.add(new ToolCall(
+                    item.path("call_id").asText(),
+                    item.path("name").asText(),
+                    item.path("arguments").asText("{}"),
+                    ToolCallStatus.PENDING,
+                    null
+            ));
+        }
+        return calls;
+    }
 
-            String result = runTool(name, rawArgs);
+    private ArrayNode executeAndCheckpointToolCalls(RunRecord record) {
+        ArrayNode outputs = mapper.createArrayNode();
+        for (int i = 0; i < record.currentToolCalls.size(); i++) {
+            ToolCall call = record.currentToolCalls.get(i);
+            String result;
+
+            if (call.status() == ToolCallStatus.COMPLETED || call.status() == ToolCallStatus.FAILED) {
+                result = call.output();
+            } else {
+                ToolCall running = new ToolCall(
+                        call.callId(),
+                        call.name(),
+                        call.arguments(),
+                        ToolCallStatus.RUNNING,
+                        call.output()
+                );
+                record.currentToolCalls.set(i, running);
+                runStore.save(record);
+
+                result = runTool(call.name(), call.arguments());
+
+                ToolCall completed = new ToolCall(
+                        call.callId(),
+                        call.name(),
+                        call.arguments(),
+                        ToolCallStatus.COMPLETED,
+                        result
+                );
+                record.currentToolCalls.set(i, completed);
+                runStore.save(record);
+            }
 
             ObjectNode outputItem = mapper.createObjectNode();
             outputItem.put("type", "function_call_output");
-            outputItem.put("call_id", callId);
+            outputItem.put("call_id", call.callId());
             outputItem.put("output", result);
             outputs.add(outputItem);
         }
@@ -164,5 +285,35 @@ public class LLMService {
             }
         }
         throw new RuntimeException("No text returned by OpenAI");
+    }
+
+    private static RunStore inMemoryRunStore() {
+        Map<String, RunRecord> store = new ConcurrentHashMap<>();
+        return new RunStore() {
+            @Override
+            public void save(RunRecord record) {
+                store.put(record.runId, copyOf(record));
+            }
+
+            @Override
+            public Optional<RunRecord> load(String runId) {
+                RunRecord stored = store.get(runId);
+                return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
+            }
+
+            private RunRecord copyOf(RunRecord source) {
+                RunRecord copy = new RunRecord();
+                copy.runId = source.runId;
+                copy.status = source.status;
+                copy.step = source.step;
+                copy.lastResponseId = source.lastResponseId;
+                copy.currentToolCalls = source.currentToolCalls == null
+                        ? new ArrayList<>()
+                        : new ArrayList<>(source.currentToolCalls);
+                copy.prompt = source.prompt;
+                copy.finalResponse = source.finalResponse;
+                return copy;
+            }
+        };
     }
 }

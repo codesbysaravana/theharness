@@ -4,6 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.agent.app.runs.RunRecord;
+import com.agent.app.runs.RunRecord.ToolCallStatus;
+import com.agent.app.runs.RunStatus;
+import com.agent.app.runs.RunStore;
+import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -11,9 +16,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
@@ -109,5 +119,175 @@ class LLMServiceTest {
         assertEquals("function_call_output", capturedRequests.get(1).path("input").get(0).path("type").asText());
         assertEquals("call_1", capturedRequests.get(1).path("input").get(0).path("call_id").asText());
         assertEquals("5", capturedRequests.get(1).path("input").get(0).path("output").asText());
+    }
+
+    @Test
+    void startWritesRunningRecordBeforeToolExecutes() throws Exception {
+        Map<String, RunRecord> persisted = new HashMap<>();
+        RunStore store = testStore(persisted);
+        AtomicReference<ToolCallStatus> observedStatusDuringExecution = new AtomicReference<>();
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool(
+                "ping",
+                "Returns pong",
+                null,
+                args -> {
+                    RunRecord saved = persisted.values().iterator().next();
+                    observedStatusDuringExecution.set(saved.currentToolCalls.get(0).status());
+                    return "pong";
+                }
+        ));
+
+        LLMService service = new LLMService(null, "test-key", registry, store) {
+            int calls = 0;
+
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = service.start("ping");
+
+        assertEquals(ToolCallStatus.RUNNING, observedStatusDuringExecution.get());
+        assertEquals("done", result.response());
+        assertEquals(RunStatus.COMPLETED, persisted.get(result.runId()).status);
+    }
+
+    @Test
+    void resumeContinuesFromSavedToolBatchWithoutReexecutingCompletedTools() throws Exception {
+        Map<String, RunRecord> persisted = new HashMap<>();
+        RunStore store = testStore(persisted);
+        AtomicInteger firstToolRuns = new AtomicInteger(0);
+        AtomicInteger secondToolRuns = new AtomicInteger(0);
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("first", "First tool", null, args -> {
+            firstToolRuns.incrementAndGet();
+            return "one";
+        }));
+        registry.register(new Tool("second", "Second tool", null, args -> {
+            secondToolRuns.incrementAndGet();
+            return "two";
+        }));
+
+        // Simulate a process that crashed after "first" completed and before "second" ran
+        RunRecord crashed = new RunRecord("run-123", "run two tools");
+        crashed.status = RunStatus.RUNNING;
+        crashed.step = 1;
+        crashed.lastResponseId = "resp_1";
+        crashed.currentToolCalls = List.of(
+                new RunRecord.ToolCall("call_1", "first", "{}", ToolCallStatus.COMPLETED, "one"),
+                new RunRecord.ToolCall("call_2", "second", "{}", ToolCallStatus.PENDING, null)
+        );
+        store.save(crashed);
+
+        List<ObjectNode> capturedRequests = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", registry, store) {
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                capturedRequests.add(body);
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "one and two" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult resumed = service.resume("run-123");
+
+        assertEquals("one and two", resumed.response());
+        assertEquals(0, firstToolRuns.get());
+        assertEquals(1, secondToolRuns.get());
+        assertEquals(1, capturedRequests.size());
+        assertEquals("resp_1", capturedRequests.get(0).path("previous_response_id").asText());
+        assertEquals("one", capturedRequests.get(0).path("input").get(0).path("output").asText());
+        assertEquals("two", capturedRequests.get(0).path("input").get(1).path("output").asText());
+        assertEquals(RunStatus.COMPLETED, persisted.get("run-123").status);
+    }
+
+    @Test
+    void resumeCompletedRunReturnsStoredResponseWithoutCallingOpenAi() throws Exception {
+        Map<String, RunRecord> persisted = new HashMap<>();
+        RunStore store = testStore(persisted);
+
+        RunRecord done = new RunRecord("run-done", "hello");
+        done.status = RunStatus.COMPLETED;
+        done.finalResponse = "cached answer";
+        store.save(done);
+
+        AtomicInteger openAiCalls = new AtomicInteger(0);
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store) {
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) {
+                openAiCalls.incrementAndGet();
+                throw new AssertionError("Should not call OpenAI for completed run");
+            }
+        };
+
+        RunResult result = service.resume("run-done");
+
+        assertEquals("run-done", result.runId());
+        assertEquals("cached answer", result.response());
+        assertEquals(0, openAiCalls.get());
+    }
+
+    private RunStore testStore(Map<String, RunRecord> backing) {
+        return new RunStore() {
+            @Override
+            public void save(RunRecord record) {
+                RunRecord copy = new RunRecord();
+                copy.runId = record.runId;
+                copy.status = record.status;
+                copy.step = record.step;
+                copy.lastResponseId = record.lastResponseId;
+                copy.currentToolCalls = record.currentToolCalls == null
+                        ? new ArrayList<>()
+                        : new ArrayList<>(record.currentToolCalls);
+                copy.prompt = record.prompt;
+                copy.finalResponse = record.finalResponse;
+                backing.put(record.runId, copy);
+            }
+
+            @Override
+            public Optional<RunRecord> load(String runId) {
+                RunRecord stored = backing.get(runId);
+                if (stored == null) {
+                    return Optional.empty();
+                }
+                RunRecord copy = new RunRecord();
+                copy.runId = stored.runId;
+                copy.status = stored.status;
+                copy.step = stored.step;
+                copy.lastResponseId = stored.lastResponseId;
+                copy.currentToolCalls = new ArrayList<>(stored.currentToolCalls);
+                copy.prompt = stored.prompt;
+                copy.finalResponse = stored.finalResponse;
+                return Optional.of(copy);
+            }
+        };
     }
 }
