@@ -255,6 +255,77 @@ class LLMServiceTest {
         assertEquals(0, openAiCalls.get());
     }
 
+    @Test
+    void resumeWithoutRetryFlagRefusesToRerunInterruptedTool() {
+        Map<String, RunRecord> persisted = new HashMap<>();
+        RunStore store = testStore(persisted);
+        AtomicInteger toolRuns = new AtomicInteger(0);
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("charge", "Charges card", null, args -> {
+            toolRuns.incrementAndGet();
+            return "charged";
+        }));
+
+        RunRecord interrupted = new RunRecord("run-interrupted", "charge user");
+        interrupted.status = RunStatus.RUNNING;
+        interrupted.step = 1;
+        interrupted.lastResponseId = "resp_1";
+        interrupted.currentToolCalls = List.of(
+                new RunRecord.ToolCall("call_1", "charge", "{}", ToolCallStatus.RUNNING, null)
+        );
+        store.save(interrupted);
+
+        LLMService service = new LLMService(null, "test-key", registry, store);
+
+        assertThrows(IllegalStateException.class, () -> service.resume("run-interrupted"));
+        assertEquals(0, toolRuns.get());
+        assertEquals(RunStatus.FAILED, persisted.get("run-interrupted").status);
+        assertEquals(ToolCallStatus.RUNNING, persisted.get("run-interrupted").currentToolCalls.get(0).status());
+    }
+
+    @Test
+    void resumeWithRetryFlagRerunsInterruptedToolAndCompletes() throws Exception {
+        Map<String, RunRecord> persisted = new HashMap<>();
+        RunStore store = testStore(persisted);
+        AtomicInteger toolRuns = new AtomicInteger(0);
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("charge", "Charges card", null, args -> {
+            toolRuns.incrementAndGet();
+            return "charged";
+        }));
+
+        RunRecord interrupted = new RunRecord("run-retry", "charge user");
+        interrupted.status = RunStatus.RUNNING;
+        interrupted.step = 1;
+        interrupted.lastResponseId = "resp_1";
+        interrupted.currentToolCalls = List.of(
+                new RunRecord.ToolCall("call_1", "charge", "{}", ToolCallStatus.RUNNING, null)
+        );
+        store.save(interrupted);
+
+        LLMService service = new LLMService(null, "test-key", registry, store) {
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "completed after retry" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = service.resume("run-retry", true);
+
+        assertEquals(1, toolRuns.get());
+        assertEquals("completed after retry", result.response());
+        assertEquals(RunStatus.COMPLETED, persisted.get("run-retry").status);
+    }
+
     private RunStore testStore(Map<String, RunRecord> backing) {
         return new RunStore() {
             @Override

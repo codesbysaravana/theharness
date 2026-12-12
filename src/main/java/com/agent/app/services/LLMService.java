@@ -97,9 +97,13 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId) {
+        return resumeAsync(runId, false);
+    }
+
+    public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return resume(runId);
+                return resume(runId, retryRunning);
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
@@ -117,10 +121,14 @@ public class LLMService {
 
         RunRecord record = new RunRecord(UUID.randomUUID().toString(), prompt);
         runStore.save(record);
-        return continueRun(record);
+        return continueRun(record, false);
     }
 
     public RunResult resume(String runId) throws Exception {
+        return resume(runId, false);
+    }
+
+    public RunResult resume(String runId, boolean retryRunning) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
@@ -132,15 +140,15 @@ public class LLMService {
             return new RunResult(record.runId, record.finalResponse);
         }
 
-        return continueRun(record);
+        return continueRun(record, retryRunning);
     }
 
-    private RunResult continueRun(RunRecord record) throws Exception {
+    private RunResult continueRun(RunRecord record, boolean retryRunning) throws Exception {
         try {
             while (record.step < MAX_TOOL_STEPS) {
                 ArrayNode pendingOutputs = null;
                 if (record.currentToolCalls != null && !record.currentToolCalls.isEmpty()) {
-                    pendingOutputs = executeAndCheckpointToolCalls(record);
+                    pendingOutputs = executeAndCheckpointToolCalls(record, retryRunning);
                 }
 
                 ObjectNode body = mapper.createObjectNode();
@@ -218,7 +226,7 @@ public class LLMService {
         return calls;
     }
 
-    private ArrayNode executeAndCheckpointToolCalls(RunRecord record) {
+    private ArrayNode executeAndCheckpointToolCalls(RunRecord record, boolean retryRunning) {
         ArrayNode outputs = mapper.createArrayNode();
         for (int i = 0; i < record.currentToolCalls.size(); i++) {
             ToolCall call = record.currentToolCalls.get(i);
@@ -227,6 +235,13 @@ public class LLMService {
             if (call.status() == ToolCallStatus.COMPLETED || call.status() == ToolCallStatus.FAILED) {
                 result = call.output();
             } else {
+                if (call.status() == ToolCallStatus.RUNNING && !retryRunning) {
+                    throw new IllegalStateException(
+                            "Tool call '" + call.name() + "' (" + call.callId()
+                                    + ") was interrupted while RUNNING; resume with retryRunning=true to re-execute"
+                    );
+                }
+
                 ToolCall running = new ToolCall(
                         call.callId(),
                         call.name(),
