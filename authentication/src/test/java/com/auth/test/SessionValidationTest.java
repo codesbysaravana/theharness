@@ -17,6 +17,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 import com.auth.domain.Session;
+import com.auth.dto.AuthResponse;
+import com.auth.dto.LoginRequest;
 import com.auth.handler.AuthHandler;
 import com.auth.infrastructure.redis.repository.RedisSessionRepository;
 import com.auth.service.AuthService;
@@ -34,6 +36,8 @@ import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.cookie.ClientCookieDecoder;
+import io.netty.handler.codec.http.cookie.Cookie;
 import io.netty.util.CharsetUtil;
 
 class SessionValidationTest {
@@ -173,6 +177,88 @@ class SessionValidationTest {
         } finally {
             res.release();
         }
+    }
+
+    @Test
+    void loginSetsHttpOnlyRefreshCookieRefreshRotatesAndLogoutClearsCookie() {
+        StringBuilder loggedOutRt = new StringBuilder();
+        AuthService authService = new AuthService(null, new InMemoryRedisSessionRepository(), null, jwtService) {
+            @Override
+            public CompletableFuture<AuthResponse> login(LoginRequest req) {
+                return CompletableFuture.completedFuture(new AuthResponse("at-1", "sid1.secret1", 3600));
+            }
+
+            @Override
+            public CompletableFuture<AuthResponse> refreshTokens(String presentedRt) {
+                assertEquals("sid1.secret1", presentedRt);
+                return CompletableFuture.completedFuture(new AuthResponse("at-2", "sid1.secret2", 3600));
+            }
+
+            @Override
+            public CompletableFuture<Void> logoutByRefreshToken(String refreshToken) {
+                loggedOutRt.append(refreshToken);
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+
+        FullHttpResponse loginRes = dispatch(
+                authService, HttpMethod.POST, "/login", null, "{\"email\":\"a@b.com\",\"password\":\"pw\"}");
+        try {
+            assertEquals(HttpResponseStatus.OK, loginRes.status());
+            JsonObject body = JsonParser.parseString(loginRes.content().toString(CharsetUtil.UTF_8)).getAsJsonObject();
+            assertEquals("at-1", body.get("token").getAsString());
+            assertFalse(body.has("refreshToken"));
+
+            String setCookie = loginRes.headers().get(HttpHeaderNames.SET_COOKIE);
+            Cookie cookie = ClientCookieDecoder.STRICT.decode(setCookie);
+            assertEquals("rt", cookie.name());
+            assertEquals("sid1.secret1", cookie.value());
+            assertTrue(cookie.isHttpOnly());
+            assertEquals("/", cookie.path());
+        } finally {
+            loginRes.release();
+        }
+
+        FullHttpResponse refreshRes = dispatchWithCookie(authService, HttpMethod.POST, "/refresh", "rt=sid1.secret1");
+        try {
+            assertEquals(HttpResponseStatus.OK, refreshRes.status());
+            JsonObject body = JsonParser.parseString(refreshRes.content().toString(CharsetUtil.UTF_8)).getAsJsonObject();
+            assertEquals("at-2", body.get("token").getAsString());
+            assertFalse(body.has("refreshToken"));
+
+            Cookie rotated = ClientCookieDecoder.STRICT.decode(refreshRes.headers().get(HttpHeaderNames.SET_COOKIE));
+            assertEquals("sid1.secret2", rotated.value());
+            assertTrue(rotated.isHttpOnly());
+        } finally {
+            refreshRes.release();
+        }
+
+        FullHttpResponse logoutRes = dispatchWithCookie(authService, HttpMethod.POST, "/logout", "rt=sid1.secret2");
+        try {
+            assertEquals(HttpResponseStatus.OK, logoutRes.status());
+            assertEquals("sid1.secret2", loggedOutRt.toString());
+            Cookie cleared = ClientCookieDecoder.STRICT.decode(logoutRes.headers().get(HttpHeaderNames.SET_COOKIE));
+            assertEquals(0, cleared.maxAge());
+            assertTrue(cleared.isHttpOnly());
+        } finally {
+            logoutRes.release();
+        }
+    }
+
+    private FullHttpResponse dispatchWithCookie(
+            AuthService authService,
+            HttpMethod method,
+            String path,
+            String cookieHeader
+    ) {
+        EmbeddedChannel channel = new EmbeddedChannel(new AuthHandler(authService));
+        FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, path);
+        if (cookieHeader != null) {
+            req.headers().set(HttpHeaderNames.COOKIE, cookieHeader);
+        }
+        channel.writeInbound(req);
+        channel.runPendingTasks();
+        return channel.readOutbound();
     }
 
     private FullHttpResponse dispatch(

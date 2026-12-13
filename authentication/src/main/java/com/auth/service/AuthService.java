@@ -251,13 +251,24 @@ public class AuthService {
         });
     }
 
-     public CompletableFuture<Void> logout(String token) {
+    public CompletableFuture<Void> logout(String token) {
         Claims claims = jwtService.parseToken(token);
         String sid = claims.get("sid", String.class);
         if (sid == null || sid.isBlank()) {
             return CompletableFuture.completedFuture(null);
         }
         return sessionRepository.deleteSession(sid);
+    }
+
+    public CompletableFuture<Void> logoutByRefreshToken(String refreshToken) {
+        if (refreshToken == null || refreshToken.isBlank()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        int dotIndex = refreshToken.indexOf('.');
+        if (dotIndex <= 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return sessionRepository.deleteSession(refreshToken.substring(0, dotIndex));
     }
 
     public CompletableFuture<Void> revokeAll(UUID userId) {

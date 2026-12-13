@@ -1,9 +1,12 @@
 package com.auth.handler;
 
 import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 
+import com.auth.dto.AuthResponse;
 import com.auth.dto.LoginRequest;
 import com.auth.dto.RefreshRequest;
 import com.auth.dto.SessionValidationResponse;
@@ -25,9 +28,17 @@ import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.QueryStringDecoder;
+import io.netty.handler.codec.http.cookie.Cookie;
+import io.netty.handler.codec.http.cookie.CookieHeaderNames;
+import io.netty.handler.codec.http.cookie.DefaultCookie;
+import io.netty.handler.codec.http.cookie.ServerCookieDecoder;
+import io.netty.handler.codec.http.cookie.ServerCookieEncoder;
 import io.netty.util.CharsetUtil;
 public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
     
+    private static final String REFRESH_COOKIE_NAME = "rt";
+    private static final long REFRESH_COOKIE_MAX_AGE_SECONDS = Duration.ofDays(7).toSeconds();
+
     private final AuthService authService;
 
     public AuthHandler() {
@@ -65,7 +76,7 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
                     if (error != null) {
                         handleError(ctx, error);
                     } else {
-                        sendResponse(ctx, HttpResponseStatus.CREATED, JsonUtil.toJson(authResponse));
+                        sendAuthSuccess(ctx, HttpResponseStatus.CREATED, authResponse);
                     }
                 });
 
@@ -80,22 +91,21 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
                     if (error != null) {
                         handleError(ctx, error);
                     } else {
-                        sendResponse(ctx, HttpResponseStatus.OK, JsonUtil.toJson(authResponse));
+                        sendAuthSuccess(ctx, HttpResponseStatus.OK, authResponse);
                     }
                 });
 
             } else if (path.equals("/refresh") && method.equals(HttpMethod.POST)) {
-                String body = req.content().toString(CharsetUtil.UTF_8);
-                RefreshRequest refreshReq = JsonUtil.fromJson(body, RefreshRequest.class);
-                if (refreshReq == null || refreshReq.getRefreshToken() == null || refreshReq.getRefreshToken().isBlank()) {
-                    sendResponse(ctx, HttpResponseStatus.BAD_REQUEST, "{\"error\": \"Refresh token is required\"}");
+                String refreshToken = extractRefreshToken(req);
+                if (refreshToken == null || refreshToken.isBlank()) {
+                    sendClearedCookieError(ctx, HttpResponseStatus.UNAUTHORIZED, "{\"error\": \"Refresh token is required\"}");
                     return;
                 }
-                authService.refreshTokens(refreshReq.getRefreshToken()).whenComplete((authResponse, error) -> {
+                authService.refreshTokens(refreshToken).whenComplete((authResponse, error) -> {
                     if (error != null) {
-                        handleError(ctx, error);
+                        handleRefreshError(ctx, error);
                     } else {
-                        sendResponse(ctx, HttpResponseStatus.OK, JsonUtil.toJson(authResponse));
+                        sendAuthSuccess(ctx, HttpResponseStatus.OK, authResponse);
                     }
                 });
             } else if (path.equals("/validate") && (method.equals(HttpMethod.GET) || method.equals(HttpMethod.POST))) {
@@ -132,18 +142,27 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
 
             } else if (path.equals("/logout") && method.equals(HttpMethod.POST)) {
                 String authHeader = req.headers().get(HttpHeaderNames.AUTHORIZATION);
-                if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-                    sendResponse(ctx, HttpResponseStatus.UNAUTHORIZED, "{\"error\": \"Bearer token required\"}");
-                    return;
+                String rtCookie = extractCookie(req, REFRESH_COOKIE_NAME);
+                if (authHeader != null && authHeader.startsWith("Bearer ")) {
+                    String token = authHeader.substring(7).trim();
+                    authService.logout(token).whenComplete((v, error) -> {
+                        if (error != null) {
+                            handleError(ctx, error);
+                        } else {
+                            sendClearedCookieOk(ctx, "{\"message\": \"Logged out successfully\"}");
+                        }
+                    });
+                } else if (rtCookie != null && !rtCookie.isBlank()) {
+                    authService.logoutByRefreshToken(rtCookie).whenComplete((v, error) -> {
+                        if (error != null) {
+                            handleError(ctx, error);
+                        } else {
+                            sendClearedCookieOk(ctx, "{\"message\": \"Logged out successfully\"}");
+                        }
+                    });
+                } else {
+                    sendClearedCookieError(ctx, HttpResponseStatus.UNAUTHORIZED, "{\"error\": \"Bearer token required\"}");
                 }
-                String token = authHeader.substring(7).trim();
-                authService.logout(token).whenComplete((v, error) -> {
-                    if (error != null) {
-                        handleError(ctx, error);
-                    } else {
-                        sendResponse(ctx, HttpResponseStatus.OK, "{\"message\": \"Logged out successfully\"}");
-                    }
-                });
             } else {
                 /*status = HttpResponseStatus.NOT_FOUND; //old way 
                 responseJson = "{\"error\": \"Route not found\"}"; */
@@ -166,11 +185,7 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
     }
 
     private void handleError(ChannelHandlerContext ctx, Throwable throwable) {
-        Throwable cause = throwable;
-        while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException)
-                && cause.getCause() != null) {
-            cause = cause.getCause();
-        }
+        Throwable cause = unwrap(throwable);
 
         if (cause instanceof IllegalArgumentException) {
             sendResponse(ctx, HttpResponseStatus.UNAUTHORIZED, "{\"error\": \"" + cause.getMessage() + "\"}");
@@ -208,6 +223,82 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
             }
         }
         return null;
+    }
+
+    private String extractRefreshToken(FullHttpRequest req) {
+        String cookieVal = extractCookie(req, REFRESH_COOKIE_NAME);
+        if (cookieVal != null && !cookieVal.isBlank()) {
+            return cookieVal;
+        }
+        String body = req.content().toString(CharsetUtil.UTF_8);
+        RefreshRequest refreshReq = JsonUtil.fromJson(body, RefreshRequest.class);
+        if (refreshReq != null && refreshReq.getRefreshToken() != null && !refreshReq.getRefreshToken().isBlank()) {
+            return refreshReq.getRefreshToken().trim();
+        }
+        return null;
+    }
+
+    private String extractCookie(FullHttpRequest req, String name) {
+        String header = req.headers().get(HttpHeaderNames.COOKIE);
+        if (header == null || header.isBlank()) {
+            return null;
+        }
+        Set<Cookie> cookies = ServerCookieDecoder.STRICT.decode(header);
+        for (Cookie cookie : cookies) {
+            if (name.equals(cookie.name())) {
+                return cookie.value();
+            }
+        }
+        return null;
+    }
+
+    private void sendAuthSuccess(ChannelHandlerContext ctx, HttpResponseStatus status, AuthResponse authResponse) {
+        // Expose only the short-lived access token in JSON; keep refresh token strictly in HttpOnly cookie
+        AuthResponse sanitized = new AuthResponse(authResponse.getToken(), null, authResponse.getExpiresIn());
+        FullHttpResponse response = buildJsonResponse(status, JsonUtil.toJson(sanitized), null);
+        if (authResponse.getRefreshToken() != null && !authResponse.getRefreshToken().isBlank()) {
+            response.headers().add(HttpHeaderNames.SET_COOKIE, encodeRefreshCookie(authResponse.getRefreshToken(), REFRESH_COOKIE_MAX_AGE_SECONDS));
+        }
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private void sendClearedCookieOk(ChannelHandlerContext ctx, String json) {
+        FullHttpResponse response = buildJsonResponse(HttpResponseStatus.OK, json, null);
+        response.headers().add(HttpHeaderNames.SET_COOKIE, encodeRefreshCookie("", 0));
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private void sendClearedCookieError(ChannelHandlerContext ctx, HttpResponseStatus status, String json) {
+        FullHttpResponse response = buildJsonResponse(status, json, null);
+        response.headers().add(HttpHeaderNames.SET_COOKIE, encodeRefreshCookie("", 0));
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private void handleRefreshError(ChannelHandlerContext ctx, Throwable throwable) {
+        Throwable cause = unwrap(throwable);
+        if (cause instanceof IllegalArgumentException) {
+            sendClearedCookieError(ctx, HttpResponseStatus.UNAUTHORIZED, "{\"error\": \"" + cause.getMessage() + "\"}");
+            return;
+        }
+        handleError(ctx, cause);
+    }
+
+    private String encodeRefreshCookie(String value, long maxAgeSeconds) {
+        DefaultCookie cookie = new DefaultCookie(REFRESH_COOKIE_NAME, value);
+        cookie.setHttpOnly(true);
+        cookie.setPath("/");
+        cookie.setMaxAge(maxAgeSeconds);
+        cookie.setSameSite(CookieHeaderNames.SameSite.Lax);
+        return ServerCookieEncoder.STRICT.encode(cookie);
+    }
+
+    private Throwable unwrap(Throwable throwable) {
+        Throwable cause = throwable;
+        while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     private void sendValidateOk(ChannelHandlerContext ctx, SessionValidationResponse result) {

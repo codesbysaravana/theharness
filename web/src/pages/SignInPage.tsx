@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Navigate, useNavigate } from 'react-router-dom';
 import Noise from '../components/reactbits/Noise';
-import { signIn, signUp } from '../lib/auth';
+import { restoreSession, signIn, signUp, useAuth } from '../lib/auth';
 import { useDocumentTitle } from '../lib/hooks';
 
 export default function SignInPage() {
+  const auth = useAuth();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const isSignUp = mode === 'signup';
   useDocumentTitle(isSignUp ? 'Create account' : 'Sign in');
@@ -15,6 +16,16 @@ export default function SignInPage() {
   const [reveal, setReveal] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (auth.status === 'loading') {
+      void restoreSession();
+    }
+  }, [auth.status]);
+
+  if (auth.authenticated) {
+    return <Navigate to="/runs" replace />;
+  }
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useLenis } from 'lenis/react';
 import Noise from './reactbits/Noise';
-import { signOut, useAuth } from '../lib/auth';
+import { restoreSession, signOut, useAuth } from '../lib/auth';
 import { MAX_TOOL_STEPS, MODEL, SERVER } from '../lib/harness';
 
 function ScrollReset() {
@@ -24,6 +24,12 @@ export default function Shell() {
   const [healthy, setHealthy] = useState<boolean | null>(null);
 
   useEffect(() => {
+    if (auth.status === 'loading') {
+      void restoreSession();
+    }
+  }, [auth.status]);
+
+  useEffect(() => {
     let active = true;
     fetch('/api/health')
       .then((res) => {
@@ -36,6 +42,18 @@ export default function Shell() {
       active = false;
     };
   }, []);
+
+  if (auth.status === 'loading') {
+    return (
+      <div className="shell">
+        <main className="main">
+          <div className="run-loading">
+            <span className="mono">restoring session…</span>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   if (!auth.authenticated) {
     return <Navigate to="/signin" replace />;

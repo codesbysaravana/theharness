@@ -480,7 +480,7 @@ export function subscribeRun(runId: string, onUpdate: (run: Run | null) => void)
 
 import { authorizedFetch } from './auth';
 
-export { signIn, signUp, signOut, useAuth, authorizedFetch, isAuthenticated } from './auth';
+export { signIn, signUp, signOut, useAuth, restoreSession, authorizedFetch, isAuthenticated } from './auth';
 
 export interface BackendRunSummary {
   run_id: string;
