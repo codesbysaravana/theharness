@@ -3,7 +3,7 @@ import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react
 import { useLenis } from 'lenis/react';
 import Noise from './reactbits/Noise';
 import { restoreSession, signOut, useAuth } from '../lib/auth';
-import { MAX_TOOL_STEPS, MODEL, SERVER } from '../lib/harness';
+import { usePageScroll } from '../lib/motion';
 
 function ScrollReset() {
   const lenis = useLenis();
@@ -16,12 +16,11 @@ function ScrollReset() {
   return null;
 }
 
-const STACK = ['agenthandler', 'java 21', 'netty 4.2.21', MODEL, `max ${MAX_TOOL_STEPS} tool steps`, 'runs/ file store'];
-
 export default function Shell() {
   const auth = useAuth();
   const navigate = useNavigate();
   const [healthy, setHealthy] = useState<boolean | null>(null);
+  const { progress, scrolled } = usePageScroll();
 
   useEffect(() => {
     if (auth.status === 'loading') {
@@ -48,7 +47,12 @@ export default function Shell() {
       <div className="shell">
         <main className="main">
           <div className="run-loading">
-            <span className="mono">restoring session…</span>
+            <span className="loader" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+            <span>Restoring your session…</span>
           </div>
         </main>
       </div>
@@ -67,15 +71,21 @@ export default function Shell() {
   return (
     <div className="shell">
       <ScrollReset />
+
+      <div className="aurora" aria-hidden="true">
+        <div className="aurora__blob aurora__blob--a" />
+        <div className="aurora__blob aurora__blob--b" />
+        <div className="aurora__blob aurora__blob--c" />
+      </div>
       <div className="grain">
-        <Noise opacity={0.022} size={1.2} blendMode="soft-light" fps={12} />
+        <Noise opacity={0.02} size={1.2} blendMode="soft-light" fps={12} />
       </div>
 
-      <header className="topbar">
+      <header className="topbar" data-scrolled={scrolled}>
+        <span className="topbar__progress" style={{ transform: `scaleX(${progress})` }} aria-hidden="true" />
         <Link to="/runs" className="brand">
           <span className="brand__dot" />
-          <span>theharness</span>
-          <span className="brand__path">/console</span>
+          <span>Harness</span>
         </Link>
 
         <nav className="nav">
@@ -83,10 +93,6 @@ export default function Shell() {
         </nav>
 
         <div className="topbar__right">
-          <span className="health">
-            <span className="health__dot" />
-            {SERVER} {healthy === false ? 'offline' : 'ok'}
-          </span>
           <span className="admin">{auth.email ?? 'signed in'}</span>
           <button type="button" className="signout" onClick={handleSignOut}>
             Sign out
@@ -99,13 +105,13 @@ export default function Shell() {
       </main>
 
       <footer className="footer">
-        {STACK.map((item, i) => (
-          <span key={item} style={{ display: 'contents' }}>
-            <span>{item}</span>
-            {i < STACK.length - 1 ? <span className="sep">·</span> : null}
-          </span>
-        ))}
-        <span className="footer__right">live: /api/runs · sse</span>
+        <span>Every run is stored on this machine and read back from the harness.</span>
+        <span className="footer__right">
+          <span className="footer__dot" data-ok={healthy !== false} />
+          {healthy === null ? 'Checking the harness' : healthy ? 'Harness reachable' : 'Harness not reachable'}
+          <span className="footer__sep">·</span>
+          live: /api/runs · sse
+        </span>
       </footer>
     </div>
   );

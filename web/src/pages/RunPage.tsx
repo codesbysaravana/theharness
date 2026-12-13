@@ -1,22 +1,44 @@
-import { useState } from 'react';
+import { useState, type CSSProperties } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import Counter from '../components/reactbits/Counter';
+import SplitWords from '../components/SplitWords';
 import StatusMark from '../components/reactbits/StatusMark';
 import TraceTree from '../components/TraceTree';
 import { ResumeConflictError, SERVER, resumeRun } from '../lib/harness';
-import { STATUS_LABEL, STATUS_MARK, fmtClock, fmtDate, fmtDuration, shortId } from '../lib/format';
+import { STATUS_LABEL, STATUS_MARK, fmtClock, fmtCost, fmtDate, fmtDuration, fmtTokens, shortId } from '../lib/format';
 import { useDocumentTitle, useNow, useRun } from '../lib/hooks';
+import { useScrollProgress, useSpringPointer } from '../lib/motion';
 
 function RunSkeleton() {
   return (
     <div className="run">
-      <div className="run-skeleton" aria-hidden="true">
-        <div className="run-skeleton__bar" style={{ width: '34%' }} />
-        <div className="run-skeleton__bar" style={{ width: '52%', animationDelay: '120ms' }} />
-        <div className="run-skeleton__bar" style={{ width: '88%', animationDelay: '240ms' }} />
-        <div className="run-skeleton__bar" style={{ width: '72%', animationDelay: '360ms' }} />
+      <div className="glass run-head">
+        <div className="run-skeleton" aria-hidden="true">
+          <div className="run-skeleton__bar" style={{ width: '42%', height: 34 }} />
+          <div className="run-skeleton__bar" style={{ width: '62%' }} />
+          <div className="run-skeleton__bar" style={{ width: '88%' }} />
+        </div>
+        <span className="run-skeleton__label">
+          <span className="loader" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+          Loading this run…
+        </span>
       </div>
-      <span className="run-skeleton__label">loading run…</span>
+
+      <div className="glass trace">
+        <div className="trace-bar">
+          <span className="trace-label">Trace</span>
+          <span className="trace-state">reading</span>
+        </div>
+        <div className="trace-rows">
+          {Array.from({ length: 6 }, (_, index) => (
+            <div className="trace-skel" key={index} style={{ '--i': index } as CSSProperties} />
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -30,6 +52,8 @@ export default function RunPage() {
 
   const run = useRun(runId, streamKey);
   const now = useNow(1000);
+  const headRef = useSpringPointer<HTMLElement>({ spotlight: true });
+  const { ref: traceRef, progress } = useScrollProgress<HTMLElement>();
   useDocumentTitle(run ? run.title : 'Run');
 
   if (run === undefined) return <RunSkeleton />;
@@ -38,14 +62,19 @@ export default function RunPage() {
     return (
       <div className="run">
         <Link to="/runs" className="back">
-          ← runs
+          ← All runs
         </Link>
-        <div className="run-loading">
-          <span className="mono">no run with id {runId}</span>
-          <br />
-          <br />
-          <Link to="/runs" className="notfound__link">
-            ← back to runs
+        <div className="glass notfound">
+          <span className="eyebrow">Unknown id</span>
+          <div className="notfound__code display shine wipe">No run</div>
+          <p className="notfound__text">
+            <SplitWords text={`Nothing came back for ${runId ?? 'that id'}. It may belong to another account.`} delay={120} />
+          </p>
+          <Link to="/runs" className="notfound__link swap">
+            <span className="swap__box">
+              <span className="swap__a">← All runs</span>
+              <span className="swap__b">← All runs</span>
+            </span>
           </Link>
         </div>
       </div>
@@ -60,6 +89,10 @@ export default function RunPage() {
   const live = run.status === 'RUNNING' || run.status === 'IN_PROGRESS';
   const canResume = run.status === 'FAILED' || (run.status === 'RUNNING' && run.hasInterruptedTool);
   const showRetryOption = needsRetryFlag || Boolean(run.hasInterruptedTool);
+  const latencies = events
+    .filter((event) => event.kind === 'request' || event.kind === 'tool')
+    .map((event) => event.latencyMs ?? 0);
+  const peakLatency = Math.max(1, ...latencies);
 
   const handleResume = async (retryRunning: boolean) => {
     if (!runId || resuming) return;
@@ -82,57 +115,67 @@ export default function RunPage() {
   return (
     <div className="run">
       <Link to="/runs" className="back">
-        ← runs
+        ← All runs
       </Link>
 
-      <div className="run-head">
-        <h1 className="run-title">{run.title}</h1>
-        {canResume ? (
-          <div className="run-actions">
-            <button
-              type="button"
-              className="run-resume"
-              onClick={() => void handleResume(false)}
-              disabled={resuming}
-            >
-              {resuming ? 'resuming…' : 'Resume'}
-            </button>
-            {showRetryOption ? (
-              <button
-                type="button"
-                className="run-resume run-resume--retry"
-                onClick={() => void handleResume(true)}
-                disabled={resuming}
-              >
-                Retry interrupted tool
-              </button>
-            ) : null}
+      <section className="glass run-head spot" ref={headRef}>
+        <div className="run-head__main">
+          <h1 className="run-title display shine wipe">{run.title}</h1>
+
+          <div className="run-meta">
+            <span className="pill pill--status" data-status={run.status}>
+              <StatusMark status={STATUS_MARK[run.status]} size={12} strokeWidth={1.4} strike={false} />
+              <span className="run-meta__word">{STATUS_LABEL[run.status]}</span>
+            </span>
+            <span className="pill pill--mono">{fmtDuration(elapsed)}</span>
+            <span className="pill pill--mono">{run.model}</span>
+            {run.containerId ? <span className="pill pill--mono">sandbox {shortId(run.containerId)}</span> : null}
+            <span className="pill pill--mono run-meta__id">run {shortId(run.runId)}</span>
           </div>
-        ) : null}
-      </div>
+        </div>
+
+        <div className="run-head__side">
+          {canResume ? (
+            <div className="run-actions">
+              <button type="button" className="run-resume" onClick={() => void handleResume(false)} disabled={resuming}>
+                {resuming ? 'resuming…' : 'Resume'}
+              </button>
+              {showRetryOption ? (
+                <button
+                  type="button"
+                  className="run-resume run-resume--retry"
+                  onClick={() => void handleResume(true)}
+                  disabled={resuming}
+                >
+                  Retry interrupted tool
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {latencies.length > 2 ? (
+            <div
+              className="run-spark"
+              role="img"
+              aria-label={`Latency of each step in order: ${latencies.join(', ')} milliseconds`}
+            >
+              {latencies.map((ms, index) => (
+                <span
+                  className="run-spark__bar"
+                  key={index}
+                  style={{ '--h': `${Math.max(7, (ms / peakLatency) * 100)}%` } as CSSProperties}
+                />
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </section>
 
       {resumeError ? <div className="run-action-err">{resumeError}</div> : null}
 
-      <div className="run-meta">
-        <StatusMark status={STATUS_MARK[run.status]} size={12} strokeWidth={1.4} strike={false} />
-        <span className="run-meta__word">{STATUS_LABEL[run.status]}</span>
-        <span className="sep">·</span>
-        <span className="mono">{fmtDuration(elapsed)}</span>
-        <span className="sep">·</span>
-        <span className="mono">{run.model}</span>
-        {run.containerId ? (
-          <>
-            <span className="sep">·</span>
-            <span className="mono">sandbox {shortId(run.containerId)}</span>
-          </>
-        ) : null}
-        <span className="sep">·</span>
-        <span className="run-meta__id">run {run.runId}</span>
-      </div>
-
-      <section className="request">
+      <section className="glass request">
         <div className="request__head">
-          <span className="trace-label">[ request ]</span>
+          <span className="request__label">What was asked</span>
           <span className="request__wire">
             POST {SERVER}/chat · {fmtDate(run.startedAt)} {fmtClock(run.startedAt)} · runs/{shortId(run.runId)}.json
           </span>
@@ -140,9 +183,9 @@ export default function RunPage() {
         <p className="request__text">{run.prompt}</p>
       </section>
 
-      <section className="trace">
+      <section className="glass trace" ref={traceRef}>
         <div className="trace-bar">
-          <span className="trace-label">[ trace ]</span>
+          <span className="trace-label">Trace</span>
           <span className="trace-state">
             {live ? (
               <>
@@ -161,17 +204,19 @@ export default function RunPage() {
             </span>
             <span className="metric">
               <span className="metric__k">tokens</span>
-              <Counter value={tokens} fontSize={11.5} textColor="var(--text)" tabular />
+              <span className="metric__v">{fmtTokens(tokens)}</span>
             </span>
             <span className="metric">
               <span className="metric__k">cost</span>
-              <Counter value={cost} decimals={6} prefix="$" fontSize={11.5} textColor="var(--text)" tabular />
+              <span className="metric__v">{fmtCost(cost) || '$0'}</span>
             </span>
             <span className="metric">
               <span className="metric__k">elapsed</span>
               <span className="metric__v">{fmtDuration(elapsed)}</span>
             </span>
           </div>
+
+          <span className="trace-bar__read" style={{ transform: `scaleX(${progress})` }} aria-hidden="true" />
         </div>
 
         <TraceTree events={events} response={run.finalResponse} error={run.error} live={live} />

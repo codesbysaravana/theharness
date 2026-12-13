@@ -1,0 +1,236 @@
+/* Motion: the timing and the reveals. Every animation here has a reduced-motion
+   off switch at the bottom, and nothing moves a table row after it has landed. */
+
+:root {
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0.05, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+/* --- display type --------------------------------------------------------- */
+
+.display {
+  font-size: var(--fs-display);
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  line-height: 0.98;
+  margin: 0;
+}
+
+.eyebrow {
+  font-size: var(--fs-eyebrow);
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-4);
+}
+
+/* the heading arrives with a wipe, not a fade */
+.wipe {
+  animation: wipe-in 900ms var(--ease-out) both;
+  will-change: clip-path;
+}
+
+@keyframes wipe-in {
+  from {
+    clip-path: inset(-6% 100% -18% -2%);
+    transform: translate3d(0, 7px, 0);
+  }
+  to {
+    clip-path: inset(-6% -3% -18% -2%);
+    transform: none;
+  }
+}
+
+/* --- word reveal ---------------------------------------------------------- */
+
+.split {
+  display: inline;
+}
+
+.split__w {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+  padding-bottom: 0.12em;
+  margin-bottom: -0.12em;
+  margin-right: 0.26em;
+}
+
+.split__w:last-child {
+  margin-right: 0;
+}
+
+.split__i {
+  display: inline-block;
+  transform: translate3d(0, 108%, 0);
+  opacity: 0;
+  transition:
+    transform 820ms var(--ease-out),
+    opacity 520ms linear;
+  transition-delay: calc(var(--i, 0) * 26ms + var(--split-delay, 0ms));
+}
+
+.split[data-revealed='true'] .split__i {
+  transform: none;
+  opacity: 1;
+}
+
+/* --- pointer follow ------------------------------------------------------- */
+
+.spot {
+  position: relative;
+  isolation: isolate;
+}
+
+.spot::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  opacity: var(--spot, 0);
+  transition: opacity 320ms var(--ease);
+  background: radial-gradient(260px circle at var(--sx, 50%) var(--sy, 50%), rgba(255, 255, 255, 0.07), transparent 68%);
+}
+
+.spot > * {
+  position: relative;
+  z-index: 1;
+}
+
+.magnet {
+  transform: translate3d(var(--mx, 0px), var(--my, 0px), 0);
+  will-change: transform;
+}
+
+.tilt {
+  transform: perspective(1100px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg));
+  will-change: transform;
+}
+
+/* --- rows: one entrance, then still --------------------------------------- */
+
+.stagger {
+  animation: row-in 620ms var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 20ms);
+}
+
+@keyframes row-in {
+  from {
+    opacity: 0;
+    translate: 0 9px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+/* --- button: label swap on hover ----------------------------------------- */
+
+.swap {
+  position: relative;
+  overflow: hidden;
+}
+
+.swap__box {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  line-height: 1.2;
+}
+
+.swap__a,
+.swap__b {
+  display: block;
+  transition:
+    transform 460ms var(--ease-in-out),
+    opacity 300ms linear;
+}
+
+.swap__b {
+  position: absolute;
+  inset: 0;
+  transform: translate3d(0, 168%, 0) skewY(9deg);
+  opacity: 0;
+}
+
+.swap:hover .swap__a,
+.swap:focus-visible .swap__a {
+  transform: translate3d(0, -168%, 0) skewY(-9deg);
+  opacity: 0;
+}
+
+.swap:hover .swap__b,
+.swap:focus-visible .swap__b {
+  transform: none;
+  opacity: 1;
+}
+
+/* --- loader --------------------------------------------------------------- */
+
+.loader {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 12px;
+}
+
+.loader i {
+  display: block;
+  width: 3px;
+  height: 5px;
+  border-radius: var(--pill);
+  background: var(--violet);
+  animation: loader-bar 1.1s var(--ease-in-out) infinite;
+}
+
+.loader i:nth-child(2) {
+  animation-delay: 0.12s;
+}
+
+.loader i:nth-child(3) {
+  animation-delay: 0.24s;
+}
+
+@keyframes loader-bar {
+  0%,
+  100% {
+    height: 5px;
+    opacity: 0.55;
+  }
+  50% {
+    height: 12px;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wipe,
+  .stagger,
+  .loader i {
+    animation: none !important;
+  }
+
+  .split__i {
+    transform: none;
+    opacity: 1;
+    transition: none;
+  }
+
+  .spot::after {
+    display: none;
+  }
+
+  .magnet,
+  .tilt {
+    transform: none;
+  }
+
+  .swap__a,
+  .swap__b {
+    transition: none;
+  }
+}

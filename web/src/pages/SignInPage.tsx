@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import Noise from '../components/reactbits/Noise';
+import SplitWords from '../components/SplitWords';
 import { restoreSession, signIn, signUp, useAuth } from '../lib/auth';
+import { useSpringPointer } from '../lib/motion';
 import { useDocumentTitle } from '../lib/hooks';
 
 export default function SignInPage() {
@@ -16,6 +18,7 @@ export default function SignInPage() {
   const [reveal, setReveal] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const cardRef = useSpringPointer<HTMLDivElement>({ spotlight: true });
 
   useEffect(() => {
     if (auth.status === 'loading') {
@@ -48,26 +51,36 @@ export default function SignInPage() {
 
   return (
     <div className="signin">
+      <div className="aurora" aria-hidden="true">
+        <div className="aurora__blob aurora__blob--a" />
+        <div className="aurora__blob aurora__blob--b" />
+        <div className="aurora__blob aurora__blob--c" />
+      </div>
       <div className="grain">
         <Noise opacity={0.02} size={1.1} blendMode="soft-light" fps={12} />
       </div>
 
       <div className="signin__mark">
         <span className="brand__dot" />
-        theharness /console
+        Harness
       </div>
 
-      <div className="signin__card">
+      <div className="signin__card spot" ref={cardRef}>
         <div className="signin__brand">
           <span className="brand__dot" />
-          <span>console auth</span>
+          <span>{isSignUp ? 'First time here' : 'Welcome back'}</span>
         </div>
 
-        <h1>{isSignUp ? 'Create account' : 'Sign in'}</h1>
+        <h1 className="display shine wipe">{isSignUp ? 'Create account' : 'Sign in'}</h1>
         <p className="signin__sub">
-          {isSignUp
-            ? 'Provision a new account and Redis-backed JWT session.'
-            : 'Sign in with your account to access runs and sandboxes.'}
+          <SplitWords
+            delay={120}
+            text={
+              isSignUp
+                ? 'Make an account and you are straight into the runs.'
+                : 'Sign in to see what the harness has been doing.'
+            }
+          />
         </p>
 
         <form onSubmit={submit} noValidate>
@@ -78,7 +91,7 @@ export default function SignInPage() {
               name="email"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
-              placeholder="admin@harness.local"
+              placeholder="you@example.com"
               autoComplete="username"
               spellCheck={false}
             />
@@ -112,8 +125,15 @@ export default function SignInPage() {
             </div>
           ) : null}
 
-          <button className="btn btn--primary" type="submit" disabled={busy}>
-            {busy ? (isSignUp ? 'creating account…' : 'signing in…') : isSignUp ? 'Create account' : 'Sign in'}
+          <button className="btn btn--primary swap" type="submit" disabled={busy}>
+            <span className="swap__box">
+              <span className="swap__a">
+                {busy ? (isSignUp ? 'Creating…' : 'Signing in…') : isSignUp ? 'Create account' : 'Sign in'}
+              </span>
+              <span className="swap__b">
+                {busy ? (isSignUp ? 'Creating…' : 'Signing in…') : isSignUp ? 'Create account' : 'Sign in'}
+              </span>
+            </span>
           </button>
         </form>
 
@@ -125,8 +145,8 @@ export default function SignInPage() {
         </div>
 
         <div className="signin__foot">
-          <span>POST {isSignUp ? '/auth/signup' : '/auth/login'}</span>
-          <span>jwt · redis session</span>
+          <span>{isSignUp ? 'One account is enough' : 'Kept on this machine'}</span>
+          <span>Sign out any time</span>
         </div>
       </div>
     </div>

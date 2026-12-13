@@ -62,3 +62,15 @@ export const STATUS_MARK: Record<string, 'pending' | 'running' | 'done' | 'faile
   COMPLETED: 'done',
   FAILED: 'failed'
 };
+
+export function fmtCompact(n: number): string {
+  if (!n) return '0';
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}m`;
+}
+
+export function fmtPct(ratio: number): string {
+  if (!Number.isFinite(ratio)) return '0%';
+  return `${(ratio * 100).toFixed(ratio === 1 ? 0 : 1)}%`;
+}

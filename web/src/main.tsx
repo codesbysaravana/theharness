@@ -7,6 +7,7 @@ import '@fontsource-variable/geist-mono';
 import 'lenis/dist/lenis.css';
 
 import './styles/tokens.css';
+import './styles/motion.css';
 import './styles/shell.css';
 import './styles/runs.css';
 import './styles/run.css';
