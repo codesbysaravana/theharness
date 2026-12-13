@@ -84,7 +84,13 @@ export default function Shell() {
       <header className="topbar" data-scrolled={scrolled}>
         <span className="topbar__progress" style={{ transform: `scaleX(${progress})` }} aria-hidden="true" />
         <Link to="/runs" className="brand">
-          <span className="brand__dot" />
+          <img
+            src="/brand/mark.svg"
+            alt=""
+            width={16}
+            height={16}
+            style={{ display: 'block', flex: 'none' }}
+          />
           <span>Harness</span>
         </Link>
 
