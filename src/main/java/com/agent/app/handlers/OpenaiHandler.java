@@ -1,10 +1,12 @@
 package com.agent.app.handlers;
 
 import com.agent.app.router.RouteHandler;
+import com.agent.app.runs.RunRecord;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.LLMService.RunResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
@@ -19,6 +21,7 @@ import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.CharsetUtil;
 
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -64,6 +67,23 @@ public class OpenaiHandler implements RouteHandler {
 
         boolean retryRunning = json.path("retry_running").asBoolean(false);
         completeRunAsync(ctx, keepAlive, runId, llmService.resumeAsync(runId, retryRunning));
+    }
+
+    public void listRuns(ChannelHandlerContext ctx, FullHttpRequest req) {
+        boolean keepAlive = HttpUtil.isKeepAlive(req);
+        llmService.listRunsAsync().whenComplete((runs, err) ->
+                ctx.executor().execute(() -> {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
+                    if (err != null) {
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        sendJson(ctx, mapErrorStatus(cause), errorJson(null, cause.getMessage()), keepAlive);
+                        return;
+                    }
+                    sendJson(ctx, HttpResponseStatus.OK, runsListJson(runs), keepAlive);
+                })
+        );
     }
 
     private JsonNode parseJsonBody(ChannelHandlerContext ctx, FullHttpRequest req, boolean keepAlive) {
@@ -115,6 +135,25 @@ public class OpenaiHandler implements RouteHandler {
             return mapper.writeValueAsString(node);
         } catch (Exception e) {
             return "{\"error\":\"Failed to serialize response\"}";
+        }
+    }
+
+    private String runsListJson(List<RunRecord> runs) {
+        try {
+            ObjectNode root = mapper.createObjectNode();
+            ArrayNode items = root.putArray("runs");
+            for (RunRecord run : runs) {
+                ObjectNode item = items.addObject();
+                item.put("run_id", run.runId);
+                item.put("status", run.status != null ? run.status.name() : null);
+                item.put("step", run.step);
+                if (run.containerId != null) {
+                    item.put("container_id", run.containerId);
+                }
+            }
+            return mapper.writeValueAsString(root);
+        } catch (Exception e) {
+            return "{\"error\":\"Failed to serialize runs\"}";
         }
     }
 

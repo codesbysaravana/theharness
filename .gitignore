@@ -13,8 +13,11 @@ runs/
 *.iml
 .vscode/
 .settings/
-.classpath
+.classpath     
 .project
 .DS_Store
 Thumbs.db
 *.log
+
+notes.txt
+*.txt

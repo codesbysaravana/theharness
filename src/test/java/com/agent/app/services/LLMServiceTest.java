@@ -22,7 +22,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -396,6 +399,173 @@ class LLMServiceTest {
         assertEquals(RunStatus.COMPLETED, storeAfterRestart.load(savedRunId).orElseThrow().status);
     }
 
+    @Test
+    void passesRunIdIntoToolContext() throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        AtomicReference<String> seenRunId = new AtomicReference<>();
+        registry.register(new Tool("inspect_ctx", "Captures runId", null, (ctx, args) -> {
+            seenRunId.set(ctx.runId());
+            return "ok";
+        }));
+
+        LLMService service = new LLMService(null, "test-key", registry, testStore(new HashMap<>())) {
+            int calls = 0;
+
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "inspect_ctx", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = service.start("run-ctx-99", "check context");
+
+        assertEquals("run-ctx-99", seenRunId.get());
+        assertEquals("done", result.response());
+    }
+
+    @Test
+    void persistsContainerIdAndPassesItToSubsequentStepsAndResume(@TempDir Path tempDir) throws Exception {
+        List<String> seenContainerIds = new ArrayList<>();
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("sandbox_op", "Uses container", null, (ctx, args) -> {
+            seenContainerIds.add(ctx.containerId());
+            if (ctx.containerId() == null) {
+                ctx.onContainerId().accept("cid-persisted");
+            }
+            return "ok";
+        }));
+
+        FileRunStore storeBeforeCrash = new FileRunStore(tempDir);
+        LLMService crashingService = new LLMService(null, "test-key", registry, storeBeforeCrash) {
+            int calls = 0;
+
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "sandbox_op", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                throw new RuntimeException("Crash before step 2");
+            }
+        };
+
+        assertThrows(RuntimeException.class, () -> crashingService.start("run-box", "create file"));
+        assertEquals("cid-persisted", storeBeforeCrash.load("run-box").orElseThrow().containerId);
+
+        FileRunStore storeAfterRestart = new FileRunStore(tempDir);
+        LLMService resumedService = new LLMService(null, "test-key", registry, storeAfterRestart) {
+            int calls = 0;
+
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_2",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_2", "name": "sandbox_op", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_3",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "all set" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = resumedService.resume("run-box");
+
+        assertEquals("all set", result.response());
+        assertEquals(java.util.Arrays.asList(null, "cid-persisted"), seenContainerIds);
+    }
+
+    @Test
+    void concurrentResumeOnSameRunIdRejectsSecondExecution(@TempDir Path tempDir) throws Exception {
+        FileRunStore store = new FileRunStore(tempDir);
+        AtomicInteger toolRuns = new AtomicInteger(0);
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("work", "Does work", null, args -> {
+            toolRuns.incrementAndGet();
+            return "ok";
+        }));
+
+        RunRecord pending = new RunRecord("run-concurrent", "do work");
+        pending.status = RunStatus.RUNNING;
+        pending.step = 1;
+        pending.lastResponseId = "resp_1";
+        pending.currentToolCalls = List.of(
+                new RunRecord.ToolCall("call_1", "work", "{}", ToolCallStatus.PENDING, null)
+        );
+        store.save(pending);
+
+        CountDownLatch inFlight = new CountDownLatch(1);
+        CountDownLatch allowFinish = new CountDownLatch(1);
+
+        LLMService service = new LLMService(null, "test-key", registry, store) {
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                inFlight.countDown();
+                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "finished once" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        CompletableFuture<RunResult> first = service.resumeAsync("run-concurrent");
+        assertTrue(inFlight.await(5, TimeUnit.SECONDS));
+
+        CompletionException duplicateError = assertThrows(
+                CompletionException.class,
+                () -> service.resumeAsync("run-concurrent").join()
+        );
+        assertTrue(duplicateError.getCause() instanceof IllegalStateException);
+
+        allowFinish.countDown();
+        RunResult result = first.get(5, TimeUnit.SECONDS);
+
+        assertEquals("finished once", result.response());
+        assertEquals(1, toolRuns.get());
+        assertEquals(RunStatus.COMPLETED, store.load("run-concurrent").orElseThrow().status);
+    }
+
     private RunStore testStore(Map<String, RunRecord> backing) {
         return new RunStore() {
             @Override
@@ -405,6 +575,7 @@ class LLMServiceTest {
                 copy.status = record.status;
                 copy.step = record.step;
                 copy.lastResponseId = record.lastResponseId;
+                copy.containerId = record.containerId;
                 copy.currentToolCalls = record.currentToolCalls == null
                         ? new ArrayList<>()
                         : new ArrayList<>(record.currentToolCalls);
@@ -424,6 +595,7 @@ class LLMServiceTest {
                 copy.status = stored.status;
                 copy.step = stored.step;
                 copy.lastResponseId = stored.lastResponseId;
+                copy.containerId = stored.containerId;
                 copy.currentToolCalls = new ArrayList<>(stored.currentToolCalls);
                 copy.prompt = stored.prompt;
                 copy.finalResponse = stored.finalResponse;

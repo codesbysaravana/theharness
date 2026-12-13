@@ -28,6 +28,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class LLMService {
 
@@ -114,6 +115,20 @@ public class LLMService {
         }, VIRTUAL_EXECUTOR);
     }
 
+    public CompletableFuture<List<RunRecord>> listRunsAsync() {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return listRuns();
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    public List<RunRecord> listRuns() {
+        return runStore.listAll();
+    }
+
     public String generate(String prompt) throws Exception {
         return start(prompt).response();
     }
@@ -130,9 +145,11 @@ public class LLMService {
             throw new IllegalArgumentException("Prompt must not be blank");
         }
 
-        RunRecord record = new RunRecord(runId, prompt);
-        runStore.save(record);
-        return continueRun(record, false);
+        try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+            RunRecord record = new RunRecord(runId, prompt);
+            runStore.save(record);
+            return continueRun(record, false);
+        }
     }
 
     public RunResult resume(String runId) throws Exception {
@@ -144,14 +161,16 @@ public class LLMService {
             throw new IllegalArgumentException("runId must not be blank");
         }
 
-        RunRecord record = runStore.load(runId)
-                .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
+        try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+            RunRecord record = runStore.load(runId)
+                    .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
 
-        if (record.status == RunStatus.COMPLETED) {
-            return new RunResult(record.runId, record.finalResponse);
+            if (record.status == RunStatus.COMPLETED) {
+                return new RunResult(record.runId, record.finalResponse);
+            }
+
+            return continueRun(record, retryRunning);
         }
-
-        return continueRun(record, retryRunning);
     }
 
     private RunResult continueRun(RunRecord record, boolean retryRunning) throws Exception {
@@ -263,7 +282,7 @@ public class LLMService {
                 record.currentToolCalls.set(i, running);
                 runStore.save(record);
 
-                result = runTool(call.name(), call.arguments());
+                result = runTool(record, call.name(), call.arguments());
 
                 ToolCall completed = new ToolCall(
                         call.callId(),
@@ -285,7 +304,7 @@ public class LLMService {
         return outputs;
     }
 
-    private String runTool(String name, String rawArgs) {
+    private String runTool(RunRecord record, String name, String rawArgs) {
         Tool tool = toolRegistry.get(name);
         if (tool == null) {
             return "Unknown tool: " + name;
@@ -294,7 +313,15 @@ public class LLMService {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
                     : mapper.readTree(rawArgs);
-            return tool.handler().apply(args);
+            Tool.Context context = new Tool.Context(
+                    record.runId,
+                    record.containerId,
+                    newContainerId -> {
+                        record.containerId = newContainerId;
+                        runStore.save(record);
+                    }
+            );
+            return tool.handler().apply(context, args);
         } catch (Exception e) {
             return "Tool error: " + e.getMessage();
         }
@@ -315,6 +342,7 @@ public class LLMService {
 
     private static RunStore inMemoryRunStore() {
         Map<String, RunRecord> store = new ConcurrentHashMap<>();
+        ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
         return new RunStore() {
             @Override
             public void save(RunRecord record) {
@@ -327,12 +355,31 @@ public class LLMService {
                 return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
             }
 
+            @Override
+            public List<RunRecord> listAll() {
+                List<RunRecord> all = new ArrayList<>(store.size());
+                for (RunRecord stored : store.values()) {
+                    all.add(copyOf(stored));
+                }
+                return all;
+            }
+
+            @Override
+            public RunLock acquireLock(String runId) {
+                ReentrantLock lock = locks.computeIfAbsent(runId, k -> new ReentrantLock());
+                if (!lock.tryLock()) {
+                    throw new IllegalStateException("Run is already locked: " + runId);
+                }
+                return lock::unlock;
+            }
+
             private RunRecord copyOf(RunRecord source) {
                 RunRecord copy = new RunRecord();
                 copy.runId = source.runId;
                 copy.status = source.status;
                 copy.step = source.step;
                 copy.lastResponseId = source.lastResponseId;
+                copy.containerId = source.containerId;
                 copy.currentToolCalls = source.currentToolCalls == null
                         ? new ArrayList<>()
                         : new ArrayList<>(source.currentToolCalls);

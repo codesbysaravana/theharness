@@ -24,6 +24,7 @@ public class RunRecord {
     public RunStatus status;
     public int step;
     public String lastResponseId;
+    public String containerId;
     public List<ToolCall> currentToolCalls = new ArrayList<>();
     public String prompt;
     public String finalResponse;

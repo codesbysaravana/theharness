@@ -9,6 +9,7 @@ import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
+import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 
@@ -33,6 +34,9 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.cors.CorsConfig;
+import io.netty.handler.codec.http.cors.CorsConfigBuilder;
+import io.netty.handler.codec.http.cors.CorsHandler;
 import io.netty.util.CharsetUtil;
 
 public class App {
@@ -46,6 +50,7 @@ public class App {
                 null,
                 argsNode -> ZonedDateTime.now().toString()
         ));
+        tools.register(DockerCommandTool.create());
 
         RunStore runStore = new FileRunStore();
         LLMService llmService = new LLMService(tools, runStore);
@@ -66,6 +71,7 @@ public class App {
         });
         
         OpenaiHandler chatHandler = new OpenaiHandler(llmService);
+        router.addRoute(HttpMethod.GET, "/runs", chatHandler::listRuns);
         router.addRoute(HttpMethod.POST, "/chat", chatHandler);
         router.addRoute(HttpMethod.POST, "/resume", chatHandler::resume);
 
@@ -82,6 +88,7 @@ public class App {
                             ChannelPipeline p = ch.pipeline();
                             p.addLast(new HttpServerCodec()); // bytes -> httpRequest
                             p.addLast(new HttpObjectAggregator(65536)); // chunks httpRequest to FullHttpRequest
+                            p.addLast(createCorsHandler());
                             p.addLast(new DispatcherHandler(router));
                         }
                     });
@@ -96,5 +103,13 @@ public class App {
             workerGroup.shutdownGracefully();
             bossGroup.shutdownGracefully();
         }   
+    }
+
+    public static CorsHandler createCorsHandler() {
+        CorsConfig corsConfig = CorsConfigBuilder.forAnyOrigin()
+                .allowedRequestMethods(HttpMethod.GET, HttpMethod.POST, HttpMethod.OPTIONS)
+                .allowedRequestHeaders(HttpHeaderNames.CONTENT_TYPE, HttpHeaderNames.AUTHORIZATION)
+                .build();
+        return new CorsHandler(corsConfig);
     }
 }
