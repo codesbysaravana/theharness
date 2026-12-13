@@ -1,3 +1,6 @@
-# Single-admin console: keep it out of indexes.
+# The landing page is public. The console is a single-admin surface, so its
+# routes stay out of indexes.
 User-agent: *
-Disallow: /
+Allow: /
+Disallow: /runs
+Disallow: /signin
