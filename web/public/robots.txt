@@ -1,0 +1,3 @@
+# Single-admin console: keep it out of indexes.
+User-agent: *
+Disallow: /

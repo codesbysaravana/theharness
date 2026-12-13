@@ -1,0 +1,6 @@
+# Frontend toolchain only. The Maven build never reads this folder.
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
