@@ -1,5 +1,7 @@
 package com.agent.app.handlers;
 
+import com.agent.app.auth.AuthFilter;
+import com.agent.app.auth.AuthVerifier.AuthPrincipal;
 import com.agent.app.router.RouteHandler;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.services.LLMService;
@@ -49,7 +51,9 @@ public class OpenaiHandler implements RouteHandler {
         }
 
         String runId = UUID.randomUUID().toString();
-        completeRunAsync(ctx, keepAlive, runId, llmService.startAsync(runId, prompt));
+        AuthPrincipal principal = ctx.channel().attr(AuthFilter.PRINCIPAL_ATTR).get();
+        String userId = principal != null ? principal.userId() : null;
+        completeRunAsync(ctx, keepAlive, runId, llmService.startAsync(runId, prompt, userId));
     }
 
     public void resume(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -145,6 +149,9 @@ public class OpenaiHandler implements RouteHandler {
             for (RunRecord run : runs) {
                 ObjectNode item = items.addObject();
                 item.put("run_id", run.runId);
+                if (run.userId != null) {
+                    item.put("user_id", run.userId);
+                }
                 item.put("status", run.status != null ? run.status.name() : null);
                 item.put("step", run.step);
                 if (run.containerId != null) {

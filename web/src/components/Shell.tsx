@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
-import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useLenis } from 'lenis/react';
 import Noise from './reactbits/Noise';
+import { signOut, useAuth } from '../lib/auth';
 import { MAX_TOOL_STEPS, MODEL, SERVER } from '../lib/harness';
 
 function ScrollReset() {
@@ -18,6 +19,33 @@ function ScrollReset() {
 const STACK = ['agenthandler', 'java 21', 'netty 4.2.21', MODEL, `max ${MAX_TOOL_STEPS} tool steps`, 'runs/ file store'];
 
 export default function Shell() {
+  const auth = useAuth();
+  const navigate = useNavigate();
+  const [healthy, setHealthy] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((res) => {
+        if (active) setHealthy(res.ok);
+      })
+      .catch(() => {
+        if (active) setHealthy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (!auth.authenticated) {
+    return <Navigate to="/signin" replace />;
+  }
+
+  const handleSignOut = async () => {
+    await signOut();
+    navigate('/signin', { replace: true });
+  };
+
   return (
     <div className="shell">
       <ScrollReset />
@@ -39,12 +67,12 @@ export default function Shell() {
         <div className="topbar__right">
           <span className="health">
             <span className="health__dot" />
-            {SERVER} ok
+            {SERVER} {healthy === false ? 'offline' : 'ok'}
           </span>
-          <span className="admin">admin@harness.local</span>
-          <Link to="/signin" className="signout">
+          <span className="admin">{auth.email ?? 'signed in'}</span>
+          <button type="button" className="signout" onClick={handleSignOut}>
             Sign out
-          </Link>
+          </button>
         </div>
       </header>
 

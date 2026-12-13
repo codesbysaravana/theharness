@@ -34,11 +34,17 @@ public class NeonDatabaseConnection {
             String query = uri.getQuery();
             String jdbcUrl = "jdbc:postgresql://" + uri.getHost() + ":" + port + path + (query != null ? "?" + query : "");
             hikariConfig.setJdbcUrl(jdbcUrl);
+            if ((query == null || !query.contains("sslmode="))
+                    && uri.getHost() != null
+                    && !uri.getHost().equals("localhost")
+                    && !uri.getHost().equals("127.0.0.1")) {
+                hikariConfig.addDataSourceProperty("sslmode", "require");
+            }
         } else {
             hikariConfig.setJdbcUrl(rawUri);
         }
 
-        if (rawUri != null && rawUri.contains("-pooler")) {
+        if (rawUri != null && rawUri.contains("pooler")) {
             hikariConfig.addDataSourceProperty("prepareThreshold", "0");
         }
 

@@ -83,7 +83,7 @@ class LLMServiceTest {
         List<ObjectNode> capturedRequests = new ArrayList<>();
         LLMService service = new LLMService(null, "test-key", registry) {
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 capturedRequests.add(body);
                 if (capturedRequests.size() == 1) {
                     return mapper.readTree("""
@@ -149,7 +149,7 @@ class LLMServiceTest {
             int calls = 0;
 
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 calls++;
                 if (calls == 1) {
                     return mapper.readTree("""
@@ -210,7 +210,7 @@ class LLMServiceTest {
         List<ObjectNode> capturedRequests = new ArrayList<>();
         LLMService service = new LLMService(null, "test-key", registry, store) {
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 capturedRequests.add(body);
                 return mapper.readTree("""
                         {
@@ -248,7 +248,7 @@ class LLMServiceTest {
         AtomicInteger openAiCalls = new AtomicInteger(0);
         LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store) {
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) {
+            protected JsonNode sendResponsesRequest(ObjectNode body) {
                 openAiCalls.incrementAndGet();
                 throw new AssertionError("Should not call OpenAI for completed run");
             }
@@ -313,7 +313,7 @@ class LLMServiceTest {
 
         LLMService service = new LLMService(null, "test-key", registry, store) {
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 return mapper.readTree("""
                         {
                           "id": "resp_2",
@@ -346,7 +346,7 @@ class LLMServiceTest {
             int calls = 0;
 
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 calls++;
                 if (calls == 1) {
                     return mapper.readTree("""
@@ -378,7 +378,7 @@ class LLMServiceTest {
 
         LLMService restartedService = new LLMService(null, "test-key", registry, storeAfterRestart) {
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 assertEquals("resp_1", body.path("previous_response_id").asText());
                 assertEquals("5", body.path("input").get(0).path("output").asText());
                 return mapper.readTree("""
@@ -412,7 +412,7 @@ class LLMServiceTest {
             int calls = 0;
 
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 calls++;
                 if (calls == 1) {
                     return mapper.readTree("""
@@ -458,7 +458,7 @@ class LLMServiceTest {
             int calls = 0;
 
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 calls++;
                 if (calls == 1) {
                     return mapper.readTree("""
@@ -482,7 +482,7 @@ class LLMServiceTest {
             int calls = 0;
 
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 calls++;
                 if (calls == 1) {
                     return mapper.readTree("""
@@ -535,7 +535,7 @@ class LLMServiceTest {
 
         LLMService service = new LLMService(null, "test-key", registry, store) {
             @Override
-            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
                 inFlight.countDown();
                 assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
                 return mapper.readTree("""
@@ -572,6 +572,7 @@ class LLMServiceTest {
             public void save(RunRecord record) {
                 RunRecord copy = new RunRecord();
                 copy.runId = record.runId;
+                copy.userId = record.userId;
                 copy.status = record.status;
                 copy.step = record.step;
                 copy.lastResponseId = record.lastResponseId;
@@ -592,6 +593,7 @@ class LLMServiceTest {
                 }
                 RunRecord copy = new RunRecord();
                 copy.runId = stored.runId;
+                copy.userId = stored.userId;
                 copy.status = stored.status;
                 copy.step = stored.step;
                 copy.lastResponseId = stored.lastResponseId;

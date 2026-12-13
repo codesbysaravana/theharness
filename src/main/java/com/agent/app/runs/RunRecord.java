@@ -21,6 +21,7 @@ public class RunRecord {
     ) {}
 
     public String runId;
+    public String userId;
     public RunStatus status;
     public int step;
     public String lastResponseId;

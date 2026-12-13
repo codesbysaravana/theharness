@@ -1,11 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Noise from '../components/reactbits/Noise';
-import { SERVER, signIn } from '../lib/harness';
+import { signIn, signUp } from '../lib/auth';
 import { useDocumentTitle } from '../lib/hooks';
 
 export default function SignInPage() {
-  useDocumentTitle('Sign in');
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const isSignUp = mode === 'signup';
+  useDocumentTitle(isSignUp ? 'Create account' : 'Sign in');
 
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
@@ -19,12 +21,18 @@ export default function SignInPage() {
     setBusy(true);
     setError(null);
     try {
-      await signIn(email.trim(), password);
+      const action = isSignUp ? signUp : signIn;
+      await action(email.trim(), password);
       navigate('/runs');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Sign-in failed.');
+      setError(cause instanceof Error ? cause.message : isSignUp ? 'Sign-up failed.' : 'Sign-in failed.');
       setBusy(false);
     }
+  };
+
+  const toggleMode = () => {
+    setError(null);
+    setMode((prev) => (prev === 'signin' ? 'signup' : 'signin'));
   };
 
   return (
@@ -41,11 +49,15 @@ export default function SignInPage() {
       <div className="signin__card">
         <div className="signin__brand">
           <span className="brand__dot" />
-          <span>admin console</span>
+          <span>console auth</span>
         </div>
 
-        <h1>Sign in</h1>
-        <p className="signin__sub">One account, provisioned with the server. No self-signup.</p>
+        <h1>{isSignUp ? 'Create account' : 'Sign in'}</h1>
+        <p className="signin__sub">
+          {isSignUp
+            ? 'Provision a new account and Redis-backed JWT session.'
+            : 'Sign in with your account to access runs and sandboxes.'}
+        </p>
 
         <form onSubmit={submit} noValidate>
           <label className="field">
@@ -69,7 +81,7 @@ export default function SignInPage() {
                 name="password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
-                autoComplete="current-password"
+                autoComplete={isSignUp ? 'new-password' : 'current-password'}
               />
               <button
                 type="button"
@@ -90,12 +102,19 @@ export default function SignInPage() {
           ) : null}
 
           <button className="btn btn--primary" type="submit" disabled={busy}>
-            {busy ? 'signing in…' : 'Sign in'}
+            {busy ? (isSignUp ? 'creating account…' : 'signing in…') : isSignUp ? 'Create account' : 'Sign in'}
           </button>
         </form>
 
+        <div className="signin__switch">
+          <span>{isSignUp ? 'Already have an account?' : 'Need an account?'}</span>
+          <button type="button" className="signin__switch-btn" onClick={toggleMode} disabled={busy}>
+            {isSignUp ? 'Sign in' : 'Sign up'}
+          </button>
+        </div>
+
         <div className="signin__foot">
-          <span>POST {SERVER}/login</span>
+          <span>POST {isSignUp ? '/auth/signup' : '/auth/login'}</span>
           <span>jwt · redis session</span>
         </div>
       </div>

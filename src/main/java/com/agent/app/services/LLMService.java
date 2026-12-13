@@ -94,7 +94,20 @@ public class LLMService {
     public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return start(runId, prompt);
+                return start(runId, prompt, null);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
+        if (userId == null) {
+            return startAsync(runId, prompt);
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return start(runId, prompt, userId);
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
@@ -138,6 +151,10 @@ public class LLMService {
     }
 
     public RunResult start(String runId, String prompt) throws Exception {
+        return start(runId, prompt, null);
+    }
+
+    public RunResult start(String runId, String prompt, String userId) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
@@ -147,6 +164,7 @@ public class LLMService {
 
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             RunRecord record = new RunRecord(runId, prompt);
+            record.userId = userId;
             runStore.save(record);
             return continueRun(record, false);
         }
@@ -219,7 +237,7 @@ public class LLMService {
         }
     }
 
-    JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+    protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(RESPONSES_URI)
                 .timeout(Duration.ofSeconds(60))
@@ -417,6 +435,7 @@ public class LLMService {
             private RunRecord copyOf(RunRecord source) {
                 RunRecord copy = new RunRecord();
                 copy.runId = source.runId;
+                copy.userId = source.userId;
                 copy.status = source.status;
                 copy.step = source.step;
                 copy.lastResponseId = source.lastResponseId;

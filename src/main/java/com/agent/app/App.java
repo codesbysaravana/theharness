@@ -3,6 +3,9 @@ package com.agent.app;
 import java.io.IOException;
 import java.time.ZonedDateTime;
 
+import com.agent.app.auth.AuthFilter;
+import com.agent.app.auth.AuthVerifier;
+import com.agent.app.config.Config;
 import com.agent.app.handlers.OpenaiHandler;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
@@ -70,10 +73,12 @@ public class App {
             }
         });
         
+        AuthVerifier authVerifier = new AuthVerifier(Config.getJwtSecret(), Config.getAuthServiceUrl());
+
         OpenaiHandler chatHandler = new OpenaiHandler(llmService);
-        router.addRoute(HttpMethod.GET, "/runs", chatHandler::listRuns);
-        router.addRoute(HttpMethod.POST, "/chat", chatHandler);
-        router.addRoute(HttpMethod.POST, "/resume", chatHandler::resume);
+        router.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(authVerifier, chatHandler::listRuns));
+        router.addRoute(HttpMethod.POST, "/chat", AuthFilter.requireAuth(authVerifier, chatHandler));
+        router.addRoute(HttpMethod.POST, "/resume", AuthFilter.requireAuth(authVerifier, chatHandler::resume));
 
         EventLoopGroup bossGroup = new NioEventLoopGroup(1); //for now 1thread acccepts
         EventLoopGroup workerGroup = new NioEventLoopGroup(); //2xCpu cores default

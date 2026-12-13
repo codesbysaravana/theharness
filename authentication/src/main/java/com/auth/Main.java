@@ -7,6 +7,7 @@ import java.net.http.HttpResponse;
 
 import com.auth.config.Config;
 import com.auth.handler.AuthHandler;
+import com.auth.service.AuthService;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelFuture;
@@ -26,6 +27,8 @@ public class Main {
         Config config = Config.loadConfig();
         System.out.println("Config verified: JWT secret configured (" + config.jwtConfig().secret().length() + " chars).");
 
+        AuthService authService = new AuthService();
+
         EventLoopGroup bossGroup = new NioEventLoopGroup(); //connections
         EventLoopGroup workerGroup = new NioEventLoopGroup(); //all traffic
 
@@ -38,7 +41,7 @@ public class Main {
                     protected void initChannel(SocketChannel ch) {
                         ch.pipeline().addLast(new HttpServerCodec());
                         ch.pipeline().addLast(new HttpObjectAggregator(65536));
-                        ch.pipeline().addLast(new AuthHandler());
+                        ch.pipeline().addLast(new AuthHandler(authService));
                     }
                 });
 

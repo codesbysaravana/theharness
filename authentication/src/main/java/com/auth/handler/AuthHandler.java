@@ -155,6 +155,16 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
         }
     }
 
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        cause.printStackTrace();
+        if (ctx.channel().isActive()) {
+            sendResponse(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, "{\"error\": \"Internal server error\"}");
+        } else {
+            ctx.close();
+        }
+    }
+
     private void handleError(ChannelHandlerContext ctx, Throwable throwable) {
         Throwable cause = throwable;
         while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException)

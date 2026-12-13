@@ -1,6 +1,7 @@
 package com.agent.app.config;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -9,6 +10,7 @@ import java.util.Map;
 public class Config {
 
     private static final Map<String, String> DOT_ENV = loadDotEnv(Path.of(".env"));
+    private static final String DEFAULT_AUTH_SERVICE_URL = "http://localhost:8081";
 
     public static String getOpenAiApiKey() {
         String key = get("OPENAI_API_KEY");
@@ -16,6 +18,22 @@ public class Config {
             throw new IllegalStateException("OPENAI_API_KEY is not set");
         }
         return key;
+    }
+
+    public static String getJwtSecret() {
+        String secret = get("JWT_SECRET");
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException("JWT_SECRET is not set");
+        }
+        if (secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalStateException("JWT_SECRET must be at least 32 bytes");
+        }
+        return secret;
+    }
+
+    public static String getAuthServiceUrl() {
+        String url = get("AUTH_SERVICE_URL");
+        return (url != null && !url.isBlank()) ? url.replaceAll("/+$", "") : DEFAULT_AUTH_SERVICE_URL;
     }
 
     public static String get(String key) {

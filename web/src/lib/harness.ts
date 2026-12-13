@@ -478,9 +478,31 @@ export function subscribeRun(runId: string, onUpdate: (run: Run | null) => void)
   };
 }
 
-/** Mock sign-in. Replace with POST /login on the authentication service. */
-export async function signIn(email: string, password: string): Promise<void> {
-  await new Promise((resolve) => window.setTimeout(resolve, 420));
-  if (!email || !password) throw new Error('Enter your email and password.');
-  if (!email.includes('@')) throw new Error('That does not look like an email address.');
+import { authorizedFetch } from './auth';
+
+export { signIn, signUp, signOut, useAuth, authorizedFetch, isAuthenticated } from './auth';
+
+export interface BackendRunSummary {
+  run_id: string;
+  user_id?: string;
+  status: RunStatus;
+  step: number;
+  container_id?: string;
+}
+
+/**
+ * Fetches persisted runs from GET /runs via Vite proxy with in-memory JWT + 401 refresh.
+ * Returns null if the harness server is offline so the fixture runs remain viewable.
+ */
+export async function fetchBackendRuns(): Promise<BackendRunSummary[] | null> {
+  try {
+    const res = await authorizedFetch('/api/runs');
+    if (!res.ok) {
+      return null;
+    }
+    const data = (await res.json()) as { runs?: BackendRunSummary[] };
+    return Array.isArray(data.runs) ? data.runs : [];
+  } catch {
+    return null;
+  }
 }

@@ -141,6 +141,27 @@
   cursor: default;
 }
 
+.signin__switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.signin__switch-btn {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--gold);
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+
+.signin__switch-btn:hover {
+  opacity: 0.85;
+}
+
 .signin__foot {
   display: flex;
   justify-content: space-between;

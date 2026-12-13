@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import StatusMark from '../components/reactbits/StatusMark';
-import { listRuns, type RunSummary } from '../lib/harness';
+import { MAX_TOOL_STEPS, MODEL, fetchBackendRuns, listRuns, type BackendRunSummary, type RunSummary } from '../lib/harness';
 import { STATUS_LABEL, STATUS_MARK, fmtAgo, fmtCost, fmtDuration, fmtTokens, shortId } from '../lib/format';
 import { useDocumentTitle, useNow } from '../lib/hooks';
 
@@ -20,8 +20,43 @@ export default function RunsPage() {
   const now = useNow(1000);
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
+  const [backendRuns, setBackendRuns] = useState<{ rows: BackendRunSummary[]; loadedAt: number } | null>(null);
 
-  const runs = useMemo(() => listRuns(), []);
+  useEffect(() => {
+    let active = true;
+    fetchBackendRuns().then((rows) => {
+      if (active && rows) {
+        setBackendRuns({ rows, loadedAt: Date.now() });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const runs = useMemo(() => {
+    const fixtureRuns = listRuns();
+    if (!backendRuns || backendRuns.rows.length === 0) {
+      return fixtureRuns;
+    }
+    const fixtureIds = new Set(fixtureRuns.map((r) => r.runId));
+    const liveMapped: RunSummary[] = backendRuns.rows
+      .filter((r) => !fixtureIds.has(r.run_id))
+      .map((r) => ({
+        runId: r.run_id,
+        title: `Run ${shortId(r.run_id)}`,
+        prompt: r.user_id ? `owner ${r.user_id}` : 'persisted harness run',
+        status: r.status,
+        model: MODEL,
+        steps: r.step,
+        maxSteps: MAX_TOOL_STEPS,
+        tokens: 0,
+        costUsd: 0,
+        elapsedMs: 0,
+        startedAt: backendRuns.loadedAt
+      }));
+    return [...liveMapped, ...fixtureRuns];
+  }, [backendRuns]);
 
   const counts = useMemo(
     () => ({
