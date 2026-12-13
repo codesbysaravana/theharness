@@ -1,6 +1,6 @@
-# ⚡ AgentHandler (`theharness`)
+# ⚡ theharness
 
-> **A lean, framework-free Java 21 AI agent harness built on Netty, Virtual Threads, and the OpenAI Responses API.**
+> **A Java 21 agent harness: Netty at the edge, virtual threads for the slow work, the OpenAI Responses API in the middle. With the authentication service and the console it needs around it.**
 
 [![Java](https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
 [![Netty](https://img.shields.io/badge/Netty-4.2.21.Final-00A98F)](https://netty.io/)
@@ -8,9 +8,73 @@
 [![Jackson](https://img.shields.io/badge/Jackson-2.18.2-blue)](https://github.com/FasterXML/jackson-databind)
 [![JUnit 5](https://img.shields.io/badge/JUnit-5.11.0-25A162?logo=junit5&logoColor=white)](https://junit.org/junit5/)
 
-**AgentHandler** strips away heavy web frameworks and bloated SDKs to give you raw, high-concurrency control over an LLM agent server. Incoming HTTP requests hit a non-blocking **Netty NIO** pipeline, hand off blocking LLM & tool execution to **Java 21 Virtual Threads**, and run an autonomous multi-step **function-calling loop** against OpenAI's `/v1/responses` endpoint.
+Three parts, three toolchains, deliberately uncoupled. The Maven build reads only `src/main/java`; `web/` and `authentication/` are separate builds and neither ends up in the jar.
 
----
+| Part | What it is | Build | Binds |
+| :--- | :--- | :--- | :--- |
+| `src/main/java` + `pom.xml` | the harness server | Maven | `8082` |
+| `authentication/` | sign-in, sessions, tokens | Gradle | `8082` (clashes, see below) |
+| `web/` | the console | npm + Vite | `5173` in dev |
+
+## What works today
+
+**Harness**
+- `GET /health` returns `{"status":"ok"}`.
+- `POST /chat {"prompt":"..."}` runs the agent loop and returns `{"run_id":"...","response":"..."}`.
+- `POST /resume {"run_id":"...","retry_running":false}` continues a run from its last checkpoint instead of starting over.
+- The loop posts to `/v1/responses`, runs whatever `function_call`s come back, then continues with `previous_response_id`, up to 5 steps. Hitting the cap fails the run with `Exceeded max tool call steps (5)`.
+- One tool is registered, `get_current_time`. Tools are records in a `ToolRegistry`, so adding one is a single `register` call.
+- Every step is checkpointed to `runs/<runId>.json` with an atomic write. That file is what makes `resume` work.
+
+**Authentication** (`authentication/`)
+- `POST /login`, `POST /refresh`, `GET /me`, `POST /logout`, `GET /health`.
+- Argon2id hashing, HS512 JWTs, Redis sessions with a 30 minute idle TTL, refresh rotation with a 10 second grace window and replay detection.
+- `POST /signup` exists at the HTTP level. The console has no sign-up screen on purpose: create the admin account once, then treat it as fixed.
+
+**Console** (`web/`)
+- Runs list, single run view with a streamed trace, tool calls and their output, sign-in card, 404.
+- It reads mock data today. `web/src/lib/harness.ts` is the only module that knows where data comes from.
+
+## What is not wired yet
+
+The pieces look more finished than they are, so:
+
+- The harness has no `GET /runs` and no event stream. The console reads fixtures, not your `runs/` folder.
+- The console's sign-in calls a mock function. It does not call the authentication service.
+- The harness does not check tokens. Nothing protects `/chat` today.
+- Both servers bind `8082`, so they cannot run side by side until one moves.
+- The three parts share no config and no build.
+
+## Run it
+
+**Harness** (JDK 21+, Maven 3.8+, `OPENAI_API_KEY` in the environment or a `.env` at the repo root)
+
+```bash
+mvn test
+mvn compile exec:java -Dexec.mainClass="com.agent.app.App"
+```
+
+**Authentication** (JDK 21+, Gradle, `DATABASE_URI` and `REDIS_URI` in `authentication/.env`)
+
+```bash
+cd authentication && gradle run
+```
+
+**Console** (Node 20+)
+
+```bash
+cd web && npm install && npm run dev
+```
+
+## Layout
+
+```text
+src/main/java/com/agent/app/   Netty bootstrap, router, LLM loop, tool registry, run store
+src/test/java/                 config, virtual-thread dispatch, tool-loop tests
+authentication/                auth service: JWT, Argon2id, Redis sessions, own Gradle build
+web/                           console: React + Vite, mock data layer, see web/README.md
+runs/                          run snapshots written at runtime (gitignored)
+```
 
 ## ✨ Why AgentHandler?
 
@@ -66,79 +130,6 @@ sequenceDiagram
 
 ---
 
-## 📁 Project Structure
-
-```text
-agenthandler/
-├── pom.xml                                                  # Maven config (Java 21, Netty, Jackson, JUnit 5)
-├── .env                                                     # Local environment variables (gitignored)
-└── src/
-    ├── main/java/com/agent/app/
-    │   ├── App.java                                         # Netty ServerBootstrap, tool wiring, route registration (port 8082)
-    │   ├── config/
-    │   │   └── Config.java                                  # Env + .env configuration loader (OPENAI_API_KEY)
-    │   ├── router/
-    │   │   ├── Router.java                                  # ConcurrentHashMap-backed METHOD:path route table
-    │   │   ├── RouteHandler.java                            # Functional interface for Netty route handlers
-    │   │   └── DispatcherHandler.java                       # Inbound HTTP dispatcher, query decoding, 404/500 handling
-    │   ├── handlers/
-    │   │   └── OpenaiHandler.java                           # POST /chat JSON validator, async bridge, keep-alive responses
-    │   ├── services/
-    │   │   └── LLMService.java                              # Virtual-thread OpenAI Responses API client & tool loop
-    │   └── tools/
-    │       ├── Tool.java                                    # Immutable record(name, description, parameters, handler)
-    │       └── ToolRegistry.java                            # Thread-safe tool store & OpenAI function schema serializer
-    └── test/java/com/agent/app/
-        ├── AppTest.java                                     # Baseline smoke test
-        ├── config/ConfigTest.java                           # .env parsing and missing-file tests
-        └── services/LLMServiceTest.java                     # Virtual thread, failure wrapping, and tool-loop tests
-```
-
----
-
-## 🚀 Quick Start
-
-### Prerequisites
-
-- **JDK 21+** (required for Virtual Threads and `maven.compiler.release` 21)
-- **Maven 3.8+**
-- An **OpenAI API key**
-
-### 1. Configure Environment
-
-Create a `.env` file in the project root (already ignored by `.gitignore`) or export `OPENAI_API_KEY` in your shell:
-
-```dotenv
-OPENAI_API_KEY=sk-your-openai-api-key
-```
-
-> **Precedence:** `Config.get(key)` checks `System.getenv(key)` first and falls back to `.env` if unset or blank.
-
-### 2. Build & Run Tests
-
-```bash
-mvn test
-```
-
-### 3. Start the Server
-
-Run `com.agent.app.App` directly from your IDE, or via Maven:
-
-```bash
-mvn compile exec:java -Dexec.mainClass="com.agent.app.App"
-```
-
-Once booted, you should see:
-
-```text
-Registered tool: get_current_time
-Registered route: GET /health
-Registered route: POST /chat
-Server started on port 8082
-```
-
----
-
 ## 📡 HTTP API
 
 ### `GET /health`
@@ -181,6 +172,24 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8082/chat `
 | `500 Internal Server Error` | OpenAI API error, max tool steps exceeded, or unhandled fault | `{"error": "OpenAI API error (401): ..."}` |
 
 ---
+
+### `POST /resume`
+
+Continues a run from its last checkpoint instead of starting over. Use the `run_id` from a failed or interrupted `/chat` call. The run snapshot in `runs/<runId>.json` is the state.
+
+```bash
+curl -s -X POST http://localhost:8082/resume \
+  -H "Content-Type: application/json" \
+  -d '{"run_id":"<run-id>","retry_running":false}'
+```
+
+| Status | Condition | Example Body |
+| :--- | :--- | :--- |
+| `200 OK` | Run finished or was already finished | `{"run_id":"<run-id>","response":"..."}` |
+| `400 Bad Request` | Missing `run_id`, or no snapshot for it | `{"error":"Run not found: <run-id>"}` |
+| `409 Conflict` | A tool call was interrupted mid-execution and `retry_running` is `false` | `{"error":"Tool call 'get_current_time' (...) was interrupted while RUNNING; resume with retryRunning=true to re-execute"}` |
+
+`retry_running: true` re-executes a tool call that was left in `RUNNING`. Use it when you know the tool is safe to run twice.
 
 ## 🛠️ Registering Custom Tools
 
@@ -234,6 +243,7 @@ tools.register(new Tool(
 | HTTP Connect Timeout | `10s` | `LLMService.java` |
 | HTTP Request Timeout | `60s` | `LLMService.java` |
 | Execution Thread Model | Virtual Threads (`newVirtualThreadPerTaskExecutor`) | `LLMService.java` |
+| Run Store | `runs/<runId>.json`, one atomic write per step | `FileRunStore.java` |
 
 ---
 

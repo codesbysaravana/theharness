@@ -1,10 +1,26 @@
-# Microps Authentication Service
+# Authentication service
 
-A production-grade, reactive authentication microservice built from scratch in Java using **Netty**, **PostgreSQL (Neon)**, and **Redis (Upstash)** with **Lettuce**.
+Sign-in, sessions and tokens for **theharness**. Extracted from the Microps project, now living here as a Gradle subproject of this repo. It is not part of the harness jar and does not share a build with it.
 
-No Spring Boot. No frameworks. Raw Netty HTTP, hand-wired async pipelines, and atomic Redis Lua scripts.
+Built from scratch on Netty, PostgreSQL (Neon) and Redis (Upstash) with Lettuce. No Spring Boot. Raw Netty HTTP, hand-wired async pipelines, atomic Redis Lua scripts.
 
----
+## Where it lives now
+
+- Source: `authentication/`, built with Gradle (`authentication/build.gradle`), not Maven.
+- The harness (`src/main/java/com/agent/app`) has no dependency on it and does not import a single class from it.
+- Both bind `8082`, so they cannot run at the same time. Move one of them before wiring them together.
+
+## How the harness will call it
+
+Nothing is wired yet. The intended shape, and the reason the endpoints are what they are:
+
+1. The console posts `{email, password}` to `POST /login` and gets back `accessToken` and `refreshToken`.
+2. The console holds the access token and sends it as `Authorization: Bearer <token>` on harness requests.
+3. The harness either validates that JWT itself (HS512, shared secret) or calls `GET /me` with the bearer token and lets this service decide. `/me` is the source of truth either way, because it checks the Redis session as well as the signature, so a logout takes effect immediately.
+4. When the access token expires, the console calls `POST /refresh` with the refresh token and swaps both tokens. Two tabs submitting the same refresh token within 10 seconds get the same new pair rather than a logout.
+5. `POST /logout` destroys the session in Redis, which invalidates the JWT before it expires.
+
+None of steps 2 to 5 exist in the harness today. `/chat` is open.
 
 ## Architecture
 
