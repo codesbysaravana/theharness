@@ -82,7 +82,9 @@ export default function Close() {
         </div>
 
         <div className="lp-foot__word" aria-hidden="true">
-          <span>HARNESS</span>
+          <span>
+            <img src="/brand/lockup.svg" alt="" />
+          </span>
         </div>
 
         <div className="lp-foot__bar">

@@ -95,9 +95,8 @@ export default function LandingPage() {
       ) : null}
 
       <nav className="lp-nav" data-stuck={stuck}>
-        <Link to="/" className="lp-brand">
-          <span className="lp-brand__dot" aria-hidden="true" />
-          theharness
+        <Link to="/" className="lp-brand" aria-label="theharness home">
+          <img className="lp-brand__lockup" src="/brand/lockup.svg" alt="theharness" />
         </Link>
 
         <div className="lp-nav__links">
