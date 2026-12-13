@@ -6,6 +6,8 @@ import java.time.ZonedDateTime;
 import com.agent.app.handlers.OpenaiHandler;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
+import com.agent.app.runs.FileRunStore;
+import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -45,7 +47,8 @@ public class App {
                 argsNode -> ZonedDateTime.now().toString()
         ));
 
-        LLMService llmService = new LLMService(tools);
+        RunStore runStore = new FileRunStore();
+        LLMService llmService = new LLMService(tools, runStore);
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
@@ -62,7 +65,9 @@ public class App {
             }
         });
         
-        router.addRoute(HttpMethod.POST, "/chat", new OpenaiHandler(llmService));
+        OpenaiHandler chatHandler = new OpenaiHandler(llmService);
+        router.addRoute(HttpMethod.POST, "/chat", chatHandler);
+        router.addRoute(HttpMethod.POST, "/resume", chatHandler::resume);
 
         EventLoopGroup bossGroup = new NioEventLoopGroup(1); //for now 1thread acccepts
         EventLoopGroup workerGroup = new NioEventLoopGroup(); //2xCpu cores default

@@ -5,6 +5,9 @@
 # Maven
 target/
 
+# Durable run snapshots
+runs/
+
 # IDEs & OS
 .idea/
 *.iml

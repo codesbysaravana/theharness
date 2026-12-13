@@ -2,8 +2,10 @@ package com.agent.app.handlers;
 
 import com.agent.app.router.RouteHandler;
 import com.agent.app.services.LLMService;
+import com.agent.app.services.LLMService.RunResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
@@ -17,6 +19,9 @@ import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.CharsetUtil;
 
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
 public class OpenaiHandler implements RouteHandler {
 
     private final LLMService llmService;
@@ -29,51 +34,98 @@ public class OpenaiHandler implements RouteHandler {
     @Override
     public void handle(ChannelHandlerContext ctx, FullHttpRequest req) {
         boolean keepAlive = HttpUtil.isKeepAlive(req);
-        String rawBody = req.content().toString(CharsetUtil.UTF_8);
-        String prompt;
-        
-        try {
-            JsonNode json = mapper.readTree(rawBody);
-            prompt = json.path("prompt").asText("");
-        } catch (Exception e) {
-            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson("Invalid JSON body"), keepAlive);
+        JsonNode json = parseJsonBody(ctx, req, keepAlive);
+        if (json == null) {
             return;
         }
 
+        String prompt = json.path("prompt").asText("");
         if (prompt.isBlank()) {
-            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson("Missing 'prompt' field"), keepAlive);
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, "Missing 'prompt' field"), keepAlive);
             return;
         }
 
-        llmService.generateAsync(prompt).whenComplete((reply, err) ->
+        String runId = UUID.randomUUID().toString();
+        completeRunAsync(ctx, keepAlive, runId, llmService.startAsync(runId, prompt));
+    }
+
+    public void resume(ChannelHandlerContext ctx, FullHttpRequest req) {
+        boolean keepAlive = HttpUtil.isKeepAlive(req);
+        JsonNode json = parseJsonBody(ctx, req, keepAlive);
+        if (json == null) {
+            return;
+        }
+
+        String runId = json.path("run_id").asText("");
+        if (runId.isBlank()) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, "Missing 'run_id' field"), keepAlive);
+            return;
+        }
+
+        boolean retryRunning = json.path("retry_running").asBoolean(false);
+        completeRunAsync(ctx, keepAlive, runId, llmService.resumeAsync(runId, retryRunning));
+    }
+
+    private JsonNode parseJsonBody(ChannelHandlerContext ctx, FullHttpRequest req, boolean keepAlive) {
+        try {
+            return mapper.readTree(req.content().toString(CharsetUtil.UTF_8));
+        } catch (Exception e) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, "Invalid JSON body"), keepAlive);
+            return null;
+        }
+    }
+
+    private void completeRunAsync(
+            ChannelHandlerContext ctx,
+            boolean keepAlive,
+            String runId,
+            CompletableFuture<RunResult> future
+    ) {
+        future.whenComplete((result, err) ->
                 ctx.executor().execute(() -> {
                     if (!ctx.channel().isActive()) {
                         return;
                     }
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
-                        HttpResponseStatus status = (cause instanceof IllegalArgumentException)
-                                ? HttpResponseStatus.BAD_REQUEST
-                                : HttpResponseStatus.INTERNAL_SERVER_ERROR;
-                        sendJson(ctx, status, errorJson(cause.getMessage()), keepAlive);
+                        HttpResponseStatus status = mapErrorStatus(cause);
+                        sendJson(ctx, status, errorJson(runId, cause.getMessage()), keepAlive);
                         return;
                     }
-                    sendJson(ctx, HttpResponseStatus.OK, responseJson(reply), keepAlive);
+                    sendJson(ctx, HttpResponseStatus.OK, runResultJson(result), keepAlive);
                 })
         );
     }
 
-    private String responseJson(String reply) {
+    private HttpResponseStatus mapErrorStatus(Throwable cause) {
+        if (cause instanceof IllegalArgumentException) {
+            return HttpResponseStatus.BAD_REQUEST;
+        }
+        if (cause instanceof IllegalStateException) {
+            return HttpResponseStatus.CONFLICT;
+        }
+        return HttpResponseStatus.INTERNAL_SERVER_ERROR;
+    }
+
+    private String runResultJson(RunResult result) {
         try {
-            return mapper.writeValueAsString(mapper.createObjectNode().put("response", reply));
+            ObjectNode node = mapper.createObjectNode();
+            node.put("run_id", result.runId());
+            node.put("response", result.response());
+            return mapper.writeValueAsString(node);
         } catch (Exception e) {
             return "{\"error\":\"Failed to serialize response\"}";
         }
     }
 
-    private String errorJson(String message) {
+    private String errorJson(String runId, String message) {
         try {
-            return mapper.writeValueAsString(mapper.createObjectNode().put("error", message != null ? message : "Unknown error"));
+            ObjectNode node = mapper.createObjectNode();
+            if (runId != null && !runId.isBlank()) {
+                node.put("run_id", runId);
+            }
+            node.put("error", message != null ? message : "Unknown error");
+            return mapper.writeValueAsString(node);
         } catch (Exception e) {
             return "{\"error\":\"Unknown error\"}";
         }

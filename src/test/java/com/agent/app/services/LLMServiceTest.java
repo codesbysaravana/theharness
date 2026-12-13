@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunStatus;
@@ -15,6 +16,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -26,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class LLMServiceTest {
 
@@ -324,6 +327,73 @@ class LLMServiceTest {
         assertEquals(1, toolRuns.get());
         assertEquals("completed after retry", result.response());
         assertEquals(RunStatus.COMPLETED, persisted.get("run-retry").status);
+    }
+
+    @Test
+    void fileRunStoreSurvivesServiceRestartAndResumes(@TempDir Path tempDir) throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        AtomicInteger addCalls = new AtomicInteger(0);
+        registry.register(new Tool("add", "Adds numbers", null, args -> {
+            addCalls.incrementAndGet();
+            return "5";
+        }));
+
+        FileRunStore storeBeforeRestart = new FileRunStore(tempDir);
+        LLMService crashedService = new LLMService(null, "test-key", registry, storeBeforeRestart) {
+            int calls = 0;
+
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "add", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                throw new RuntimeException("Simulated process crash before second OpenAI response");
+            }
+        };
+
+        assertThrows(RuntimeException.class, () -> crashedService.start("Add 2 and 3"));
+        assertEquals(1, addCalls.get());
+
+        // Simulate a brand-new JVM/service instance reading from the same directory
+        FileRunStore storeAfterRestart = new FileRunStore(tempDir);
+        String savedRunId;
+        try (var files = java.nio.file.Files.list(tempDir)) {
+            savedRunId = files.findFirst()
+                    .orElseThrow()
+                    .getFileName()
+                    .toString()
+                    .replace(".json", "");
+        }
+
+        LLMService restartedService = new LLMService(null, "test-key", registry, storeAfterRestart) {
+            @Override
+            JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                assertEquals("resp_1", body.path("previous_response_id").asText());
+                assertEquals("5", body.path("input").get(0).path("output").asText());
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "The sum is 5" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult resumed = restartedService.resume(savedRunId);
+
+        assertEquals("The sum is 5", resumed.response());
+        assertEquals(1, addCalls.get());
+        assertEquals(RunStatus.COMPLETED, storeAfterRestart.load(savedRunId).orElseThrow().status);
     }
 
     private RunStore testStore(Map<String, RunRecord> backing) {

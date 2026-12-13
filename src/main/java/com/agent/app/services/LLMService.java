@@ -68,7 +68,7 @@ public class LLMService {
         this(httpClient, apiKey, toolRegistry, inMemoryRunStore());
     }
 
-    LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry, RunStore runStore) {
+    protected LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry, RunStore runStore) {
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
         this.apiKey = apiKey;
@@ -87,9 +87,13 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> startAsync(String prompt) {
+        return startAsync(UUID.randomUUID().toString(), prompt);
+    }
+
+    public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return start(prompt);
+                return start(runId, prompt);
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
@@ -115,11 +119,18 @@ public class LLMService {
     }
 
     public RunResult start(String prompt) throws Exception {
+        return start(UUID.randomUUID().toString(), prompt);
+    }
+
+    public RunResult start(String runId, String prompt) throws Exception {
+        if (runId == null || runId.isBlank()) {
+            throw new IllegalArgumentException("runId must not be blank");
+        }
         if (prompt == null || prompt.isBlank()) {
             throw new IllegalArgumentException("Prompt must not be blank");
         }
 
-        RunRecord record = new RunRecord(UUID.randomUUID().toString(), prompt);
+        RunRecord record = new RunRecord(runId, prompt);
         runStore.save(record);
         return continueRun(record, false);
     }
