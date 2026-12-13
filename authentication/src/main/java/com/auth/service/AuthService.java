@@ -2,6 +2,7 @@ package com.auth.service;
 
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -13,13 +14,16 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.auth.domain.Session;
 import com.auth.domain.User;
 import com.auth.dto.AuthResponse;
 import com.auth.dto.LoginRequest;
+import com.auth.dto.SessionValidationResponse;
 import com.auth.infrastructure.db.repository.PostgresUserRepository;
 import com.auth.infrastructure.redis.repository.RedisSessionRepository;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 
 public class AuthService {
 
@@ -170,6 +174,47 @@ public class AuthService {
                             );
                         });
             });
+        });
+    }
+
+    public CompletableFuture<SessionValidationResponse> validateSession(String token) {
+        if (token == null || token.isBlank()) {
+            return CompletableFuture.completedFuture(SessionValidationResponse.invalid("Bearer token required"));
+        }
+
+        // Layer 1: In-memory JWT signature + expiration verification (nanoseconds, zero I/O)
+        Claims claims;
+        try {
+            claims = jwtService.parseToken(token);
+        } catch (JwtException | IllegalArgumentException e) {
+            return CompletableFuture.completedFuture(SessionValidationResponse.invalid("Invalid or expired token"));
+        }
+
+        String sid = claims.get("sid", String.class);
+        String userIdStr = claims.get("userId", String.class);
+        String email = claims.getSubject();
+        if (sid == null || sid.isBlank() || userIdStr == null || userIdStr.isBlank()) {
+            return CompletableFuture.completedFuture(SessionValidationResponse.invalid("Invalid token payload"));
+        }
+
+        UUID userId;
+        try {
+            userId = UUID.fromString(userIdStr);
+        } catch (IllegalArgumentException e) {
+            return CompletableFuture.completedFuture(SessionValidationResponse.invalid("Invalid token payload"));
+        }
+
+        // Layer 2: Redis-only active session check (no Postgres, no Argon2)
+        return sessionRepository.getSession(sid, IDLE_TTL).thenApply(sessionOpt -> {
+            if (sessionOpt.isEmpty()) {
+                return SessionValidationResponse.invalid("Session expired or revoked");
+            }
+            Session session = sessionOpt.get();
+            Instant idleExpiry = session.lastAccessedAt().plus(IDLE_TTL);
+            Instant expiresAt = idleExpiry.isBefore(session.absoluteExpiry())
+                    ? idleExpiry
+                    : session.absoluteExpiry();
+            return SessionValidationResponse.valid(userId, email, sid, expiresAt);
         });
     }
 

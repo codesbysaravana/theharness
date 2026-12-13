@@ -45,7 +45,7 @@ public class Main {
                 System.out.println("Starting Microps Auth port 8082...");
                 registeredWithBootAdmin();
 
-                ChannelFuture f = server.bind(8082).sync();
+                ChannelFuture f = server.bind(8081).sync();
                 f.channel().closeFuture().sync();
         } finally {
             bossGroup.shutdownGracefully();

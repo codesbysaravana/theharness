@@ -6,9 +6,11 @@ import java.util.concurrent.RejectedExecutionException;
 
 import com.auth.dto.LoginRequest;
 import com.auth.dto.RefreshRequest;
+import com.auth.dto.SessionValidationResponse;
 import com.auth.dto.UserProfileResponse;
 import com.auth.service.AuthService;
 import com.auth.util.JsonUtil;
+import com.google.gson.JsonObject;
 
 import io.lettuce.core.RedisException;
 import io.netty.buffer.Unpooled;
@@ -26,7 +28,15 @@ import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.util.CharsetUtil;
 public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
     
-    private final AuthService authService = new AuthService();
+    private final AuthService authService;
+
+    public AuthHandler() {
+        this(new AuthService());
+    }
+
+    public AuthHandler(AuthService authService) {
+        this.authService = authService;
+    }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -88,6 +98,23 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
                         sendResponse(ctx, HttpResponseStatus.OK, JsonUtil.toJson(authResponse));
                     }
                 });
+            } else if (path.equals("/validate") && (method.equals(HttpMethod.GET) || method.equals(HttpMethod.POST))) {
+                String token = extractValidateToken(req);
+                if (token == null || token.isBlank()) {
+                    sendResponse(ctx, HttpResponseStatus.UNAUTHORIZED,
+                            JsonUtil.toJson(SessionValidationResponse.invalid("Bearer token required")));
+                    return;
+                }
+                authService.validateSession(token).whenComplete((result, error) -> {
+                    if (error != null) {
+                        handleError(ctx, error);
+                    } else if (!result.valid()) {
+                        sendResponse(ctx, HttpResponseStatus.UNAUTHORIZED, JsonUtil.toJson(result));
+                    } else {
+                        sendValidateOk(ctx, result);
+                    }
+                });
+
             } else if (path.equals("/me") && method.equals(HttpMethod.GET)) {
                 String authHeader = req.headers().get(HttpHeaderNames.AUTHORIZATION);
                 authService.authenticateRequest(authHeader).whenComplete((user, error) -> {
@@ -155,11 +182,48 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
 
 
 
+    private String extractValidateToken(FullHttpRequest req) {
+        String authHeader = req.headers().get(HttpHeaderNames.AUTHORIZATION);
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            return authHeader.substring(7).trim();
+        }
+        if (req.method().equals(HttpMethod.POST)) {
+            try {
+                JsonObject body = JsonUtil.fromJson(req.content().toString(CharsetUtil.UTF_8), JsonObject.class);
+                if (body != null && body.has("token") && !body.get("token").isJsonNull()) {
+                    return body.get("token").getAsString().trim();
+                }
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private void sendValidateOk(ChannelHandlerContext ctx, SessionValidationResponse result) {
+        FullHttpResponse response = buildJsonResponse(HttpResponseStatus.OK, JsonUtil.toJson(result), null);
+        if (result.userId() != null) {
+            response.headers().set("X-User-Id", result.userId().toString());
+        }
+        if (result.email() != null) {
+            response.headers().set("X-User-Email", result.email());
+        }
+        if (result.sid() != null) {
+            response.headers().set("X-Session-Id", result.sid());
+        }
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
     private void sendResponse(ChannelHandlerContext ctx, HttpResponseStatus status, String json) {
         sendResponse(ctx, status, json, null);
     }
 
     private void sendResponse(ChannelHandlerContext ctx, HttpResponseStatus status, String json, String retryAfterSeconds) {
+        FullHttpResponse response = buildJsonResponse(status, json, retryAfterSeconds);
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private FullHttpResponse buildJsonResponse(HttpResponseStatus status, String json, String retryAfterSeconds) {
         FullHttpResponse response = new DefaultFullHttpResponse(
                 HttpVersion.HTTP_1_1,
                 status,
@@ -170,7 +234,7 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
         if (retryAfterSeconds != null) {
             response.headers().set(HttpHeaderNames.RETRY_AFTER, retryAfterSeconds);
         }
-        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+        return response;
     }
 
 }

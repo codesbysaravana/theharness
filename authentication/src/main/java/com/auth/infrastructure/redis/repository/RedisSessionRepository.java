@@ -17,7 +17,11 @@ public class RedisSessionRepository {
     private final RedisAsyncCommands<String, String> redis;
 
     public RedisSessionRepository() {
-        this.redis = RedisConnection.getAsyncCommands();
+        this(RedisConnection.getAsyncCommands());
+    }
+
+    protected RedisSessionRepository(RedisAsyncCommands<String, String> redis) {
+        this.redis = redis;
     }
     
     /* public CompletableFuture<Session> createSession(UUID userId, Duration idleTTL, Duration maxTTL) {
