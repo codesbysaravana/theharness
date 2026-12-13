@@ -183,11 +183,13 @@
   border-bottom: 1px solid transparent;
 }
 
+/* Anything can scroll under the header, so the header has to hold its own
+   text: fully opaque once it is stuck, with a hairline to say where it ends.
+   A translucent bar plus backdrop blur is not enough here, because the giant
+   section headings pass underneath at full brightness. */
 .lp-nav[data-stuck='true'] {
-  background: rgba(5, 5, 6, 0.62);
+  background: #050506;
   border-bottom-color: rgba(255, 255, 255, 0.07);
-  backdrop-filter: blur(20px) saturate(140%);
-  -webkit-backdrop-filter: blur(20px) saturate(140%);
 }
 
 .lp-brand {
