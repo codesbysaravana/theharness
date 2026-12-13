@@ -1,9 +1,11 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCall;
 import com.agent.app.runs.RunRecord.ToolCallStatus;
+import com.agent.app.runs.RunRecord.TraceEvent;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.tools.Tool;
@@ -21,6 +23,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 public class LLMService {
 
@@ -43,6 +47,7 @@ public class LLMService {
     private final String apiKey;
     private final ToolRegistry toolRegistry;
     private final RunStore runStore;
+    private final RunEventBus eventBus;
 
     public LLMService() {
         this(new ToolRegistry());
@@ -58,23 +63,43 @@ public class LLMService {
                 .build(),
                 Config.getOpenAiApiKey(),
                 toolRegistry,
-                runStore);
+                runStore,
+                new RunEventBus());
     }
 
     LLMService(HttpClient httpClient, String apiKey) {
-        this(httpClient, apiKey, new ToolRegistry(), inMemoryRunStore());
+        this(httpClient, apiKey, new ToolRegistry(), inMemoryRunStore(), new RunEventBus());
     }
 
     LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry) {
-        this(httpClient, apiKey, toolRegistry, inMemoryRunStore());
+        this(httpClient, apiKey, toolRegistry, inMemoryRunStore(), new RunEventBus());
     }
 
     protected LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry, RunStore runStore) {
+        this(httpClient, apiKey, toolRegistry, runStore, new RunEventBus());
+    }
+
+    protected LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus
+    ) {
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
         this.apiKey = apiKey;
         this.toolRegistry = toolRegistry;
         this.runStore = runStore;
+        this.eventBus = eventBus;
+    }
+
+    public AutoCloseable subscribeRun(String runId, Consumer<RunRecord> listener) {
+        return eventBus.subscribe(runId, listener);
+    }
+
+    public int subscriberCount(String runId) {
+        return eventBus.subscriberCount(runId);
     }
 
     public CompletableFuture<String> generateAsync(String prompt) {
@@ -121,7 +146,20 @@ public class LLMService {
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return resume(runId, retryRunning);
+                return resume(runId, retryRunning, null);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
+        if (userId == null) {
+            return resumeAsync(runId, retryRunning);
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return resume(runId, retryRunning, userId);
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
@@ -131,7 +169,30 @@ public class LLMService {
     public CompletableFuture<List<RunRecord>> listRunsAsync() {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return listRuns();
+                return listRuns(null);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    public CompletableFuture<List<RunRecord>> listRunsAsync(String userId) {
+        if (userId == null) {
+            return listRunsAsync();
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return listRuns(userId);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    public CompletableFuture<RunRecord> getRunAsync(String runId, String userId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return getRun(runId, userId);
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
@@ -139,7 +200,33 @@ public class LLMService {
     }
 
     public List<RunRecord> listRuns() {
-        return runStore.listAll();
+        return listRuns(null);
+    }
+
+    public List<RunRecord> listRuns(String userId) {
+        List<RunRecord> all = runStore.listAll();
+        if (userId == null) {
+            return all;
+        }
+        List<RunRecord> owned = new ArrayList<>();
+        for (RunRecord record : all) {
+            if (userId.equals(record.userId)) {
+                owned.add(record);
+            }
+        }
+        return owned;
+    }
+
+    public RunRecord getRun(String runId, String userId) {
+        if (runId == null || runId.isBlank()) {
+            throw new IllegalArgumentException("runId must not be blank");
+        }
+        RunRecord record = runStore.load(runId)
+                .orElseThrow(() -> new NoSuchElementException("Run not found: " + runId));
+        if (userId != null && !userId.equals(record.userId)) {
+            throw new SecurityException("Forbidden: run belongs to another user");
+        }
+        return record;
     }
 
     public String generate(String prompt) throws Exception {
@@ -165,7 +252,7 @@ public class LLMService {
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             RunRecord record = new RunRecord(runId, prompt);
             record.userId = userId;
-            runStore.save(record);
+            saveAndPublish(record);
             return continueRun(record, false);
         }
     }
@@ -175,6 +262,10 @@ public class LLMService {
     }
 
     public RunResult resume(String runId, boolean retryRunning) throws Exception {
+        return resume(runId, retryRunning, null);
+    }
+
+    public RunResult resume(String runId, boolean retryRunning, String userId) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
@@ -182,6 +273,10 @@ public class LLMService {
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             RunRecord record = runStore.load(runId)
                     .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
+
+            if (userId != null && !userId.equals(record.userId)) {
+                throw new SecurityException("Forbidden: run belongs to another user");
+            }
 
             if (record.status == RunStatus.COMPLETED) {
                 return new RunResult(record.runId, record.finalResponse);
@@ -192,6 +287,14 @@ public class LLMService {
     }
 
     private RunResult continueRun(RunRecord record, boolean retryRunning) throws Exception {
+        if (record.events == null) {
+            record.events = new ArrayList<>();
+        }
+        record.error = null;
+        record.endedAt = null;
+        if (record.startedAt == 0L) {
+            record.startedAt = System.currentTimeMillis();
+        }
         try {
             while (record.step < MAX_TOOL_STEPS) {
                 ArrayNode pendingOutputs = null;
@@ -199,40 +302,114 @@ public class LLMService {
                     pendingOutputs = executeAndCheckpointToolCalls(record, retryRunning);
                 }
 
+                int stepNumber = record.step + 1;
+                record.events.add(new TraceEvent(
+                        "ev-step-" + stepNumber + "-" + System.nanoTime(),
+                        "step",
+                        0,
+                        "step " + stepNumber,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null
+                ));
+                saveAndPublish(record);
+
                 ObjectNode body = mapper.createObjectNode();
                 body.put("model", "gpt-5-nano");
                 if (!toolRegistry.isEmpty()) {
                     body.set("tools", toolRegistry.toToolsJson(mapper));
                 }
+                String reqMeta = "gpt-5-nano";
                 if (record.lastResponseId == null) {
                     body.put("input", record.prompt);
                 } else {
                     body.put("previous_response_id", record.lastResponseId);
                     body.set("input", pendingOutputs);
+                    reqMeta = "previous_response_id " + record.lastResponseId;
                 }
 
+                long reqStart = System.currentTimeMillis();
                 JsonNode root = sendResponsesRequest(body);
+                long reqLatencyMs = Math.max(0L, System.currentTimeMillis() - reqStart);
+
+                JsonNode usage = root.path("usage");
+                Integer tokensIn = usage.has("input_tokens") ? usage.path("input_tokens").asInt() : null;
+                Integer tokensOut = usage.has("output_tokens") ? usage.path("output_tokens").asInt() : null;
+                record.events.add(new TraceEvent(
+                        "ev-req-" + stepNumber + "-" + System.nanoTime(),
+                        "request",
+                        1,
+                        "POST /v1/responses",
+                        reqMeta,
+                        null,
+                        reqLatencyMs,
+                        tokensIn,
+                        tokensOut,
+                        null,
+                        null,
+                        null
+                ));
+
                 List<ToolCall> nextCalls = extractToolCalls(root);
 
                 if (nextCalls.isEmpty()) {
                     record.finalResponse = extractOutputText(root);
                     record.currentToolCalls = new ArrayList<>();
+                    record.events.add(new TraceEvent(
+                            "ev-msg-" + stepNumber + "-" + System.nanoTime(),
+                            "message",
+                            2,
+                            "output_text",
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null
+                    ));
                     record.status = RunStatus.COMPLETED;
-                    runStore.save(record);
+                    record.endedAt = System.currentTimeMillis();
+                    saveAndPublish(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
 
                 record.lastResponseId = root.path("id").asText();
                 record.currentToolCalls = nextCalls;
+                for (ToolCall tc : nextCalls) {
+                    upsertToolTraceEvent(record, tc, null);
+                }
                 record.step++;
                 record.status = RunStatus.RUNNING;
-                runStore.save(record);
+                saveAndPublish(record);
             }
 
             throw new RuntimeException("Exceeded max tool call steps (" + MAX_TOOL_STEPS + ")");
         } catch (Exception e) {
             record.status = RunStatus.FAILED;
-            runStore.save(record);
+            record.error = e.getMessage();
+            record.endedAt = System.currentTimeMillis();
+            record.events.add(new TraceEvent(
+                    "ev-err-" + System.nanoTime(),
+                    "error",
+                    0,
+                    "run failed",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    e.getMessage()
+            ));
+            saveAndPublish(record);
             throw e;
         }
     }
@@ -298,9 +475,12 @@ public class LLMService {
                         call.output()
                 );
                 record.currentToolCalls.set(i, running);
-                runStore.save(record);
+                upsertToolTraceEvent(record, running, null);
+                saveAndPublish(record);
 
+                long toolStart = System.currentTimeMillis();
                 result = runTool(record, call.name(), call.arguments());
+                long toolLatencyMs = Math.max(0L, System.currentTimeMillis() - toolStart);
 
                 ToolCall completed = new ToolCall(
                         call.callId(),
@@ -310,7 +490,8 @@ public class LLMService {
                         result
                 );
                 record.currentToolCalls.set(i, completed);
-                runStore.save(record);
+                upsertToolTraceEvent(record, completed, toolLatencyMs);
+                saveAndPublish(record);
             }
 
             ObjectNode outputItem = mapper.createObjectNode();
@@ -356,6 +537,65 @@ public class LLMService {
             }
         }
         throw new RuntimeException("No text returned by OpenAI");
+    }
+
+    private void saveAndPublish(RunRecord record) {
+        runStore.save(record);
+        eventBus.publish(snapshotOf(record));
+    }
+
+    private void upsertToolTraceEvent(RunRecord record, ToolCall call, Long latencyMs) {
+        if (record.events == null) {
+            record.events = new ArrayList<>();
+        }
+        String eventId = "ev-tool-" + call.callId();
+        TraceEvent updated = new TraceEvent(
+                eventId,
+                "tool",
+                2,
+                call.name(),
+                call.arguments(),
+                List.of(
+                        List.of("call_id", call.callId() != null ? call.callId() : ""),
+                        List.of("arguments", call.arguments() != null ? call.arguments() : "{}"),
+                        List.of("output", call.output() != null ? call.output() : "— not returned —")
+                ),
+                latencyMs,
+                null,
+                null,
+                null,
+                call.status(),
+                null
+        );
+        for (int idx = 0; idx < record.events.size(); idx++) {
+            if (eventId.equals(record.events.get(idx).id())) {
+                record.events.set(idx, updated);
+                return;
+            }
+        }
+        record.events.add(updated);
+    }
+
+    private static RunRecord snapshotOf(RunRecord source) {
+        RunRecord copy = new RunRecord();
+        copy.runId = source.runId;
+        copy.userId = source.userId;
+        copy.status = source.status;
+        copy.step = source.step;
+        copy.lastResponseId = source.lastResponseId;
+        copy.containerId = source.containerId;
+        copy.currentToolCalls = source.currentToolCalls == null
+                ? new ArrayList<>()
+                : new ArrayList<>(source.currentToolCalls);
+        copy.events = source.events == null
+                ? new ArrayList<>()
+                : new ArrayList<>(source.events);
+        copy.prompt = source.prompt;
+        copy.finalResponse = source.finalResponse;
+        copy.error = source.error;
+        copy.startedAt = source.startedAt;
+        copy.endedAt = source.endedAt;
+        return copy;
     }
 
     private static RunStore inMemoryRunStore() {
@@ -433,19 +673,7 @@ public class LLMService {
             }
 
             private RunRecord copyOf(RunRecord source) {
-                RunRecord copy = new RunRecord();
-                copy.runId = source.runId;
-                copy.userId = source.userId;
-                copy.status = source.status;
-                copy.step = source.step;
-                copy.lastResponseId = source.lastResponseId;
-                copy.containerId = source.containerId;
-                copy.currentToolCalls = source.currentToolCalls == null
-                        ? new ArrayList<>()
-                        : new ArrayList<>(source.currentToolCalls);
-                copy.prompt = source.prompt;
-                copy.finalResponse = source.finalResponse;
-                return copy;
+                return snapshotOf(source);
             }
         };
     }

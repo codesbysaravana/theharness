@@ -199,6 +199,158 @@ class AuthFilterTest {
     }
 
     @Test
+    void enforcesUserOwnershipOnListGetByIdAndResume(@TempDir Path tempDir) throws Exception {
+        HttpServer authServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        authServer.createContext("/validate", ex -> {
+            String auth = ex.getRequestHeaders().getFirst("Authorization");
+            String raw = auth.substring(7);
+            String payloadJson = new String(Base64.getUrlDecoder().decode(raw.split("\\.")[1]), StandardCharsets.UTF_8);
+            JsonNode claims = MAPPER.readTree(payloadJson);
+            String uid = claims.path("userId").asText();
+            String sid = claims.path("sid").asText();
+            byte[] bytes = String.format("{\"valid\":true,\"userId\":\"%s\",\"sid\":\"%s\"}", uid, sid)
+                    .getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        authServer.start();
+
+        String tokenA = createJwt(TEST_SECRET, "user-a", "sid-a", Instant.now().plusSeconds(300).getEpochSecond());
+        String tokenB = createJwt(TEST_SECRET, "user-b", "sid-b", Instant.now().plusSeconds(300).getEpochSecond());
+        try {
+
+            URI validateUri = URI.create("http://127.0.0.1:" + authServer.getAddress().getPort() + "/validate");
+            AuthVerifier verifier = new AuthVerifier(
+                    TEST_SECRET, validateUri, HttpClient.newHttpClient(), Duration.ZERO);
+
+            FileRunStore runStore = new FileRunStore(tempDir);
+            com.agent.app.runs.RunRecord runA = new com.agent.app.runs.RunRecord("run-a", "user a prompt");
+            runA.userId = "user-a";
+            runA.containerId = "cid-a";
+            runA.step = 1;
+            runA.status = com.agent.app.runs.RunStatus.FAILED;
+            runA.currentToolCalls = java.util.List.of(
+                    new com.agent.app.runs.RunRecord.ToolCall(
+                            "call_1", "run_command", "{\"command\":\"ls\"}",
+                            com.agent.app.runs.RunRecord.ToolCallStatus.COMPLETED, "exit_code: 0")
+            );
+            runStore.save(runA);
+
+            com.agent.app.runs.RunRecord runB = new com.agent.app.runs.RunRecord("run-b", "user b prompt");
+            runB.userId = "user-b";
+            runB.status = com.agent.app.runs.RunStatus.COMPLETED;
+            runB.finalResponse = "b done";
+            runStore.save(runB);
+
+            AtomicInteger openAiCalls = new AtomicInteger(0);
+            LLMService llmService = new LLMService(null, "test-key", new ToolRegistry(), runStore) {
+                @Override
+                protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                    openAiCalls.incrementAndGet();
+                    return MAPPER.readTree("""
+                            {
+                              "id": "resp_resumed",
+                              "output": [
+                                { "type": "message", "content": [ { "type": "output_text", "text": "a resumed" } ] }
+                              ]
+                            }
+                            """);
+                }
+            };
+
+            Router router = new Router();
+            OpenaiHandler handler = new OpenaiHandler(llmService);
+            router.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(verifier, handler::listRuns));
+            router.addRoute(HttpMethod.GET, "/runs/{id}", AuthFilter.requireAuth(verifier, handler::getRun));
+            router.addRoute(HttpMethod.GET, "/runs/{id}/events", AuthFilter.requireAuth(verifier, handler::streamRunEvents));
+            router.addRoute(HttpMethod.POST, "/resume", AuthFilter.requireAuth(verifier, handler::resume));
+
+            // User A sees only run-a
+            FullHttpResponse listARes = dispatch(router, HttpMethod.GET, "/runs", "Bearer " + tokenA, "");
+            try {
+                assertEquals(HttpResponseStatus.OK, listARes.status());
+                JsonNode runsA = MAPPER.readTree(listARes.content().toString(CharsetUtil.UTF_8)).path("runs");
+                assertEquals(1, runsA.size());
+                assertEquals("run-a", runsA.get(0).path("run_id").asText());
+            } finally {
+                listARes.release();
+            }
+
+            // User B sees only run-b
+            FullHttpResponse listBRes = dispatch(router, HttpMethod.GET, "/runs", "Bearer " + tokenB, "");
+            try {
+                assertEquals(HttpResponseStatus.OK, listBRes.status());
+                JsonNode runsB = MAPPER.readTree(listBRes.content().toString(CharsetUtil.UTF_8)).path("runs");
+                assertEquals(1, runsB.size());
+                assertEquals("run-b", runsB.get(0).path("run_id").asText());
+            } finally {
+                listBRes.release();
+            }
+
+            // User A can GET /runs/run-a with full details
+            FullHttpResponse getOwnRes = dispatch(router, HttpMethod.GET, "/runs/run-a", "Bearer " + tokenA, "");
+            try {
+                assertEquals(HttpResponseStatus.OK, getOwnRes.status());
+                JsonNode detail = MAPPER.readTree(getOwnRes.content().toString(CharsetUtil.UTF_8));
+                assertEquals("run-a", detail.path("run_id").asText());
+                assertEquals("user-a", detail.path("user_id").asText());
+                assertEquals("cid-a", detail.path("container_id").asText());
+                assertEquals("user a prompt", detail.path("prompt").asText());
+                assertEquals(1, detail.path("current_tool_calls").size());
+            } finally {
+                getOwnRes.release();
+            }
+
+            // User B gets 403 on GET /runs/run-a and GET /runs/run-a/events
+            FullHttpResponse getOtherRes = dispatch(router, HttpMethod.GET, "/runs/run-a", "Bearer " + tokenB, "");
+            try {
+                assertEquals(HttpResponseStatus.FORBIDDEN, getOtherRes.status());
+            } finally {
+                getOtherRes.release();
+            }
+
+            FullHttpResponse sseOtherRes = dispatch(router, HttpMethod.GET, "/runs/run-a/events", "Bearer " + tokenB, "");
+            try {
+                assertEquals(HttpResponseStatus.FORBIDDEN, sseOtherRes.status());
+            } finally {
+                sseOtherRes.release();
+            }
+
+            // Unknown id -> 404
+            FullHttpResponse missingRes = dispatch(router, HttpMethod.GET, "/runs/nonexistent", "Bearer " + tokenA, "");
+            try {
+                assertEquals(HttpResponseStatus.NOT_FOUND, missingRes.status());
+            } finally {
+                missingRes.release();
+            }
+
+            // User B gets 403 on POST /resume for run-a without touching OpenAI
+            FullHttpResponse resumeOtherRes = dispatch(router, HttpMethod.POST, "/resume", "Bearer " + tokenB, "{\"run_id\":\"run-a\"}");
+            try {
+                assertEquals(HttpResponseStatus.FORBIDDEN, resumeOtherRes.status());
+                assertEquals(0, openAiCalls.get());
+            } finally {
+                resumeOtherRes.release();
+            }
+
+            // User A can POST /resume for run-a
+            FullHttpResponse resumeOwnRes = dispatch(router, HttpMethod.POST, "/resume", "Bearer " + tokenA, "{\"run_id\":\"run-a\"}");
+            try {
+                assertEquals(HttpResponseStatus.OK, resumeOwnRes.status());
+                JsonNode resumed = MAPPER.readTree(resumeOwnRes.content().toString(CharsetUtil.UTF_8));
+                assertEquals("a resumed", resumed.path("response").asText());
+                assertEquals(1, openAiCalls.get());
+            } finally {
+                resumeOwnRes.release();
+            }
+        } finally {
+            authServer.stop(0);
+        }
+    }
+
+    @Test
     void revokedSessionAndUnreachableAuthFailClosed() throws Exception {
         HttpServer revokedServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         revokedServer.createContext("/validate", ex -> {

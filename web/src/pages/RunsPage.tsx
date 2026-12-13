@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import StatusMark from '../components/reactbits/StatusMark';
-import { MAX_TOOL_STEPS, MODEL, fetchBackendRuns, listRuns, type BackendRunSummary, type RunSummary } from '../lib/harness';
+import { useAuth } from '../lib/auth';
+import { listRuns, startRun, type RunSummary } from '../lib/harness';
 import { STATUS_LABEL, STATUS_MARK, fmtAgo, fmtCost, fmtDuration, fmtTokens, shortId } from '../lib/format';
 import { useDocumentTitle, useNow } from '../lib/hooks';
 
@@ -17,46 +18,49 @@ const matches = (run: RunSummary, filter: Filter) => {
 export default function RunsPage() {
   useDocumentTitle('Runs');
 
+  const navigate = useNavigate();
+  const auth = useAuth();
   const now = useNow(1000);
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
-  const [backendRuns, setBackendRuns] = useState<{ rows: BackendRunSummary[]; loadedAt: number } | null>(null);
+  const [prompt, setPrompt] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    fetchBackendRuns().then((rows) => {
-      if (active && rows) {
-        setBackendRuns({ rows, loadedAt: Date.now() });
-      }
-    });
-    return () => {
-      active = false;
-    };
+  const reload = useCallback(async () => {
+    setLoadError(null);
+    try {
+      const next = await listRuns();
+      setRuns(next);
+    } catch (cause) {
+      setLoadError(cause instanceof Error ? cause.message : 'Failed to load runs.');
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  const runs = useMemo(() => {
-    const fixtureRuns = listRuns();
-    if (!backendRuns || backendRuns.rows.length === 0) {
-      return fixtureRuns;
+  useEffect(() => {
+    void reload();
+  }, [auth.email, reload]);
+
+  const submitPrompt = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = prompt.trim();
+    if (!trimmed || submitting) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const result = await startRun(trimmed);
+      setPrompt('');
+      navigate(`/runs/${result.runId}`);
+    } catch (cause) {
+      setSubmitError(cause instanceof Error ? cause.message : 'Failed to start run.');
+      setSubmitting(false);
     }
-    const fixtureIds = new Set(fixtureRuns.map((r) => r.runId));
-    const liveMapped: RunSummary[] = backendRuns.rows
-      .filter((r) => !fixtureIds.has(r.run_id))
-      .map((r) => ({
-        runId: r.run_id,
-        title: `Run ${shortId(r.run_id)}`,
-        prompt: r.user_id ? `owner ${r.user_id}` : 'persisted harness run',
-        status: r.status,
-        model: MODEL,
-        steps: r.step,
-        maxSteps: MAX_TOOL_STEPS,
-        tokens: 0,
-        costUsd: 0,
-        elapsedMs: 0,
-        startedAt: backendRuns.loadedAt
-      }));
-    return [...liveMapped, ...fixtureRuns];
-  }, [backendRuns]);
+  };
 
   const counts = useMemo(
     () => ({
@@ -89,6 +93,22 @@ export default function RunsPage() {
           {counts.all} runs · {counts.running} running · {counts.failed} failed · {fmtCost(totalCost)} total
         </div>
       </div>
+
+      <form className="new-run" onSubmit={submitPrompt}>
+        <input
+          className="new-run__input"
+          value={prompt}
+          onChange={(event) => setPrompt(event.target.value)}
+          placeholder="new run prompt → POST /api/chat"
+          aria-label="New run prompt"
+          disabled={submitting}
+        />
+        <button className="new-run__btn" type="submit" disabled={submitting || !prompt.trim()}>
+          {submitting ? 'starting…' : 'Run'}
+        </button>
+      </form>
+      {submitError ? <div className="new-run__err">{submitError}</div> : null}
+      {loadError ? <div className="new-run__err">{loadError}</div> : null}
 
       <div className="toolbar">
         <div className="filters">
@@ -148,17 +168,25 @@ export default function RunsPage() {
 
         {visible.length === 0 ? (
           <div className="runs__empty">
-            <span className="mono">no runs match this filter</span>
-            <button
-              type="button"
-              className="runs__reset"
-              onClick={() => {
-                setFilter('all');
-                setQuery('');
-              }}
-            >
-              clear filters
-            </button>
+            <span className="mono">
+              {loading
+                ? 'loading runs…'
+                : runs.length === 0
+                  ? 'no runs for this account yet'
+                  : 'no runs match this filter'}
+            </span>
+            {runs.length > 0 ? (
+              <button
+                type="button"
+                className="runs__reset"
+                onClick={() => {
+                  setFilter('all');
+                  setQuery('');
+                }}
+              >
+                clear filters
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>

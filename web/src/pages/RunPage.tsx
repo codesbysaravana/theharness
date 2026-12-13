@@ -1,8 +1,9 @@
+import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import Counter from '../components/reactbits/Counter';
 import StatusMark from '../components/reactbits/StatusMark';
 import TraceTree from '../components/TraceTree';
-import { SERVER } from '../lib/harness';
+import { ResumeConflictError, SERVER, resumeRun } from '../lib/harness';
 import { STATUS_LABEL, STATUS_MARK, fmtClock, fmtDate, fmtDuration, shortId } from '../lib/format';
 import { useDocumentTitle, useNow, useRun } from '../lib/hooks';
 
@@ -22,7 +23,12 @@ function RunSkeleton() {
 
 export default function RunPage() {
   const { runId } = useParams();
-  const run = useRun(runId);
+  const [streamKey, setStreamKey] = useState(0);
+  const [resuming, setResuming] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [needsRetryFlag, setNeedsRetryFlag] = useState(false);
+
+  const run = useRun(runId, streamKey);
   const now = useNow(1000);
   useDocumentTitle(run ? run.title : 'Run');
 
@@ -52,6 +58,26 @@ export default function RunPage() {
   const cost = requests.reduce((sum, event) => sum + (event.costUsd ?? 0), 0);
   const elapsed = (run.endedAt ?? now) - run.startedAt;
   const live = run.status === 'RUNNING' || run.status === 'IN_PROGRESS';
+  const canResume = run.status === 'FAILED' || (run.status === 'RUNNING' && run.hasInterruptedTool);
+  const showRetryOption = needsRetryFlag || Boolean(run.hasInterruptedTool);
+
+  const handleResume = async (retryRunning: boolean) => {
+    if (!runId || resuming) return;
+    setResuming(true);
+    setResumeError(null);
+    try {
+      await resumeRun(runId, retryRunning);
+      setNeedsRetryFlag(false);
+      setStreamKey((k) => k + 1);
+    } catch (cause) {
+      if (cause instanceof ResumeConflictError) {
+        setNeedsRetryFlag(true);
+      }
+      setResumeError(cause instanceof Error ? cause.message : 'Resume failed.');
+    } finally {
+      setResuming(false);
+    }
+  };
 
   return (
     <div className="run">
@@ -59,7 +85,33 @@ export default function RunPage() {
         ← runs
       </Link>
 
-      <h1 className="run-title">{run.title}</h1>
+      <div className="run-head">
+        <h1 className="run-title">{run.title}</h1>
+        {canResume ? (
+          <div className="run-actions">
+            <button
+              type="button"
+              className="run-resume"
+              onClick={() => void handleResume(false)}
+              disabled={resuming}
+            >
+              {resuming ? 'resuming…' : 'Resume'}
+            </button>
+            {showRetryOption ? (
+              <button
+                type="button"
+                className="run-resume run-resume--retry"
+                onClick={() => void handleResume(true)}
+                disabled={resuming}
+              >
+                Retry interrupted tool
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {resumeError ? <div className="run-action-err">{resumeError}</div> : null}
 
       <div className="run-meta">
         <StatusMark status={STATUS_MARK[run.status]} size={12} strokeWidth={1.4} strike={false} />
@@ -68,6 +120,12 @@ export default function RunPage() {
         <span className="mono">{fmtDuration(elapsed)}</span>
         <span className="sep">·</span>
         <span className="mono">{run.model}</span>
+        {run.containerId ? (
+          <>
+            <span className="sep">·</span>
+            <span className="mono">sandbox {shortId(run.containerId)}</span>
+          </>
+        ) : null}
         <span className="sep">·</span>
         <span className="run-meta__id">run {run.runId}</span>
       </div>

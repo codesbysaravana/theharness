@@ -580,8 +580,14 @@ class LLMServiceTest {
                 copy.currentToolCalls = record.currentToolCalls == null
                         ? new ArrayList<>()
                         : new ArrayList<>(record.currentToolCalls);
+                copy.events = record.events == null
+                        ? new ArrayList<>()
+                        : new ArrayList<>(record.events);
                 copy.prompt = record.prompt;
                 copy.finalResponse = record.finalResponse;
+                copy.error = record.error;
+                copy.startedAt = record.startedAt;
+                copy.endedAt = record.endedAt;
                 backing.put(record.runId, copy);
             }
 
@@ -599,8 +605,14 @@ class LLMServiceTest {
                 copy.lastResponseId = stored.lastResponseId;
                 copy.containerId = stored.containerId;
                 copy.currentToolCalls = new ArrayList<>(stored.currentToolCalls);
+                copy.events = stored.events == null
+                        ? new ArrayList<>()
+                        : new ArrayList<>(stored.events);
                 copy.prompt = stored.prompt;
                 copy.finalResponse = stored.finalResponse;
+                copy.error = stored.error;
+                copy.startedAt = stored.startedAt;
+                copy.endedAt = stored.endedAt;
                 return Optional.of(copy);
             }
         };

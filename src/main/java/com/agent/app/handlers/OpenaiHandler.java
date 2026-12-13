@@ -3,7 +3,12 @@ package com.agent.app.handlers;
 import com.agent.app.auth.AuthFilter;
 import com.agent.app.auth.AuthVerifier.AuthPrincipal;
 import com.agent.app.router.RouteHandler;
+import com.agent.app.router.Router;
 import com.agent.app.runs.RunRecord;
+import com.agent.app.runs.RunRecord.ToolCall;
+import com.agent.app.runs.RunRecord.ToolCallStatus;
+import com.agent.app.runs.RunRecord.TraceEvent;
+import com.agent.app.runs.RunStatus;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.LLMService.RunResult;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -14,18 +19,26 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.DefaultHttpContent;
+import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.util.CharsetUtil;
 
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class OpenaiHandler implements RouteHandler {
 
@@ -51,9 +64,15 @@ public class OpenaiHandler implements RouteHandler {
         }
 
         String runId = UUID.randomUUID().toString();
-        AuthPrincipal principal = ctx.channel().attr(AuthFilter.PRINCIPAL_ATTR).get();
-        String userId = principal != null ? principal.userId() : null;
-        completeRunAsync(ctx, keepAlive, runId, llmService.startAsync(runId, prompt, userId));
+        String userId = callerUserId(ctx);
+        boolean async = json.path("async").asBoolean(false);
+        CompletableFuture<RunResult> future = llmService.startAsync(runId, prompt, userId);
+
+        if (async) {
+            sendJson(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
+            return;
+        }
+        completeRunAsync(ctx, keepAlive, runId, future);
     }
 
     public void resume(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -70,12 +89,46 @@ public class OpenaiHandler implements RouteHandler {
         }
 
         boolean retryRunning = json.path("retry_running").asBoolean(false);
-        completeRunAsync(ctx, keepAlive, runId, llmService.resumeAsync(runId, retryRunning));
+        boolean async = json.path("async").asBoolean(false);
+        String userId = callerUserId(ctx);
+
+        if (!async) {
+            completeRunAsync(ctx, keepAlive, runId, llmService.resumeAsync(runId, retryRunning, userId));
+            return;
+        }
+
+        llmService.getRunAsync(runId, userId).whenComplete((record, err) ->
+                ctx.executor().execute(() -> {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
+                    if (err != null) {
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
+                        return;
+                    }
+                    if (record.status == RunStatus.COMPLETED) {
+                        sendJson(ctx, HttpResponseStatus.OK, runResultJson(new RunResult(record.runId, record.finalResponse)), keepAlive);
+                        return;
+                    }
+                    if (!retryRunning && hasRunningTool(record)) {
+                        sendJson(
+                                ctx,
+                                HttpResponseStatus.CONFLICT,
+                                errorJson(runId, "Tool call was interrupted while RUNNING; resume with retry_running=true to re-execute"),
+                                keepAlive
+                        );
+                        return;
+                    }
+                    llmService.resumeAsync(runId, retryRunning, userId);
+                    sendJson(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
+                })
+        );
     }
 
     public void listRuns(ChannelHandlerContext ctx, FullHttpRequest req) {
         boolean keepAlive = HttpUtil.isKeepAlive(req);
-        llmService.listRunsAsync().whenComplete((runs, err) ->
+        llmService.listRunsAsync(callerUserId(ctx)).whenComplete((runs, err) ->
                 ctx.executor().execute(() -> {
                     if (!ctx.channel().isActive()) {
                         return;
@@ -88,6 +141,140 @@ public class OpenaiHandler implements RouteHandler {
                     sendJson(ctx, HttpResponseStatus.OK, runsListJson(runs), keepAlive);
                 })
         );
+    }
+
+    public void getRun(ChannelHandlerContext ctx, FullHttpRequest req) {
+        boolean keepAlive = HttpUtil.isKeepAlive(req);
+        String runId = extractRunId(ctx, req);
+        if (runId == null || runId.isBlank()) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, "Missing run id"), keepAlive);
+            return;
+        }
+
+        llmService.getRunAsync(runId, callerUserId(ctx)).whenComplete((record, err) ->
+                ctx.executor().execute(() -> {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
+                    if (err != null) {
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
+                        return;
+                    }
+                    sendJson(ctx, HttpResponseStatus.OK, runDetailJson(record), keepAlive);
+                })
+        );
+    }
+
+    public void streamRunEvents(ChannelHandlerContext ctx, FullHttpRequest req) {
+        boolean keepAlive = HttpUtil.isKeepAlive(req);
+        String runId = extractRunId(ctx, req);
+        if (runId == null || runId.isBlank()) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, "Missing run id"), keepAlive);
+            return;
+        }
+
+        String userId = callerUserId(ctx);
+        AtomicBoolean closed = new AtomicBoolean(false);
+        AtomicReference<AutoCloseable> subscriptionRef = new AtomicReference<>();
+
+        AutoCloseable sub = llmService.subscribeRun(runId, snapshot ->
+                ctx.executor().execute(() -> {
+                    if (closed.get() || !ctx.channel().isActive()) {
+                        return;
+                    }
+                    boolean terminal = isTerminal(snapshot.status);
+                    sendSseEvent(ctx, terminal ? "done" : "update", runDetailJson(snapshot));
+                    if (terminal && closed.compareAndSet(false, true)) {
+                        closeQuietly(subscriptionRef.get());
+                        ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(ChannelFutureListener.CLOSE);
+                    }
+                })
+        );
+        subscriptionRef.set(sub);
+        ctx.channel().closeFuture().addListener(f -> {
+            closed.set(true);
+            closeQuietly(subscriptionRef.get());
+        });
+
+        llmService.getRunAsync(runId, userId).whenComplete((record, err) ->
+                ctx.executor().execute(() -> {
+                    if (closed.get() || !ctx.channel().isActive()) {
+                        closeQuietly(subscriptionRef.get());
+                        return;
+                    }
+                    if (err != null) {
+                        closed.set(true);
+                        closeQuietly(subscriptionRef.get());
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
+                        return;
+                    }
+
+                    HttpResponse headers = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+                    headers.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/event-stream; charset=UTF-8");
+                    headers.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-cache");
+                    headers.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+                    headers.headers().set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
+                    ctx.writeAndFlush(headers);
+
+                    boolean terminal = isTerminal(record.status);
+                    sendSseEvent(ctx, terminal ? "done" : "snapshot", runDetailJson(record));
+                    if (terminal && closed.compareAndSet(false, true)) {
+                        closeQuietly(subscriptionRef.get());
+                        ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(ChannelFutureListener.CLOSE);
+                    }
+                })
+        );
+    }
+
+    private static boolean hasRunningTool(RunRecord record) {
+        if (record.currentToolCalls == null) {
+            return false;
+        }
+        for (ToolCall tc : record.currentToolCalls) {
+            if (tc.status() == ToolCallStatus.RUNNING) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isTerminal(RunStatus status) {
+        return status == RunStatus.COMPLETED || status == RunStatus.FAILED;
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void sendSseEvent(ChannelHandlerContext ctx, String eventName, String jsonData) {
+        String frame = "event: " + eventName + "\ndata: " + jsonData + "\n\n";
+        ctx.writeAndFlush(new DefaultHttpContent(Unpooled.copiedBuffer(frame, CharsetUtil.UTF_8)));
+    }
+
+    private String extractRunId(ChannelHandlerContext ctx, FullHttpRequest req) {
+        String runId = Router.pathParam(ctx, "id");
+        if (runId != null && !runId.isBlank()) {
+            return runId;
+        }
+        String path = new QueryStringDecoder(req.uri()).path();
+        if (path.startsWith("/runs/")) {
+            String tail = path.substring("/runs/".length());
+            int slash = tail.indexOf('/');
+            return slash >= 0 ? tail.substring(0, slash) : tail;
+        }
+        return null;
+    }
+
+    private String callerUserId(ChannelHandlerContext ctx) {
+        AuthPrincipal principal = ctx.channel().attr(AuthFilter.PRINCIPAL_ATTR).get();
+        return principal != null ? principal.userId() : null;
     }
 
     private JsonNode parseJsonBody(ChannelHandlerContext ctx, FullHttpRequest req, boolean keepAlive) {
@@ -125,10 +312,27 @@ public class OpenaiHandler implements RouteHandler {
         if (cause instanceof IllegalArgumentException) {
             return HttpResponseStatus.BAD_REQUEST;
         }
+        if (cause instanceof SecurityException) {
+            return HttpResponseStatus.FORBIDDEN;
+        }
+        if (cause instanceof NoSuchElementException) {
+            return HttpResponseStatus.NOT_FOUND;
+        }
         if (cause instanceof IllegalStateException) {
             return HttpResponseStatus.CONFLICT;
         }
         return HttpResponseStatus.INTERNAL_SERVER_ERROR;
+    }
+
+    private String acceptedJson(String runId) {
+        try {
+            ObjectNode node = mapper.createObjectNode();
+            node.put("run_id", runId);
+            node.put("status", RunStatus.IN_PROGRESS.name());
+            return mapper.writeValueAsString(node);
+        } catch (Exception e) {
+            return "{\"error\":\"Failed to serialize response\"}";
+        }
     }
 
     private String runResultJson(RunResult result) {
@@ -148,20 +352,113 @@ public class OpenaiHandler implements RouteHandler {
             ArrayNode items = root.putArray("runs");
             for (RunRecord run : runs) {
                 ObjectNode item = items.addObject();
-                item.put("run_id", run.runId);
-                if (run.userId != null) {
-                    item.put("user_id", run.userId);
-                }
-                item.put("status", run.status != null ? run.status.name() : null);
-                item.put("step", run.step);
-                if (run.containerId != null) {
-                    item.put("container_id", run.containerId);
-                }
+                putRunSummaryFields(item, run);
             }
             return mapper.writeValueAsString(root);
         } catch (Exception e) {
             return "{\"error\":\"Failed to serialize runs\"}";
         }
+    }
+
+    private String runDetailJson(RunRecord run) {
+        try {
+            ObjectNode node = mapper.createObjectNode();
+            putRunSummaryFields(node, run);
+            if (run.lastResponseId != null) {
+                node.put("last_response_id", run.lastResponseId);
+            }
+            if (run.finalResponse != null) {
+                node.put("final_response", run.finalResponse);
+            }
+            ArrayNode calls = node.putArray("current_tool_calls");
+            if (run.currentToolCalls != null) {
+                for (ToolCall tc : run.currentToolCalls) {
+                    ObjectNode callNode = calls.addObject();
+                    callNode.put("call_id", tc.callId());
+                    callNode.put("name", tc.name());
+                    callNode.put("arguments", tc.arguments());
+                    callNode.put("status", tc.status() != null ? tc.status().name() : null);
+                    if (tc.output() != null) {
+                        callNode.put("output", tc.output());
+                    }
+                }
+            }
+            ArrayNode eventsNode = node.putArray("events");
+            if (run.events != null) {
+                for (TraceEvent ev : run.events) {
+                    ObjectNode evNode = eventsNode.addObject();
+                    evNode.put("id", ev.id());
+                    evNode.put("kind", ev.kind());
+                    evNode.put("depth", ev.depth());
+                    evNode.put("label", ev.label());
+                    if (ev.meta() != null) {
+                        evNode.put("meta", ev.meta());
+                    }
+                    if (ev.detail() != null) {
+                        ArrayNode detailArr = evNode.putArray("detail");
+                        for (List<String> pair : ev.detail()) {
+                            ArrayNode row = detailArr.addArray();
+                            for (String cell : pair) {
+                                row.add(cell);
+                            }
+                        }
+                    }
+                    if (ev.latencyMs() != null) {
+                        evNode.put("latency_ms", ev.latencyMs());
+                    }
+                    if (ev.tokensIn() != null) {
+                        evNode.put("tokens_in", ev.tokensIn());
+                    }
+                    if (ev.tokensOut() != null) {
+                        evNode.put("tokens_out", ev.tokensOut());
+                    }
+                    if (ev.costUsd() != null) {
+                        evNode.put("cost_usd", ev.costUsd());
+                    }
+                    if (ev.status() != null) {
+                        evNode.put("status", ev.status().name());
+                    }
+                    if (ev.error() != null) {
+                        evNode.put("error", ev.error());
+                    }
+                }
+            }
+            return mapper.writeValueAsString(node);
+        } catch (Exception e) {
+            return "{\"error\":\"Failed to serialize run\"}";
+        }
+    }
+
+    private void putRunSummaryFields(ObjectNode node, RunRecord run) {
+        node.put("run_id", run.runId);
+        if (run.userId != null) {
+            node.put("user_id", run.userId);
+        }
+        node.put("status", run.status != null ? run.status.name() : null);
+        node.put("step", run.step);
+        if (run.containerId != null) {
+            node.put("container_id", run.containerId);
+        }
+        if (run.prompt != null) {
+            node.put("prompt", run.prompt);
+        }
+        if (run.error != null) {
+            node.put("error", run.error);
+        }
+        if (run.startedAt > 0L) {
+            node.put("started_at", run.startedAt);
+        }
+        if (run.endedAt != null) {
+            node.put("ended_at", run.endedAt);
+        }
+        int totalTokens = 0;
+        if (run.events != null) {
+            for (TraceEvent ev : run.events) {
+                if (ev.tokensIn() != null) totalTokens += ev.tokensIn();
+                if (ev.tokensOut() != null) totalTokens += ev.tokensOut();
+            }
+        }
+        node.put("tokens", totalTokens);
     }
 
     private String errorJson(String runId, String message) {

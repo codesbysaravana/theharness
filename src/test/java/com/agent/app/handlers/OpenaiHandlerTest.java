@@ -7,30 +7,40 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.agent.app.App;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
+import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.LLMService.RunResult;
+import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.CharsetUtil;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class OpenaiHandlerTest {
 
@@ -213,6 +223,119 @@ class OpenaiHandlerTest {
         } finally {
             getRes.release();
         }
+    }
+
+    @Test
+    void asyncChatReturnsAcceptedAndStreamsLiveSseUntilDone(@TempDir Path tempDir) throws Exception {
+        FileRunStore store = new FileRunStore(tempDir);
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("ping", "Returns pong", null, args -> "pong"));
+
+        CountDownLatch step1Entered = new CountDownLatch(1);
+        CountDownLatch allowProceed = new CountDownLatch(1);
+
+        LLMService service = new LLMService(null, "test-key", registry, store) {
+            int calls = 0;
+
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    step1Entered.countDown();
+                    assertTrue(allowProceed.await(5, TimeUnit.SECONDS));
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "usage": { "input_tokens": 120, "output_tokens": 25 },
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "usage": { "input_tokens": 150, "output_tokens": 30 },
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "ponged" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service);
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", handler::streamRunEvents);
+        router.addRoute(HttpMethod.POST, "/chat", handler);
+
+        EmbeddedChannel chatChannel = new EmbeddedChannel(new DispatcherHandler(router));
+        chatChannel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.POST,
+                "/chat",
+                Unpooled.copiedBuffer("{\"prompt\":\"ping now\",\"async\":true}", CharsetUtil.UTF_8)
+        ));
+        chatChannel.runPendingTasks();
+        FullHttpResponse accepted = chatChannel.readOutbound();
+        String runId;
+        try {
+            assertEquals(HttpResponseStatus.ACCEPTED, accepted.status());
+            JsonNode json = mapper.readTree(accepted.content().toString(CharsetUtil.UTF_8));
+            runId = json.path("run_id").asText();
+            assertEquals("IN_PROGRESS", json.path("status").asText());
+        } finally {
+            accepted.release();
+        }
+
+        assertTrue(step1Entered.await(5, TimeUnit.SECONDS));
+
+        EmbeddedChannel sseChannel = new EmbeddedChannel(new DispatcherHandler(router));
+        sseChannel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/runs/" + runId + "/events"));
+
+        long headerDeadline = System.currentTimeMillis() + 5000;
+        HttpResponse sseHeaders = null;
+        while (sseHeaders == null && System.currentTimeMillis() < headerDeadline) {
+            sseChannel.runPendingTasks();
+            sseHeaders = sseChannel.readOutbound();
+            if (sseHeaders == null) {
+                Thread.sleep(10);
+            }
+        }
+        assertTrue(sseHeaders != null);
+        assertEquals(HttpResponseStatus.OK, sseHeaders.status());
+        assertTrue(sseHeaders.headers().get(HttpHeaderNames.CONTENT_TYPE).startsWith("text/event-stream"));
+
+        allowProceed.countDown();
+
+        StringBuilder streamText = new StringBuilder();
+        boolean sawLast = false;
+        long streamDeadline = System.currentTimeMillis() + 5000;
+        while (!sawLast && System.currentTimeMillis() < streamDeadline) {
+            sseChannel.runPendingTasks();
+            Object msg = sseChannel.readOutbound();
+            if (msg == null) {
+                Thread.sleep(10);
+                continue;
+            }
+            if (msg instanceof HttpContent content) {
+                streamText.append(content.content().toString(CharsetUtil.UTF_8));
+                if (msg instanceof LastHttpContent) {
+                    sawLast = true;
+                }
+                content.release();
+            }
+        }
+
+        assertTrue(sawLast, "Expected SSE stream to end with LastHttpContent");
+        String ssePayload = streamText.toString();
+        assertTrue(ssePayload.contains("event: snapshot\n"));
+        assertTrue(ssePayload.contains("event: update\n"));
+        assertTrue(ssePayload.contains("event: done\n"));
+        assertTrue(ssePayload.contains("\"final_response\":\"ponged\""));
+        assertEquals(0, service.subscriberCount(runId));
     }
 
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {

@@ -77,6 +77,8 @@ public class App {
 
         OpenaiHandler chatHandler = new OpenaiHandler(llmService);
         router.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(authVerifier, chatHandler::listRuns));
+        router.addRoute(HttpMethod.GET, "/runs/{id}", AuthFilter.requireAuth(authVerifier, chatHandler::getRun));
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", AuthFilter.requireAuth(authVerifier, chatHandler::streamRunEvents));
         router.addRoute(HttpMethod.POST, "/chat", AuthFilter.requireAuth(authVerifier, chatHandler));
         router.addRoute(HttpMethod.POST, "/resume", AuthFilter.requireAuth(authVerifier, chatHandler::resume));
 

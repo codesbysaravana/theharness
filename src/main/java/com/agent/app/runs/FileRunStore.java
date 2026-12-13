@@ -80,25 +80,7 @@ public class FileRunStore implements RunStore {
     @Override
     public Optional<RunRecord> load(String runId) {
         Path target = resolveRunFile(runId, ".json");
-        Path lockFile = resolveRunFile(runId, ".lock");
-
-        LockEntry entry = pin(lockFile);
-        entry.reentrantLock.lock();
-        FileChannel channel = null;
-        FileLock osLock = null;
-        try {
-            if (!entry.holdsOsLock) {
-                channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                osLock = channel.lock();
-            }
-            return readSnapshot(target, runId);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to load run record: " + runId, e);
-        } finally {
-            releaseOsLockQuietly(osLock, channel);
-            entry.reentrantLock.unlock();
-            unpin(lockFile, entry);
-        }
+        return readWithFallback(target, runId);
     }
 
     @Override
@@ -119,7 +101,7 @@ public class FileRunStore implements RunStore {
         for (Path file : jsonFiles) {
             String fileName = file.getFileName().toString();
             String runId = fileName.substring(0, fileName.length() - ".json".length());
-            readForListing(file, runId).ifPresent(records::add);
+            readWithFallback(file, runId).ifPresent(records::add);
         }
         return records;
     }
@@ -187,7 +169,7 @@ public class FileRunStore implements RunStore {
         return count;
     }
 
-    private Optional<RunRecord> readForListing(Path target, String runId) {
+    private Optional<RunRecord> readWithFallback(Path target, String runId) {
         Path lockFile = resolveRunFile(runId, ".lock");
         LockEntry entry = pin(lockFile);
         if (!entry.reentrantLock.tryLock()) {

@@ -105,7 +105,7 @@ export default function Shell() {
             {i < STACK.length - 1 ? <span className="sep">·</span> : null}
           </span>
         ))}
-        <span className="footer__right">fixtures: web/src/lib/harness.ts</span>
+        <span className="footer__right">live: /api/runs · sse</span>
       </footer>
     </div>
   );

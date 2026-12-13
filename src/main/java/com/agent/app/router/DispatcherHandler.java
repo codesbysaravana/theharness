@@ -26,15 +26,16 @@ public class DispatcherHandler extends SimpleChannelInboundHandler<FullHttpReque
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) throws Exception {
         String path = new QueryStringDecoder(req.uri()).path();
-        RouteHandler handler = router.getHandler(req.method(), path);
+        Router.Match match = router.match(req.method(), path);
 
-        if (handler == null) {
+        if (match == null) {
             sendError(ctx, HttpResponseStatus.NOT_FOUND, "Route not found: " + req.method() + " " + path,
                     HttpUtil.isKeepAlive(req));
             return;
         }
 
-        handler.handle(ctx, req);
+        ctx.channel().attr(Router.PATH_PARAMS_ATTR).set(match.params());
+        match.handler().handle(ctx, req);
     }
 
     @Override

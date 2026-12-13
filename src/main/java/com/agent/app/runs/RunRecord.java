@@ -20,6 +20,21 @@ public class RunRecord {
             String output
     ) {}
 
+    public record TraceEvent(
+            String id,
+            String kind,
+            int depth,
+            String label,
+            String meta,
+            List<List<String>> detail,
+            Long latencyMs,
+            Integer tokensIn,
+            Integer tokensOut,
+            Double costUsd,
+            ToolCallStatus status,
+            String error
+    ) {}
+
     public String runId;
     public String userId;
     public RunStatus status;
@@ -27,8 +42,12 @@ public class RunRecord {
     public String lastResponseId;
     public String containerId;
     public List<ToolCall> currentToolCalls = new ArrayList<>();
+    public List<TraceEvent> events = new ArrayList<>();
     public String prompt;
     public String finalResponse;
+    public String error;
+    public long startedAt;
+    public Long endedAt;
 
     public RunRecord() {}
 
@@ -37,5 +56,6 @@ public class RunRecord {
         this.prompt = prompt;
         this.status = RunStatus.IN_PROGRESS;
         this.step = 0;
+        this.startedAt = System.currentTimeMillis();
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { subscribeRun, type Run } from './harness';
 
 const SUFFIX = 'theharness console';
@@ -21,24 +21,27 @@ export function useDocumentTitle(title: string) {
 }
 
 /**
- * Subscribes to one run. `undefined` while loading, `null` when the id is unknown.
- * A live run fills in over time; a finished run arrives in one update.
+ * Subscribes to one run over live SSE. `undefined` while loading, `null` when unknown/forbidden.
  */
-export function useRun(runId: string | undefined): Run | null | undefined {
-  const [run, setRun] = useState<Run | null | undefined>(undefined);
-  const mounted = useRef(runId);
+export function useRun(runId: string | undefined, refreshNonce = 0): Run | null | undefined {
+  const [state, setState] = useState<{ key: string; run: Run | null | undefined }>({
+    key: '',
+    run: undefined
+  });
+
+  const currentKey = runId ? `${runId}:${refreshNonce}` : '';
 
   useEffect(() => {
     if (!runId) {
-      setRun(null);
       return;
     }
-    if (mounted.current !== runId) {
-      mounted.current = runId;
-      setRun(undefined);
-    }
-    return subscribeRun(runId, setRun);
-  }, [runId]);
+    return subscribeRun(runId, (next) => {
+      setState({ key: currentKey, run: next });
+    });
+  }, [runId, currentKey]);
 
-  return run;
+  if (!runId) {
+    return null;
+  }
+  return state.key === currentKey ? state.run : undefined;
 }
