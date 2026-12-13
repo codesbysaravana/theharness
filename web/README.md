@@ -18,10 +18,22 @@ npm run preview    # serve the built bundle
 | Piece | Why |
 | --- | --- |
 | React 19 + Vite | the stack you asked for; `tsc -b` runs before every build |
-| `react-router-dom` | client-side routes: `/runs`, `/runs/:runId`, `/signin` |
+| `react-router-dom` | client-side routes: `/`, `/runs`, `/runs/:runId`, `/signin` |
 | `lenis` | smooth document scrolling, including route-change scroll reset |
 | React Bits | three copy-in components, vendored in `src/components/reactbits` (see its README) |
 | Geist / Geist Mono (`@fontsource-variable`) | self-hosted, so the console renders the same offline |
+
+## The landing page
+
+`/` is a marketing page, and it is deliberately separate from the console:
+
+- It is a lazy route in `src/App.tsx`, outside `Shell`, so it never passes through the auth gate.
+- `src/pages/landing/` is the only place that imports `gsap` and `ScrollTrigger`. Vite puts them in
+  their own chunk (`LandingPage-*.js`), so the console bundle does not grow.
+- Its styles live in `src/pages/landing/landing.css`, scoped under `.lp`. It reads the tokens in
+  `tokens.css` and writes none of them.
+- `src/pages/landing/data.ts` holds the copy, the endpoint list and the demo trace. The trace is
+  illustrative and the page labels it that way.
 
 ## Where things live
 
