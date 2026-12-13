@@ -341,18 +341,37 @@ public class LLMService {
     }
 
     private static RunStore inMemoryRunStore() {
+        final class LockEntry {
+            final ReentrantLock reentrantLock = new ReentrantLock();
+            int refs = 0;
+        }
+
         Map<String, RunRecord> store = new ConcurrentHashMap<>();
-        ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
+        ConcurrentHashMap<String, LockEntry> locks = new ConcurrentHashMap<>();
         return new RunStore() {
             @Override
             public void save(RunRecord record) {
-                store.put(record.runId, copyOf(record));
+                LockEntry entry = pin(record.runId);
+                entry.reentrantLock.lock();
+                try {
+                    store.put(record.runId, copyOf(record));
+                } finally {
+                    entry.reentrantLock.unlock();
+                    unpin(record.runId, entry);
+                }
             }
 
             @Override
             public Optional<RunRecord> load(String runId) {
-                RunRecord stored = store.get(runId);
-                return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
+                LockEntry entry = pin(runId);
+                entry.reentrantLock.lock();
+                try {
+                    RunRecord stored = store.get(runId);
+                    return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
+                } finally {
+                    entry.reentrantLock.unlock();
+                    unpin(runId, entry);
+                }
             }
 
             @Override
@@ -366,11 +385,33 @@ public class LLMService {
 
             @Override
             public RunLock acquireLock(String runId) {
-                ReentrantLock lock = locks.computeIfAbsent(runId, k -> new ReentrantLock());
-                if (!lock.tryLock()) {
+                LockEntry entry = pin(runId);
+                if (entry.reentrantLock.isHeldByCurrentThread() || !entry.reentrantLock.tryLock()) {
+                    unpin(runId, entry);
                     throw new IllegalStateException("Run is already locked: " + runId);
                 }
-                return lock::unlock;
+                return () -> {
+                    entry.reentrantLock.unlock();
+                    unpin(runId, entry);
+                };
+            }
+
+            private LockEntry pin(String runId) {
+                return locks.compute(runId, (k, existing) -> {
+                    LockEntry entry = existing != null ? existing : new LockEntry();
+                    entry.refs++;
+                    return entry;
+                });
+            }
+
+            private void unpin(String runId, LockEntry entry) {
+                locks.computeIfPresent(runId, (k, existing) -> {
+                    if (existing != entry) {
+                        return existing;
+                    }
+                    existing.refs--;
+                    return existing.refs == 0 ? null : existing;
+                });
             }
 
             private RunRecord copyOf(RunRecord source) {
