@@ -63,12 +63,12 @@ export interface RunSummary {
   error?: string;
 }
 
-export const MODEL = 'gpt-5-nano';
+export const MODEL = 'gpt-4o-mini';
 export const MAX_TOOL_STEPS = 5;
 export const SERVER = ':8082';
 
-const RATE_IN_PER_M = 0.05;
-const RATE_OUT_PER_M = 0.4;
+const RATE_IN_PER_M = 0.15;
+const RATE_OUT_PER_M = 0.6;
 const costOf = (tokensIn = 0, tokensOut = 0) =>
   (tokensIn / 1_000_000) * RATE_IN_PER_M + (tokensOut / 1_000_000) * RATE_OUT_PER_M;
 

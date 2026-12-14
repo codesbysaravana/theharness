@@ -1,18 +1,11 @@
 package com.agent.app.tools;
 
-import com.agent.app.config.Config;
-
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.regex.Pattern;
 
-/**
- * Everything a sandbox container is built from: which image, how much of the machine it may use,
- * whether it gets a network at all, and where its workspace lives on the host.
- *
- * Every field is validated here rather than at the docker command line, because these values come
- * from environment variables and end up as {@code docker run} arguments.
- */
+import com.agent.app.config.Config;
+
 public record SandboxSpec(
         String image,
         String network,

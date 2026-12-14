@@ -342,11 +342,11 @@ public class LLMService {
                 saveAndPublish(record);
 
                 ObjectNode body = mapper.createObjectNode();
-                body.put("model", "gpt-5-nano");
+                body.put("model", "gpt-4o-mini");
                 if (!toolRegistry.isEmpty()) {
                     body.set("tools", toolRegistry.toToolsJson(mapper));
                 }
-                String reqMeta = "gpt-5-nano";
+                String reqMeta = "gpt-4o-mini";
                 if (record.lastResponseId == null) {
                     body.put("input", record.prompt);
                 } else {
