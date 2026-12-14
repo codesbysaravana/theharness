@@ -36,9 +36,51 @@ public class Config {
         return (url != null && !url.isBlank()) ? url.replaceAll("/+$", "") : DEFAULT_AUTH_SERVICE_URL;
     }
 
+    public static String getSandboxImage() {
+        return getOrDefault("SANDBOX_IMAGE", "theharness-sandbox:latest");
+    }
+
+    /**
+     * {@code none} by default: a shell driven by a model does not get a network unless someone says so.
+     * Set {@code SANDBOX_NETWORK=bridge} when a run has to install packages.
+     */
+    public static String getSandboxNetwork() {
+        return getOrDefault("SANDBOX_NETWORK", "none");
+    }
+
+    public static String getSandboxMemory() {
+        return getOrDefault("SANDBOX_MEMORY", "1g");
+    }
+
+    public static String getSandboxCpus() {
+        return getOrDefault("SANDBOX_CPUS", "1.0");
+    }
+
+    public static int getSandboxPidsLimit() {
+        String value = get("SANDBOX_PIDS_LIMIT");
+        if (value == null || value.isBlank()) {
+            return 256;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("SANDBOX_PIDS_LIMIT must be a whole number, got: " + value);
+        }
+    }
+
+    public static Path getSandboxWorkspaceDir() {
+        String value = get("SANDBOX_WORKSPACE_DIR");
+        return Path.of(value == null || value.isBlank() ? "workspaces" : value.trim());
+    }
+
     public static String get(String key) {
         String value = System.getenv(key);
         return (value != null && !value.isBlank()) ? value : DOT_ENV.get(key);
+    }
+
+    private static String getOrDefault(String key, String fallback) {
+        String value = get(key);
+        return (value != null && !value.isBlank()) ? value.trim() : fallback;
     }
 
     static Map<String, String> loadDotEnv(Path path) {

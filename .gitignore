@@ -22,3 +22,6 @@ Thumbs.db
 
 notes.txt
 *.txt
+
+# Sandbox workspaces, one directory per run
+/workspaces/
