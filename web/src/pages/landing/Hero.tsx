@@ -94,7 +94,6 @@ export default function Hero() {
 
   return (
     <header className="lp-hero" ref={scope}>
-      <div className="lp-hero__glow" aria-hidden="true" />
       <div className="lp-hero__grid" aria-hidden="true" />
 
       <div className="lp-hero__top">
@@ -163,15 +162,6 @@ export default function Hero() {
               <span>3 of 128</span>
             </div>
 
-            <div className="lp-frame__spark" aria-hidden="true">
-              {[18, 34, 12, 46, 28, 62, 22, 40, 16, 54, 30, 74, 26, 88].map((height, index) => (
-                <i key={index} style={{ height: `${height}%` }} data-last={index === 13 ? '1' : '0'} />
-              ))}
-            </div>
-            <div className="lp-frame__spark-label">
-              <span>14.21s</span>
-              <span>9 events</span>
-            </div>
           </div>
 
           <div className="lp-frame__head">

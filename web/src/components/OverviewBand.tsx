@@ -147,7 +147,10 @@ export default function OverviewBand({ runs, now }: Props) {
                   {day.ok > 0 ? <span className="chart__seg chart__seg--ok" style={{ flexGrow: day.ok }} /> : null}
                 </div>
                 <span className="chart__tick">
-                  {index === 0 || index === days.buckets.length - 1 || (index % 3 === 0 && index < days.buckets.length - 2)
+                  {days.windowDays <= 7 ||
+                  index === 0 ||
+                  index === days.buckets.length - 1 ||
+                  (index % 3 === 0 && index < days.buckets.length - 2)
                     ? fmtDate(day.start).slice(5)
                     : ''}
                 </span>
