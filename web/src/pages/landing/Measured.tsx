@@ -17,7 +17,7 @@ export default function Measured() {
   return (
     <section className="lp-section" id="measured" ref={scope}>
       <div className="lp-section__head">
-        <p className="lp-eyebrow">05 / measured</p>
+        <p className="lp-eyebrow">05 / limits</p>
         <h2 className="lp-h2">
           Numbers from the <span className="lp-serif">code</span>.
         </h2>

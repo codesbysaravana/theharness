@@ -238,9 +238,9 @@ export const measures: Measure[] = [
 
 export const navLinks = [
   { href: '#trace', label: 'Trace' },
-  { href: '#shape', label: 'Shape' },
-  { href: '#surface', label: 'Surface' },
-  { href: '#measured', label: 'Measured' }
+  { href: '#shape', label: 'Architecture' },
+  { href: '#surface', label: 'Routes' },
+  { href: '#measured', label: 'Limits' }
 ];
 
 export const repoUrl = 'https://github.com/codesbysaravana/theharness';

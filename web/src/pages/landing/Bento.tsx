@@ -1,4 +1,3 @@
-import { useCallback, type PointerEvent } from 'react';
 import { features, type Feature } from './data';
 import { gsap, prefersReducedMotion, useGsapScope } from './useGsap';
 
@@ -27,11 +26,26 @@ function Visual({ kind }: { kind: Feature['visual'] }) {
   }
 
   if (kind === 'threads') {
+    // Same key/value shape as the Netty card: two visuals in one grid that are
+    // drawn differently is the thing that reads as assembled rather than made.
     return (
-      <div className="lp-viz-threads" aria-hidden="true">
-        {Array.from({ length: 42 }, (_, index) => (
-          <i key={index} data-hot={index % 9 === 3 ? '1' : '0'} style={{ animationDelay: `${(index % 7) * 0.22}s` }} />
-        ))}
+      <div className="lp-viz-edge" aria-hidden="true">
+        <div>
+          <i>event loop</i>
+          <b>1 thread</b>
+        </div>
+        <div>
+          <i>model call</i>
+          <b>1 virtual</b>
+        </div>
+        <div>
+          <i>blocked</i>
+          <b>0</b>
+        </div>
+        <div>
+          <i>in flight</i>
+          <b>100</b>
+        </div>
       </div>
     );
   }
@@ -96,21 +110,6 @@ export default function Bento() {
     });
   }, []);
 
-  const onMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    const card = event.currentTarget;
-    const rect = card.getBoundingClientRect();
-    const nx = (event.clientX - rect.left) / rect.width;
-    const ny = (event.clientY - rect.top) / rect.height;
-    card.style.setProperty('--sx', `${(nx * 100).toFixed(1)}%`);
-    card.style.setProperty('--sy', `${(ny * 100).toFixed(1)}%`);
-    if (prefersReducedMotion()) return;
-    card.style.transform = `perspective(900px) rotateX(${((ny - 0.5) * -3).toFixed(2)}deg) rotateY(${((nx - 0.5) * 4).toFixed(2)}deg)`;
-  }, []);
-
-  const onLeave = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    event.currentTarget.style.transform = '';
-  }, []);
-
   return (
     <section className="lp-section" ref={scope}>
       <div className="lp-section__head">
@@ -126,12 +125,7 @@ export default function Bento() {
 
       <div className="lp-bento">
         {features.map((feature, index) => (
-          <div
-            key={feature.index}
-            className={`lp-card ${spans[index]}`}
-            onPointerMove={onMove}
-            onPointerLeave={onLeave}
-          >
+          <div key={feature.index} className={`lp-card ${spans[index]}`}>
             <div>
               <span className="lp-card__index">{feature.index}</span>
               <h3 className="lp-card__title" style={{ marginTop: 12 }}>

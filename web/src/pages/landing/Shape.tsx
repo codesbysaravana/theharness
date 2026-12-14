@@ -1,5 +1,21 @@
 import { gsap, prefersReducedMotion, useGsapScope } from './useGsap';
 
+/**
+ * The code the section is talking about, verbatim from
+ * src/main/java/com/agent/app/services/LLMService.java:127.
+ */
+const CODE = [
+  'public CompletableFuture<String> generateAsync(String prompt) {',
+  '    return CompletableFuture.supplyAsync(() -> {',
+  '        try {',
+  '            return generate(prompt);',
+  '        } catch (Exception e) {',
+  '            throw new CompletionException(e);',
+  '        }',
+  '    }, VIRTUAL_EXECUTOR);',
+  '}'
+];
+
 export default function Shape() {
   const scope = useGsapScope<HTMLElement>((root) => {
     if (prefersReducedMotion()) return;
@@ -44,9 +60,9 @@ export default function Shape() {
     );
 
     timeline.fromTo(
-      root.querySelector('.lp-shape__img'),
-      { scale: 1.22, yPercent: -3 },
-      { scale: 1.02, yPercent: 1, ease: 'none', duration: 1 },
+      root.querySelector('.lp-shape__code'),
+      { yPercent: 3 },
+      { yPercent: -3, ease: 'none', duration: 1 },
       0
     );
   }, []);
@@ -55,10 +71,28 @@ export default function Shape() {
     <section className="lp-shape" id="shape" ref={scope}>
       <div className="lp-shape__pin">
         <div className="lp-shape__panel">
-          <div className="lp-shape__img" aria-hidden="true" />
+          <div className="lp-shape__code" aria-hidden="true">
+            <div className="lp-shape__code-head">
+              <span>LLMService.java</span>
+              <span>line 127</span>
+            </div>
+            <pre>
+              {CODE.map((line, index) => {
+                const [head, ...tail] = line.split('VIRTUAL_EXECUTOR');
+                return (
+                  <span key={index}>
+                    {head}
+                    {tail.length ? <span className="gold">VIRTUAL_EXECUTOR</span> : null}
+                    {tail.join('VIRTUAL_EXECUTOR')}
+                    {'\n'}
+                  </span>
+                );
+              })}
+            </pre>
+          </div>
           <div className="lp-shape__veil" aria-hidden="true" />
           <div className="lp-shape__text">
-            <p className="lp-eyebrow">02 / the shape</p>
+            <p className="lp-eyebrow">02 / architecture</p>
             <h2 className="lp-shape__h">
               Netty at the edge.
               <br />

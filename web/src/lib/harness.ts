@@ -127,7 +127,11 @@ function titleFromPrompt(prompt: string | undefined, runId: string): string {
     return `Run ${runId.slice(0, 8)}`;
   }
   const clean = prompt.trim();
-  return clean.length > 56 ? `${clean.slice(0, 56)}…` : clean;
+  if (clean.length <= 56) return clean;
+  const cut = clean.slice(0, 56);
+  const space = cut.lastIndexOf(' ');
+  // cut on a word boundary: a heading that ends "fix i…" reads as a bug
+  return `${(space > 24 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
 function mapTraceEvent(ev: BackendTraceEvent): TraceEvent {

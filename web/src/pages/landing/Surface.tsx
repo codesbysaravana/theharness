@@ -34,9 +34,9 @@ export default function Surface() {
       <div className="lp-surface__pin">
         <div className="lp-surface__track">
           <div className="lp-surface__lead">
-            <p className="lp-eyebrow">04 / the surface</p>
+            <p className="lp-eyebrow">04 / routes</p>
             <h2 className="lp-h2">
-              Six routes, all of <span className="lp-serif">them</span> real.
+              Six routes, all of them real.
             </h2>
             <p className="lp-section__note">
               Everything the console shows comes from these. Every route except <code>/health</code> goes

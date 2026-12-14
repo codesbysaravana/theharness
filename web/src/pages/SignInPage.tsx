@@ -51,11 +51,6 @@ export default function SignInPage() {
 
   return (
     <div className="signin">
-      <div className="aurora" aria-hidden="true">
-        <div className="aurora__blob aurora__blob--a" />
-        <div className="aurora__blob aurora__blob--b" />
-        <div className="aurora__blob aurora__blob--c" />
-      </div>
       <div className="grain">
         <Noise opacity={0.02} size={1.1} blendMode="soft-light" fps={12} />
       </div>
