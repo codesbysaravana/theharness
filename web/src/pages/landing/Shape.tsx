@@ -16,13 +16,30 @@ export default function Shape() {
         end: '+=680',
         pin: pin,
         scrub: 0.5,
-        anticipatePin: 1
+        anticipatePin: 1,
+        invalidateOnRefresh: true
       }
     });
 
-    timeline.to(
+    // The panel is laid out at the size it ends at and scaled down to the size
+    // it starts at, so the whole scene is a transform. Animating width and
+    // height relaid out the card and repainted its image on every frame.
+    const startScale = () => {
+      const pad = Math.min(Math.max(18, window.innerWidth * 0.034), 44);
+      return {
+        x: Math.min(1180, window.innerWidth - pad * 2) / window.innerWidth,
+        y: Math.min(window.innerHeight * 0.72, 640) / window.innerHeight
+      };
+    };
+
+    timeline.fromTo(
       panel,
-      { width: '100vw', height: '100svh', borderRadius: 0, ease: 'none', duration: 1 },
+      {
+        scaleX: () => startScale().x,
+        scaleY: () => startScale().y,
+        transformOrigin: '50% 50%'
+      },
+      { scaleX: 1, scaleY: 1, ease: 'none', duration: 1 },
       0
     );
 

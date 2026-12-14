@@ -36,12 +36,14 @@ export default function Hero() {
       });
     }
 
+    // The card tips away as it leaves. This used to be a clip-path polygon
+    // morph, which repainted the whole card every frame; a scale is composited.
     gsap.fromTo(
       '.lp-frame',
-      { clipPath: 'polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%)', borderRadius: 20 },
+      { scaleX: 1, scaleY: 1, transformOrigin: '50% 0%' },
       {
-        clipPath: 'polygon(0% 0%, 100% 0%, 100% 93%, 0% 100%)',
-        borderRadius: 34,
+        scaleX: 0.995,
+        scaleY: 0.94,
         ease: 'none',
         scrollTrigger: {
           trigger: '.lp-stage',
