@@ -2,6 +2,8 @@ package com.agent.app;
 
 import java.io.IOException;
 import java.time.ZonedDateTime;
+import java.util.HashSet;
+import java.util.Set;
 
 import com.agent.app.auth.AuthFilter;
 import com.agent.app.auth.AuthVerifier;
@@ -10,6 +12,8 @@ import com.agent.app.handlers.OpenaiHandler;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
+import com.agent.app.runs.RunRecord;
+import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
 import com.agent.app.tools.DockerCommandTool;
@@ -56,7 +60,8 @@ public class App {
         tools.register(DockerCommandTool.create());
 
         RunStore runStore = new FileRunStore();
-        LLMService llmService = new LLMService(tools, runStore);
+        reapOrphanedSandboxes(runStore);
+        LLMService llmService = new LLMService(tools, runStore, DockerCommandTool::removeContainerQuietly);
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
@@ -110,6 +115,23 @@ public class App {
             workerGroup.shutdownGracefully();
             bossGroup.shutdownGracefully();
         }   
+    }
+
+    /**
+     * A harness that dies mid-run leaves its containers behind. At startup, keep the containers whose
+     * run is still unfinished (the run adopts them by name when it resumes) and remove the rest.
+     */
+    private static void reapOrphanedSandboxes(RunStore runStore) {
+        Set<String> liveRunIds = new HashSet<>();
+        for (RunRecord record : runStore.listAll()) {
+            if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
+                liveRunIds.add(record.runId);
+            }
+        }
+        int reaped = DockerCommandTool.sweepOrphans(liveRunIds);
+        if (reaped > 0) {
+            System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
+        }
     }
 
     public static CorsHandler createCorsHandler() {

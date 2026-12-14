@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.agent.app.runs.FileRunStore;
+import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunStatus;
@@ -36,6 +37,69 @@ import org.junit.jupiter.api.io.TempDir;
 class LLMServiceTest {
 
     private final ObjectMapper mapper = new ObjectMapper();
+
+    @Test
+    void reapsTheSandboxContainerWhenTheRunCompletes(@TempDir Path runsDir) throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool(
+                "shell",
+                "Pretends to be the sandbox tool and registers its container id.",
+                null,
+                (ctx, args) -> {
+                    ctx.onContainerId().accept("cid-1");
+                    return "exit_code: 0";
+                }
+        ));
+
+        List<String> reaped = new ArrayList<>();
+        List<ObjectNode> requests = new ArrayList<>();
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                new FileRunStore(runsDir),
+                new RunEventBus(),
+                reaped::add
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                requests.add(body);
+                if (requests.size() == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                {
+                                  "type": "function_call",
+                                  "call_id": "call_1",
+                                  "name": "shell",
+                                  "arguments": "{\\"command\\":\\"ls\\"}"
+                                }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            {
+                              "type": "message",
+                              "content": [
+                                { "type": "output_text", "text": "done" }
+                              ]
+                            }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = service.start("run-1", "list the workspace");
+
+        assertEquals("done", result.response());
+        assertEquals(List.of("cid-1"), reaped, "the container must be removed once the run is done");
+    }
 
     @Test
     void generateAsyncRunsOnVirtualThread() {
@@ -369,7 +433,9 @@ class LLMServiceTest {
         FileRunStore storeAfterRestart = new FileRunStore(tempDir);
         String savedRunId;
         try (var files = java.nio.file.Files.list(tempDir)) {
-            savedRunId = files.findFirst()
+            savedRunId = files
+                    .filter(path -> path.getFileName().toString().endsWith(".json"))
+                    .findFirst()
                     .orElseThrow()
                     .getFileName()
                     .toString()

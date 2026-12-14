@@ -1,262 +1,273 @@
-# ⚡ theharness
+# theharness
 
-> **A Java 21 agent harness: Netty at the edge, virtual threads for the slow work, the OpenAI Responses API in the middle. With the authentication service and the console it needs around it.**
+A coding-agent harness in Java 21. One prompt goes in; a loop of OpenAI Responses API calls and sandboxed shell commands comes out, with every step checkpointed to disk so a run that dies resumes instead of starting over.
 
-[![Java](https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
-[![Netty](https://img.shields.io/badge/Netty-4.2.21.Final-00A98F)](https://netty.io/)
-[![OpenAI Responses API](https://img.shields.io/badge/OpenAI-Responses%20API-412991?logo=openai&logoColor=white)](https://platform.openai.com/docs/api-reference/responses)
-[![Jackson](https://img.shields.io/badge/Jackson-2.18.2-blue)](https://github.com/FasterXML/jackson-databind)
-[![JUnit 5](https://img.shields.io/badge/JUnit-5.11.0-25A162?logo=junit5&logoColor=white)](https://junit.org/junit5/)
+<p>
+  <a href="#what-it-does">What it does</a> &nbsp;|&nbsp;
+  <a href="#the-sandbox">The sandbox</a> &nbsp;|&nbsp;
+  <a href="#architecture">Architecture</a> &nbsp;|&nbsp;
+  <a href="#run-it">Run it</a> &nbsp;|&nbsp;
+  <a href="#configuration">Configuration</a> &nbsp;|&nbsp;
+  <a href="#known-issues">Known issues</a>
+</p>
 
-Three parts, three toolchains, deliberately uncoupled. The Maven build reads only `src/main/java`; `web/` and `authentication/` are separate builds and neither ends up in the jar.
+<p>
+  <img alt="Java 21" src="https://img.shields.io/badge/Java-21-ED8B00?style=flat-square&logo=openjdk&logoColor=white">
+  <img alt="Netty 4.2.21" src="https://img.shields.io/badge/Netty-4.2.21-00A98F?style=flat-square">
+  <img alt="OpenAI Responses API" src="https://img.shields.io/badge/OpenAI-Responses%20API-412991?style=flat-square&logo=openai&logoColor=white">
+  <img alt="Docker sandbox" src="https://img.shields.io/badge/sandbox-Docker-2496ED?style=flat-square&logo=docker&logoColor=white">
+</p>
 
-| Part | What it is | Build | Binds |
-| :--- | :--- | :--- | :--- |
-| `src/main/java` + `pom.xml` | the harness server | Maven | `8082` |
-| `authentication/` | sign-in, sessions, tokens | Gradle | `8082` (clashes, see below) |
-| `web/` | the console | npm + Vite | `5173` in dev |
+Most chat applications hide the loop: you send a prompt, text comes back, and you never see what the model tried. This is the other half, the part underneath. The harness takes a prompt, asks the model what to do, runs the tool it asks for inside a container, feeds the result back, and repeats until the model answers. Every step is written to `runs/<runId>.json` as it happens, and the console streams those steps back while they are still running.
 
-## What works today
+It is built on Netty, Jackson and `java.net.http`, with no framework in between. The agent loop runs on virtual threads so the event loop never blocks on model latency.
 
-**Harness**
-- `GET /health` returns `{"status":"ok"}`.
-- `POST /chat {"prompt":"..."}` runs the agent loop and returns `{"run_id":"...","response":"..."}`.
-- `POST /resume {"run_id":"...","retry_running":false}` continues a run from its last checkpoint instead of starting over.
-- The loop posts to `/v1/responses`, runs whatever `function_call`s come back, then continues with `previous_response_id`, up to 5 steps. Hitting the cap fails the run with `Exceeded max tool call steps (5)`.
-- One tool is registered, `get_current_time`. Tools are records in a `ToolRegistry`, so adding one is a single `register` call.
-- Every step is checkpointed to `runs/<runId>.json` with an atomic write. That file is what makes `resume` work.
+This README describes what the code does today, including what does not work yet. See [Status](#status) and [Known issues](#known-issues).
 
-**Authentication** (`authentication/`)
-- `POST /login`, `POST /refresh`, `GET /me`, `POST /logout`, `GET /health`.
-- Argon2id hashing, HS512 JWTs, Redis sessions with a 30 minute idle TTL, refresh rotation with a 10 second grace window and replay detection.
-- `POST /signup` exists at the HTTP level. The console has no sign-up screen on purpose: create the admin account once, then treat it as fixed.
+## Status
 
-**Console** (`web/`)
-- Runs list, single run view with a streamed trace, tool calls and their output, sign-in card, 404.
-- It reads mock data today. `web/src/lib/harness.ts` is the only module that knows where data comes from.
+- **Runs locally. Nothing is deployed.** Last checked on `main`, 14 December 2026: `mvn test` runs 46 tests, all passing (JDK 21, Maven 3.9.9).
+- **The sandbox image is not built by anything automatic.** `sandbox/Dockerfile` was written on a machine with no Docker daemon, so the first `docker build` on a real machine will also be its first real test. Until it is built, `run_command` fails with Docker's "Unable to find image" error.
+- **No test starts a container.** The Docker command lines are asserted against a fake executor; nothing in this repo has run `docker run` in CI. See [Testing](#testing).
 
-## What is not wired yet
+## What it does
 
-The pieces look more finished than they are, so:
+### The agent loop
 
-- The harness has no `GET /runs` and no event stream. The console reads fixtures, not your `runs/` folder.
-- The console's sign-in calls a mock function. It does not call the authentication service.
-- The harness does not check tokens. Nothing protects `/chat` today.
-- Both servers bind `8082`, so they cannot run side by side until one moves.
-- The three parts share no config and no build.
+`POST /chat` starts a run. `LLMService` asks `/v1/responses` for the next step with the registered tools attached. If the model returns `function_call`s, the harness runs each one, sends the outputs back as `function_call_output` alongside `previous_response_id`, and asks again. It stops when the model returns text instead of a tool call, or after 5 tool steps, whichever comes first.
 
-## Run it
+Every transition is saved before the next network call: step count, `previous_response_id`, the pending tool calls and their statuses, and the trace events the console renders. That file is the run.
 
-**Harness** (JDK 21+, Maven 3.8+, `OPENAI_API_KEY` in the environment or a `.env` at the repo root)
+`POST /resume` picks a run up from that file. A tool call that was left `RUNNING` because the process died mid-command is not re-run silently: `resume` returns `409` and only re-executes it when the caller passes `retry_running: true`, because some commands are safe to run twice and some of them are `rm -rf`.
 
-```bash
-mvn test
-mvn compile exec:java -Dexec.mainClass="com.agent.app.App"
-```
+### The sandbox
 
-**Authentication** (JDK 21+, Gradle, `DATABASE_URI` and `REDIS_URI` in `authentication/.env`)
+`run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. A host directory per run id is bind-mounted at `/workspace`, so files the agent writes outlive the container, and a resumed run comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
 
-```bash
-cd authentication && gradle run
-```
+### Streaming
 
-**Console** (Node 20+)
+`GET /runs/{id}/events` is a server-sent event stream: one `snapshot` when the client connects, an `update` on every checkpoint, and `done` when the run reaches a terminal state. Subscribers are held in-process by `RunEventBus`, so a harness restart drops open streams. The console does not reconnect when that happens: it falls back to one fetch of the run, and you reopen the stream by reloading the run view.
 
-```bash
-cd web && npm install && npm run dev
-```
+### Auth
 
-## Layout
+Every route except `/health` needs a bearer token. `AuthVerifier` checks the HS512 signature locally with `JWT_SECRET`, then asks the authentication service (`GET /validate`) whether the session is still alive in Redis, so a logout takes effect within one cache window (30 seconds). The authentication service and the harness have to share the same `JWT_SECRET`.
 
-```text
-src/main/java/com/agent/app/   Netty bootstrap, router, LLM loop, tool registry, run store
-src/test/java/                 config, virtual-thread dispatch, tool-loop tests
-authentication/                auth service: JWT, Argon2id, Redis sessions, own Gradle build
-web/                           console: React + Vite, mock data layer, see web/README.md
-runs/                          run snapshots written at runtime (gitignored)
-```
+### The console
 
-## ✨ Why AgentHandler?
+React + Vite in `web/`. It talks to the real API through the dev-server proxy (`/api` to `:8082`, `/auth` to `:8081`), so the runs list, a single run, and its live trace are real data, not fixtures.
 
-- **Zero-Framework Footprint** — Built directly on `netty-all`, `jackson-databind`, and Java's standard `java.net.http.HttpClient`. No Spring, no reflection magic, no hidden middleware.
-- **Non-Blocking Edge + Virtual Thread Core** — Netty's event loop never blocks on LLM latency; `LLMService.generateAsync(...)` offloads execution to `Executors.newVirtualThreadPerTaskExecutor()` and marshals replies safely back to the channel's executor.
-- **Native OpenAI Responses API Agent Loop** — Supports multi-turn tool execution via `previous_response_id` and `function_call_output` chaining (up to `5` tool-call steps per prompt).
-- **Plug-and-Play `ToolRegistry`** — Define tools as concise Java `record`s with JSON Schema parameters (or `null` for parameterless tools) and register them in seconds.
-- **Resilient Tool Sandboxing** — Unknown tool invocations and runtime exceptions inside tool handlers are caught and fed back to the model as structured text rather than crashing the request loop.
-- **Zero-Dependency `.env` Loader** — Reads `OPENAI_API_KEY` from environment variables first, seamlessly falling back to a local `.env` file.
-
----
-
-## 🏗️ Architecture & Request Flow
+## Architecture
 
 ```mermaid
 flowchart LR
-    Client([HTTP Client]) --> Codec[HttpServerCodec]
-    Codec --> Agg["HttpObjectAggregator (64 KB max)"]
-    Agg --> Disp[DispatcherHandler]
+    Client([Browser / curl]) --> Codec[HttpServerCodec]
+    Codec --> Agg["HttpObjectAggregator (64 KB)"]
+    Agg --> CORS[CorsHandler]
+    CORS --> Disp[DispatcherHandler]
     Disp --> Router{"Router (METHOD:path)"}
 
-    Router -->|GET /health| Health["200 OK - status: ok"]
-    Router -->|POST /chat| Handler[OpenaiHandler]
-    Router -->|No Match| NotFound["404 Not Found"]
+    Router -->|GET /health| Health["200 OK"]
+    Router -->|"everything else"| Auth["AuthFilter (Bearer JWT)"]
+    Auth --> H[OpenaiHandler]
+    Auth -->|401 / 503| Reject[Reject]
 
-    Handler -->|Virtual Thread| LLM["LLMService (Agent Loop <= 5 steps)"]
-    LLM <-->|POST /v1/responses| OpenAI[("OpenAI API (gpt-5-nano)")]
-    LLM <-->|function_call / output| Tools[(ToolRegistry)]
+    H -->|virtual thread| LLM["LLMService (agent loop, 5 steps)"]
+    LLM <-->|"POST /v1/responses"| OpenAI[("OpenAI")]
+    LLM -->|"function_call"| Tools[ToolRegistry]
+    Tools --> Time[get_current_time]
+    Tools -->|"docker exec"| Sandbox[("Sandbox container<br/>/workspace = host dir")]
+    LLM -->|"checkpoint"| Store[("runs/&lt;runId&gt;.json")]
+    LLM -->|"publish"| Bus[RunEventBus] -->|SSE| H
 ```
 
-### Multi-Step Tool Execution Loop
+### One run, end to end
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant C as Client
-    participant N as Netty EventLoop (OpenaiHandler)
-    participant V as Virtual Thread (LLMService)
+    participant N as Netty event loop
+    participant V as Virtual thread (LLMService)
     participant O as OpenAI /v1/responses
-    participant T as ToolRegistry
+    participant D as Docker
 
-    C->>N: POST /chat {"prompt": "What time is it?"}
-    N->>V: generateAsync(prompt)
-    V->>O: POST {model: "gpt-5-nano", input, tools}
-    O-->>V: response (id: resp_1, output: [function_call: get_current_time])
-    V->>T: runTool("get_current_time", args)
-    T-->>V: "2026-12-12T21:54:15+05:30[Asia/Calcutta]"
-    V->>O: POST {previous_response_id: "resp_1", input: [function_call_output]}
-    O-->>V: response (id: resp_2, output: [message: output_text])
-    V-->>N: CompletableFuture completes
-    N-->>C: 200 OK {"response": "..."}
+    C->>N: POST /chat {"prompt": "fix the failing test"}
+    N->>V: startAsync(runId, prompt)
+    V->>O: POST {model, input, tools}
+    O-->>V: function_call run_command
+    V->>D: docker run -d --name theharness-<runId> ... (once per run)
+    V->>D: docker exec <cid> sh -c "..."
+    D-->>V: exit_code + output
+    V->>V: checkpoint runs/<runId>.json
+    V->>O: POST {previous_response_id, function_call_output}
+    O-->>V: message
+    V->>D: docker rm -f <cid>
+    V-->>N: RunResult
+    N-->>C: 200 {"run_id": "...", "response": "..."}
 ```
 
----
+## HTTP API
 
-## 📡 HTTP API
+All routes except `/health` require `Authorization: Bearer <jwt>` and answer `401` without one, `503` when the authentication service cannot be reached.
 
-### `GET /health`
-
-Lightweight liveness probe.
+| Method | Path | What it does |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Liveness. `{"status":"ok"}` |
+| `POST` | `/chat` | Start a run. `{"prompt": "..."}`, optional `"async": true` to return `202` with the run id immediately |
+| `POST` | `/resume` | Continue a run from its checkpoint. `{"run_id": "...", "retry_running": false, "async": false}` |
+| `GET` | `/runs` | Every run the caller owns, newest first |
+| `GET` | `/runs/{id}` | One run: status, steps, tool calls, trace events |
+| `GET` | `/runs/{id}/events` | SSE stream: `snapshot`, `update`, `done` |
 
 ```bash
+TOKEN="<jwt from the authentication service>"
+
 curl -s http://localhost:8082/health
-```
 
-```json
-{"status":"ok"}
-```
-
-### `POST /chat`
-
-Sends a prompt to the agent harness. If the model decides to invoke registered tools (such as the built-in `get_current_time` tool), `LLMService` executes them automatically and returns the final synthesized answer.
-
-```bash
 curl -s -X POST http://localhost:8082/chat \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"prompt": "What is the current server time?"}'
+  -d '{"prompt": "What files are in the workspace?"}'
+
+curl -s -N http://localhost:8082/runs/<run-id>/events \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
-**PowerShell:**
+| Status | When |
+| :--- | :--- |
+| `400` | Malformed JSON, missing `prompt`, missing `run_id`, or a run id with no snapshot |
+| `401` | No token, expired token, bad signature, or a session revoked in Redis |
+| `403` | The run belongs to a different user |
+| `409` | `resume` hit a tool call left `RUNNING` and `retry_running` is false; or the run is already locked by another request |
+| `500` | OpenAI error, `Exceeded max tool call steps (5)`, or an unhandled fault |
+| `503` | The authentication service is unreachable |
 
-```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:8082/chat `
-  -ContentType "application/json" `
-  -Body '{"prompt": "What is the current server time?"}'
-```
+## The sandbox
 
-#### Responses
+One container per run, started on the first `run_command`, removed when the run ends. `DockerCommandTool` and `SandboxSpec` hold all of it.
 
-| Status | Condition | Example Body |
-| :--- | :--- | :--- |
-| `200 OK` | Agent returned a final text message | `{"response": "The current server time is ..."}` |
-| `400 Bad Request` | Malformed JSON or missing/blank `prompt` | `{"error": "Missing 'prompt' field"}` |
-| `404 Not Found` | Unregistered HTTP method or path | `{"error": "Route not found: GET /unknown"}` |
-| `500 Internal Server Error` | OpenAI API error, max tool steps exceeded, or unhandled fault | `{"error": "OpenAI API error (401): ..."}` |
-
----
-
-### `POST /resume`
-
-Continues a run from its last checkpoint instead of starting over. Use the `run_id` from a failed or interrupted `/chat` call. The run snapshot in `runs/<runId>.json` is the state.
+**The image.** `alpine:latest` could run `sh` and nothing else, which made the tool useless for real work, so the image is built from `sandbox/Dockerfile`: Debian bookworm slim with git, bash, curl, ripgrep, jq, build-essential, Python 3.11 and Node 18, running as uid 1000 (`agent`) with `/workspace` as the working directory.
 
 ```bash
-curl -s -X POST http://localhost:8082/resume \
-  -H "Content-Type: application/json" \
-  -d '{"run_id":"<run-id>","retry_running":false}'
+docker build -t theharness-sandbox:latest sandbox/
 ```
 
-| Status | Condition | Example Body |
+**The limits.** Applied on `docker run`, every run:
+
+| Flag | Default | Why |
 | :--- | :--- | :--- |
-| `200 OK` | Run finished or was already finished | `{"run_id":"<run-id>","response":"..."}` |
-| `400 Bad Request` | Missing `run_id`, or no snapshot for it | `{"error":"Run not found: <run-id>"}` |
-| `409 Conflict` | A tool call was interrupted mid-execution and `retry_running` is `false` | `{"error":"Tool call 'get_current_time' (...) was interrupted while RUNNING; resume with retryRunning=true to re-execute"}` |
+| `--memory` / `--memory-swap` | `1g` / `1g` | One runaway process cannot take the host's memory, and swap is pinned to the same number so it cannot spill instead |
+| `--cpus` | `1.0` | A busy loop gets one core, not all of them |
+| `--pids-limit` | `256` | Stops a fork bomb from exhausting the host's process table |
+| `--cap-drop ALL` | - | No `NET_RAW`, no `SYS_ADMIN`, no ability to mount or change ownership |
+| `--security-opt no-new-privileges` | - | `setuid` binaries inside the image cannot raise privilege |
+| `--init` | - | Child processes get reaped; without it a long run fills the container with zombies |
+| `--network` | `none` | See below |
 
-`retry_running: true` re-executes a tool call that was left in `RUNNING`. Use it when you know the tool is safe to run twice.
+**The network is a choice, not a default.** It is `none`, so a command cannot reach the internet: no data leaves, and nothing can be pulled in. That also means `npm install` and `pip install` fail, which is exactly the kind of build a run often needs. Set `SANDBOX_NETWORK=bridge` when you want that, and the tool description changes with it so the model knows which world it is in. The point is that neither direction happens by accident.
 
-## 🛠️ Registering Custom Tools
+**The workspace outlives the container.** `workspaces/<runId>` on the host is bind-mounted at `/workspace`. The directory is created before the container starts and reused for the rest of the run, including across a harness restart. Everything outside `/workspace` dies with the container, which is stated in the tool description the model reads.
 
-Tools are modeled as a Java `record` in `com.agent.app.tools.Tool`:
+**Adoption, not duplication.** The container has a deterministic name, `theharness-<runId>`, and carries `app=theharness` and `run_id=<runId>` labels. When the harness comes back with no container id in the run record, it looks the name up and adopts the container that is already running instead of starting a second one. Two sandboxes for one run would mean two filesystems and one of them leaking.
 
-```java
-public record Tool(
-        String name,
-        String description,
-        ObjectNode parameters,
-        Function<JsonNode, String> handler
-) {}
-```
+**Reaping.** A container is removed when its run reaches `COMPLETED` or `FAILED`, and any container labelled `app=theharness` whose run is no longer in progress is swept at startup. A container whose run is still unfinished is left alone, because the resumed run is going to adopt it.
 
-Register your own tool in `App.java` (or anywhere you wire up `ToolRegistry`) using Jackson to define a JSON Schema `ObjectNode` for parameters—or pass `null` for a zero-argument tool (which `ToolRegistry` automatically serializes as `{"type":"object","properties":{}}`):
+**What the sandbox is not.** It is not a security boundary against a malicious image or a kernel bug. There is no seccomp profile, no read-only root filesystem, and the Docker socket is deliberately not mounted anywhere inside it. Treat it as a place to run code you asked for, not as a jail for code you did not.
 
-```java
-ObjectMapper mapper = new ObjectMapper();
-ObjectNode params = mapper.createObjectNode();
-params.put("type", "object");
-ObjectNode props = params.putObject("properties");
-props.putObject("a").put("type", "integer");
-props.putObject("b").put("type", "integer");
-params.putArray("required").add("a").add("b");
+## Run it
 
-tools.register(new Tool(
-        "add_numbers",
-        "Adds two integers together and returns the sum.",
-        params,
-        args -> String.valueOf(args.path("a").asInt() + args.path("b").asInt())
-));
-```
-
-### Built-in Tool
-
-| Tool Name | Description | Parameters | Implementation |
-| :--- | :--- | :--- | :--- |
-| `get_current_time` | Returns the current server date and time with timezone. | None (`null`) | `ZonedDateTime.now().toString()` |
-
----
-
-## ⚙️ Runtime Configuration & Defaults
-
-| Setting | Current Value | Defined In |
-| :--- | :--- | :--- |
-| HTTP Port | `8082` | `App.java` |
-| Max Request Body | `65,536` bytes (`HttpObjectAggregator`) | `App.java` |
-| OpenAI Endpoint | `https://api.openai.com/v1/responses` | `LLMService.java` |
-| Default Model | `gpt-5-nano` | `LLMService.java` |
-| Max Tool Loop Steps | `5` (`MAX_TOOL_STEPS`) | `LLMService.java` |
-| HTTP Connect Timeout | `10s` | `LLMService.java` |
-| HTTP Request Timeout | `60s` | `LLMService.java` |
-| Execution Thread Model | Virtual Threads (`newVirtualThreadPerTaskExecutor`) | `LLMService.java` |
-| Run Store | `runs/<runId>.json`, one atomic write per step | `FileRunStore.java` |
-
----
-
-## 🧪 Testing
-
-The test suite uses **JUnit 5** and covers configuration loading, virtual-thread dispatch, exception propagation, and multi-step tool-calling behavior without hitting live OpenAI endpoints:
-
-- `ConfigTest` — Validates `.env` key/value parsing, comment ignoring, and graceful handling of missing files.
-- `LLMServiceTest` — Verifies `generateAsync` executes on a `VirtualThread`, wraps failures in `CompletionException`, and executes multi-round `function_call` -> `function_call_output` chaining via `previous_response_id`.
-- `AppTest` — Baseline test scaffold.
-
-Run all tests with:
+Prerequisites: JDK 21, Maven 3.9, Docker, an OpenAI API key.
 
 ```bash
+git clone https://github.com/codesbysaravana/theharness.git
+cd theharness
+
+docker build -t theharness-sandbox:latest sandbox/
+
+# OPENAI_API_KEY and JWT_SECRET in the environment, or a .env at the repo root
 mvn test
+mvn compile exec:java -Dexec.mainClass="com.agent.app.App"
 ```
+
+`JWT_SECRET` must be at least 32 bytes and must match the authentication service's secret. Without the authentication service running on `AUTH_SERVICE_URL` (default `http://localhost:8081`), every route except `/health` answers `503`.
+
+The authentication service is its own Gradle build and binds `8081`:
+
+```bash
+cd authentication && gradle run
+```
+
+The console is its own npm build and proxies `/api` to `:8082` and `/auth` to `:8081`:
+
+```bash
+cd web && npm install && npm run dev     # http://localhost:5173
+```
+
+## Configuration
+
+Read from the environment first, then from a `.env` at the repo root.
+
+| Variable | Default | What it does |
+| :--- | :--- | :--- |
+| `OPENAI_API_KEY` | none, required | Model calls |
+| `JWT_SECRET` | none, required | HS512 signing key, at least 32 bytes, shared with the authentication service |
+| `AUTH_SERVICE_URL` | `http://localhost:8081` | Where `GET /validate` lives |
+| `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
+| `SANDBOX_NETWORK` | `none` | `none` or `bridge`; anything else is passed to Docker as a network name |
+| `SANDBOX_MEMORY` | `1g` | `--memory` and `--memory-swap` |
+| `SANDBOX_CPUS` | `1.0` | `--cpus` |
+| `SANDBOX_PIDS_LIMIT` | `256` | `--pids-limit` |
+| `SANDBOX_WORKSPACE_DIR` | `workspaces` | Host directory that holds one workspace per run |
+
+Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-5-nano`, 5 tool steps, 30 s per command, 2 min to create a container, 16 KB of tool output per call before truncation.
+
+## Testing
+
+`mvn test`, 46 tests, JUnit 5, no network and no Docker needed:
+
+| Suite | What it covers |
+| :--- | :--- |
+| `DockerCommandToolTest` | The exact `docker run` arguments (mount, limits, labels, network), adoption by recorded id and by name, waking a stopped container, recreating a missing one, refusing a run id that escapes the workspace root, reaping, the orphan sweep, output formatting and timeouts |
+| `LLMServiceTest` | Virtual-thread dispatch, tool-call chaining through `previous_response_id`, the `RUNNING`-call guard, a real `FileRunStore` across a simulated restart, and the sandbox being reaped when a run completes |
+| `RunEventBusTest` | Fan-out per run id, unsubscribe, a listener that throws |
+| `OpenaiHandlerTest` | Request validation, error mapping, and the SSE stream end to end over an embedded channel |
+| `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
+
+What the suite does not do: start a real container. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
+
+## Known issues
+
+1. **Nothing has run against a real container in CI.** The command lines are asserted, not executed. The first real test is `docker build` plus one `POST /chat` on a machine with Docker.
+2. **No seccomp or AppArmor profile**, and no read-only root filesystem. The limits above make an accident cheap; they do not contain a determined exploit.
+3. **Workspace directories are never cleaned up.** `workspaces/<runId>` stays after the run ends, on purpose (that is what makes a resume work), but nothing prunes it, so the directory grows one folder per run.
+4. **30 seconds per command.** A slow build or a test suite longer than that is killed and reported as a timeout. There is no streaming output for long commands.
+5. **5 tool steps per run**, and the model is hardcoded to `gpt-5-nano` in `LLMService`.
+6. **The sandbox is the only tool that touches files.** There is no `read_file` or `edit_file` tool in this repo; the model reads and writes everything through `sh`.
+7. **Run ids come from the client on `/resume`** and are validated only as path-safe characters; ownership is checked against the token's user id, but there is no rate limit.
+8. **One run per run id at a time**, enforced by an in-JVM lock plus an OS file lock. A second request gets `409` rather than queueing.
+9. **The console keeps its access token in memory.** A page reload signs you out; there is no refresh flow wired in the UI yet.
+10. **No CI.** Tests run when someone runs them.
+11. **The sandbox runs as uid 1000.** If your host user is not 1000, files written into the mounted workspace may need a `chown` before you can edit them outside the container.
+
+## Layout
+
+```text
+src/main/java/com/agent/app/
+├── App.java                 Netty bootstrap, route table, startup sandbox sweep
+├── router/                  Router, DispatcherHandler, CORS
+├── handlers/                OpenaiHandler: /chat, /resume, /runs, SSE
+├── services/LLMService      the agent loop, checkpoints, terminal reaping
+├── tools/                   Tool, ToolRegistry, DockerCommandTool, SandboxSpec
+├── runs/                    RunRecord, RunStore, FileRunStore, RunEventBus
+├── auth/                    AuthFilter, AuthVerifier (local HS512 + /validate)
+└── config/Config            env and .env loading
+
+sandbox/Dockerfile           the sandbox image run_command uses
+src/test/java/               the suite described above
+authentication/              separate Gradle build: JWT, Argon2id, Redis sessions (port 8081)
+web/                         React + Vite console (port 5173)
+runs/                        run snapshots and lock files (gitignored)
+workspaces/                  one workspace directory per run (gitignored)
+```
+
+`BENCHMARKS.md` records container cold-start measurements taken on Docker Desktop for Windows.

@@ -48,6 +48,7 @@ public class LLMService {
     private final ToolRegistry toolRegistry;
     private final RunStore runStore;
     private final RunEventBus eventBus;
+    private final Consumer<String> containerReaper;
 
     public LLMService() {
         this(new ToolRegistry());
@@ -58,13 +59,22 @@ public class LLMService {
     }
 
     public LLMService(ToolRegistry toolRegistry, RunStore runStore) {
+        this(toolRegistry, runStore, containerId -> {});
+    }
+
+    /**
+     * @param containerReaper removes a run's sandbox container once the run reaches a terminal state.
+     *                        The workspace directory on the host is left alone; only the container goes.
+     */
+    public LLMService(ToolRegistry toolRegistry, RunStore runStore, Consumer<String> containerReaper) {
         this(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build(),
                 Config.getOpenAiApiKey(),
                 toolRegistry,
                 runStore,
-                new RunEventBus());
+                new RunEventBus(),
+                containerReaper);
     }
 
     LLMService(HttpClient httpClient, String apiKey) {
@@ -86,12 +96,24 @@ public class LLMService {
             RunStore runStore,
             RunEventBus eventBus
     ) {
+        this(httpClient, apiKey, toolRegistry, runStore, eventBus, containerId -> {});
+    }
+
+    protected LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            Consumer<String> containerReaper
+    ) {
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
         this.apiKey = apiKey;
         this.toolRegistry = toolRegistry;
         this.runStore = runStore;
         this.eventBus = eventBus;
+        this.containerReaper = containerReaper != null ? containerReaper : containerId -> {};
     }
 
     public AutoCloseable subscribeRun(String runId, Consumer<RunRecord> listener) {
@@ -376,6 +398,7 @@ public class LLMService {
                     ));
                     record.status = RunStatus.COMPLETED;
                     record.endedAt = System.currentTimeMillis();
+                    reapSandbox(record);
                     saveAndPublish(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
@@ -395,6 +418,7 @@ public class LLMService {
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
             record.endedAt = System.currentTimeMillis();
+            reapSandbox(record);
             record.events.add(new TraceEvent(
                     "ev-err-" + System.nanoTime(),
                     "error",
@@ -537,6 +561,21 @@ public class LLMService {
             }
         }
         throw new RuntimeException("No text returned by OpenAI");
+    }
+
+    /**
+     * The run is over, so the container has nothing left to do. Its workspace directory stays on the
+     * host: that is what a resumed run picks up again.
+     */
+    private void reapSandbox(RunRecord record) {
+        if (record.containerId == null || record.containerId.isBlank()) {
+            return;
+        }
+        try {
+            containerReaper.accept(record.containerId);
+        } catch (RuntimeException e) {
+            System.err.println("Could not reap sandbox for run " + record.runId + ": " + e.getMessage());
+        }
     }
 
     private void saveAndPublish(RunRecord record) {
