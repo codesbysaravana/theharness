@@ -369,7 +369,9 @@ class LLMServiceTest {
         FileRunStore storeAfterRestart = new FileRunStore(tempDir);
         String savedRunId;
         try (var files = java.nio.file.Files.list(tempDir)) {
-            savedRunId = files.findFirst()
+            savedRunId = files
+                    .filter(path -> path.getFileName().toString().endsWith(".json"))
+                    .findFirst()
                     .orElseThrow()
                     .getFileName()
                     .toString()

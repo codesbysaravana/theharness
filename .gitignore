@@ -5,8 +5,9 @@
 # Maven
 target/
 
-# Durable run snapshots
-runs/
+# Durable run snapshots, at the repo root only: an unanchored `runs/` also ignored
+# src/main/java/com/agent/app/runs and src/test/java/com/agent/app/runs.
+/runs/
 
 # IDEs & OS
 .idea/
