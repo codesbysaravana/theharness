@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -215,6 +216,101 @@ public final class DockerCommandTool {
                 "sleep", "infinity"
         ));
         return List.copyOf(command);
+    }
+
+    /** Removes a sandbox container, ignoring every failure: the run is already over by this point. */
+    public static void removeContainerQuietly(String containerRef) {
+        removeContainer(containerRef, DockerCommandTool::runProcess);
+    }
+
+    static boolean removeContainer(String containerRef, CommandExecutor executor) {
+        if (containerRef == null || containerRef.isBlank()) {
+            return false;
+        }
+        try {
+            ExecutionResult removed = executor.execute(
+                    List.of("docker", "rm", "-f", containerRef),
+                    REAP_TIMEOUT
+            );
+            if (removed.timedOut() || removed.exitCode() != 0) {
+                System.err.println("Could not remove sandbox container " + containerRef + ": "
+                        + oneLine(removed.output()));
+                return false;
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            System.err.println("Could not remove sandbox container " + containerRef + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Removes sandbox containers left behind by a harness that died before it could reap them.
+     *
+     * A container is kept when its run id is still live (in progress or running); the run will adopt
+     * it by name when it resumes. Everything else we labelled is removed.
+     *
+     * @return how many containers were removed
+     */
+    public static int sweepOrphans(Set<String> liveRunIds) {
+        return sweepOrphans(liveRunIds, DockerCommandTool::runProcess);
+    }
+
+    static int sweepOrphans(Set<String> liveRunIds, CommandExecutor executor) {
+        Set<String> live = liveRunIds == null ? Set.of() : liveRunIds;
+        List<String> orphanRefs = new ArrayList<>();
+
+        try {
+            ExecutionResult listed = executor.execute(
+                    List.of(
+                            "docker", "ps", "-a",
+                            "--filter", "label=" + APP_LABEL,
+                            "--format", "{{.ID}} {{.Label \"run_id\"}}"
+                    ),
+                    REAP_TIMEOUT
+            );
+            if (listed.timedOut() || listed.exitCode() != 0) {
+                System.err.println("Could not list sandbox containers: " + oneLine(listed.output()));
+                return 0;
+            }
+            String output = listed.output() != null ? listed.output() : "";
+            for (String line : output.split("\\R")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                int space = trimmed.indexOf(' ');
+                String containerId = space < 0 ? trimmed : trimmed.substring(0, space);
+                String runId = space < 0 ? "" : trimmed.substring(space + 1).trim();
+                if (!live.contains(runId)) {
+                    orphanRefs.add(containerId);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return 0;
+        } catch (Exception e) {
+            System.err.println("Could not list sandbox containers: " + e.getMessage());
+            return 0;
+        }
+
+        int removed = 0;
+        for (String ref : orphanRefs) {
+            if (removeContainer(ref, executor)) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    private static String oneLine(String output) {
+        if (output == null) {
+            return "";
+        }
+        return output.trim().replaceAll("\\s+", " ");
     }
 
     private static ObjectNode buildParametersSchema() {

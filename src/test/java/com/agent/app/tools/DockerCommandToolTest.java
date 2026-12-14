@@ -1,6 +1,7 @@
 package com.agent.app.tools;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,6 +14,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -278,6 +280,54 @@ class DockerCommandToolTest {
                 "Command timed out after 10s\npartial",
                 timeoutTool.handler().apply(new Tool.Context("run-3"), mapper.createObjectNode().put("command", "sleep 60"))
         );
+    }
+
+    @Test
+    void removesAContainerForcefullyAndReportsFailureQuietly() {
+        List<List<String>> commands = new ArrayList<>();
+        boolean removed = DockerCommandTool.removeContainer("cid-123", (cmd, timeout) -> {
+            commands.add(cmd);
+            return new ExecutionResult(0, "cid-123", false);
+        });
+
+        assertTrue(removed);
+        assertEquals(List.of(List.of("docker", "rm", "-f", "cid-123")), commands);
+
+        assertFalse(DockerCommandTool.removeContainer("", (cmd, timeout) -> {
+            throw new AssertionError("docker must not be invoked without a container reference");
+        }));
+        assertFalse(DockerCommandTool.removeContainer("cid-404", (cmd, timeout) ->
+                new ExecutionResult(1, "Error: No such container: cid-404", false)));
+    }
+
+    @Test
+    void sweepsOnlyTheContainersWhoseRunIsNoLongerLive() {
+        List<List<String>> commands = new ArrayList<>();
+        int removed = DockerCommandTool.sweepOrphans(Set.of("run-live"), (cmd, timeout) -> {
+            commands.add(cmd);
+            if ("ps".equals(cmd.get(1))) {
+                return new ExecutionResult(0, "aaa111 run-live\nbbb222 run-dead\nccc333 \n", false);
+            }
+            return new ExecutionResult(0, "removed", false);
+        });
+
+        assertEquals(2, removed, "the dead run and the unlabelled leftover are both orphans");
+        assertEquals(
+                List.of("docker", "ps", "-a",
+                        "--filter", "label=app=theharness",
+                        "--format", "{{.ID}} {{.Label \"run_id\"}}"),
+                commands.get(0)
+        );
+        assertEquals(List.of("docker", "rm", "-f", "bbb222"), commands.get(1));
+        assertEquals(List.of("docker", "rm", "-f", "ccc333"), commands.get(2));
+        assertEquals(3, commands.size());
+    }
+
+    @Test
+    void sweepDoesNothingWhenDockerCannotList() {
+        int removed = DockerCommandTool.sweepOrphans(Set.of("run-live"), (cmd, timeout) ->
+                new ExecutionResult(1, "Cannot connect to the Docker daemon", false));
+        assertEquals(0, removed);
     }
 
     @Test
