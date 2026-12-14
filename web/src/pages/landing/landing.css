@@ -403,8 +403,7 @@
   box-shadow:
     0 60px 120px -60px rgba(0, 0, 0, 0.95),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  clip-path: polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%);
-  will-change: clip-path, border-radius;
+  will-change: transform;
 }
 
 .lp-frame__halftone {
@@ -844,6 +843,19 @@
   overflow: hidden;
   background: #08080a;
   border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* Above the mobile breakpoint the card is laid out full-bleed and scaled down
+   to the card size, so growing it costs a transform instead of a relayout. */
+@media (min-width: 861px) {
+  .lp-shape__panel {
+    position: absolute;
+    inset: 0;
+    width: auto;
+    height: auto;
+    transform-origin: 50% 50%;
+    will-change: transform;
+  }
 }
 
 .lp-shape__img {
