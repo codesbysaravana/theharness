@@ -24,6 +24,11 @@ const PIECES: Piece[] = [
   { d: 'M66 14 L96 2 L91 108 L66 96 L67 61 L67 40 Z', cx: 78, cy: 55, label: 'observe' }
 ];
 
+// Half of each piece's own height and how much it grows once it leaves the mark.
+// The crossbar is the smallest of the three, so it gets the most room.
+const HALF_H = [53, 16, 53];
+const GROW = [1, 1.35, 1];
+
 const TRACE = [
   ['step 1', 'plan', 'what changed in the router?'],
   ['step 2', 'tool', 'run_command exit 1'],
@@ -57,9 +62,9 @@ export default function LoopJourney() {
     const hint = stage.querySelector<HTMLElement>('.lp-journey__hint');
     const captions = Array.from(stage.querySelectorAll<HTMLElement>('.lp-journey__cap'));
     const capWindows: Array<[number, number]> = [
-      [0.08, 0.38],
-      [0.4, 0.66],
-      [0.62, 0.9]
+      [0.2, 0.4],
+      [0.46, 0.66],
+      [0.68, 0.9]
     ];
     const stepEls = counters ? Array.from(counters.querySelectorAll<HTMLElement>('b')) : [];
 
@@ -95,10 +100,12 @@ export default function LoopJourney() {
       const ink = '247, 244, 236';
 
       // Where the three pieces sit at each stage, relative to the stage centre.
+      // Each piece takes the node nearest its own side of the mark: stems up top,
+      // crossbar down the middle, so the three of them never cross on the way out.
       const triangle = [
         { x: -triR * 0.92, y: -triR * 0.52, rot: -0.12 },
-        { x: triR * 0.92, y: -triR * 0.52, rot: 0.12 },
-        { x: 0, y: triR * 0.92, rot: 0 }
+        { x: 0, y: triR * 0.92, rot: 0 },
+        { x: triR * 0.92, y: -triR * 0.52, rot: 0.12 }
       ];
       const ring = PIECES.map((_, i) => {
         const a = -Math.PI / 2 + (i * Math.PI * 2) / 3;
@@ -121,7 +128,7 @@ export default function LoopJourney() {
       }
 
       // The loop itself.
-      const ringAlpha = seg(p, 0.42, 0.58) * (1 - seg(p, 0.72, 0.84));
+      const ringAlpha = seg(p, 0.42, 0.58) * (1 - seg(p, 0.78, 0.86));
       if (ringAlpha > 0.001) {
         ctx.strokeStyle = `rgba(${ink}, ${0.16 * ringAlpha})`;
         ctx.lineWidth = 1;
@@ -141,14 +148,16 @@ export default function LoopJourney() {
       // The pieces.
       PIECES.forEach((piece, i) => {
         const t1 = { x: (piece.cx - 50) * scale, y: (piece.cy - 55) * scale, rot: 0, sc: scale };
-        const t2 = { x: triangle[i].x, y: triangle[i].y, rot: triangle[i].rot, sc: scale * 0.6 };
-        const t3 = { x: ring[i].x, y: ring[i].y, rot: ring[i].rot, sc: scale * 0.4 };
+        const t2 = { x: triangle[i].x, y: triangle[i].y, rot: triangle[i].rot, sc: scale * 0.6 * GROW[i] };
+        const t3 = { x: ring[i].x, y: ring[i].y, rot: ring[i].rot, sc: scale * 0.4 * GROW[i] };
 
         const x = lerp(lerp(t1.x, t2.x, apart), t3.x, loop);
         const y = lerp(lerp(t1.y, t2.y, apart), t3.y, loop);
         const rot = lerp(lerp(t1.rot, t2.rot, apart), t3.rot, loop);
         const sc = lerp(lerp(t1.sc, t2.sc, apart), t3.sc, loop);
-        const alpha = 1 - seg(p, 0.62, 0.74);
+        // Hold the pieces on the loop until the ring itself goes, so the beat
+        // reads as one filled loop instead of a bare circle.
+        const alpha = 1 - seg(p, 0.78, 0.86);
 
         if (alpha <= 0.001) return;
         ctx.save();
@@ -163,10 +172,11 @@ export default function LoopJourney() {
       });
 
       // Labels ride the pieces, dropped clear of them.
-      const labelDrop = scale * 0.6 * 55 + 20;
       labels.forEach((el, i) => {
         const x = lerp(lerp((PIECES[i].cx - 50) * scale, triangle[i].x, apart), ring[i].x, loop);
         const y = lerp(lerp((PIECES[i].cy - 55) * scale, triangle[i].y, apart), ring[i].y, loop);
+        const sc = lerp(lerp(scale, scale * 0.6 * GROW[i], apart), scale * 0.4 * GROW[i], loop);
+        const labelDrop = sc * HALF_H[i] + 16;
         const nodeAlpha = seg(p, 0.2, 0.32) * (1 - seg(p, 0.6, 0.7)) * (1 - leave);
         el.style.opacity = String(nodeAlpha);
         el.style.transform = `translate(-50%, -50%) translate(${cx + x}px, ${cy + y + labelDrop}px)`;
@@ -174,7 +184,10 @@ export default function LoopJourney() {
 
       // Counters tick up as the loop closes.
       if (counters) {
-        const countAlpha = seg(p, 0.48, 0.6) * (1 - seg(p, 0.72, 0.82));
+        // On a phone the trace panel sits right where the counters are, so they
+        // leave as it arrives instead of piling up on top of it.
+        const countOut = w < 860 ? seg(p, 0.58, 0.66) : seg(p, 0.72, 0.82);
+        const countAlpha = seg(p, 0.48, 0.6) * (1 - countOut);
         counters.style.opacity = String(countAlpha);
         const t = smooth(seg(p, 0.48, 0.66));
         const values = ['4', `${(14.21 * t).toFixed(2)}s`, `$${(0.0019 * t).toFixed(4)}`];
