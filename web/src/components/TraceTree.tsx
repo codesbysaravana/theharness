@@ -24,6 +24,12 @@ function Glyph({ kind }: { kind: TraceEvent['kind'] }) {
           <circle cx="5" cy="5" r="2.6" fill="none" stroke="currentColor" strokeWidth="1" />
         </svg>
       );
+    case 'stdout':
+      return (
+        <svg {...svgProps}>
+          <path d="M2.5 2.5 5.5 5 2.5 7.5M5.8 7.5h2" fill="none" stroke="currentColor" strokeWidth="1" />
+        </svg>
+      );
     case 'message':
       return (
         <svg {...svgProps}>

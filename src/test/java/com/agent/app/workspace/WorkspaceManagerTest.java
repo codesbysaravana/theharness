@@ -6,6 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Duration;
+import java.util.Set;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -36,6 +39,33 @@ class WorkspaceManagerTest {
         assertThrows(IllegalArgumentException.class, () -> manager.resolvePath("run-1", "../secret.txt"));
         assertThrows(IllegalArgumentException.class, () -> manager.resolvePath("run-1", "/etc/passwd"));
         assertThrows(IllegalArgumentException.class, () -> manager.resolvePath("run-1", "/workspace/../../etc/passwd"));
+    }
+
+    @Test
+    void prunesOnlyInactiveExpiredWorkspaces() throws Exception {
+        WorkspaceManager manager = new WorkspaceManager(tempDir.resolve("workspaces"));
+        long now = 1_000_000_000L;
+
+        Path active = manager.ensureWorkspace("run-active");
+        Path activeFile = Files.writeString(active.resolve("a.txt"), "keep");
+        Files.setLastModifiedTime(activeFile, FileTime.fromMillis(now - Duration.ofDays(30).toMillis()));
+        Files.setLastModifiedTime(active, FileTime.fromMillis(now - Duration.ofDays(30).toMillis()));
+
+        Path recent = manager.ensureWorkspace("run-recent");
+        Path recentFile = Files.writeString(recent.resolve("r.txt"), "recent");
+        Files.setLastModifiedTime(recentFile, FileTime.fromMillis(now - Duration.ofDays(2).toMillis()));
+
+        Path expired = manager.ensureWorkspace("run-expired");
+        Path expiredFile = Files.writeString(expired.resolve("old.txt"), "delete me");
+        Files.setLastModifiedTime(expiredFile, FileTime.fromMillis(now - Duration.ofDays(10).toMillis()));
+        Files.setLastModifiedTime(expired, FileTime.fromMillis(now - Duration.ofDays(10).toMillis()));
+
+        int pruned = manager.pruneExpired(Set.of("run-active"), now, Duration.ofDays(7));
+
+        assertEquals(1, pruned);
+        assertTrue(Files.isDirectory(active));
+        assertTrue(Files.isDirectory(recent));
+        assertTrue(Files.notExists(expired));
     }
 
     @Test

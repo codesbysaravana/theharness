@@ -13,7 +13,9 @@ type Filter = 'all' | 'running' | 'failed' | 'completed';
 const matches = (run: RunSummary, filter: Filter) => {
   if (filter === 'all') return true;
   if (filter === 'running') return run.status === 'RUNNING' || run.status === 'IN_PROGRESS';
-  if (filter === 'failed') return run.status === 'FAILED' || run.status === 'INTERRUPTED';
+  if (filter === 'failed') {
+    return run.status === 'FAILED' || run.status === 'INTERRUPTED' || run.status === 'CANCELLED';
+  }
   return run.status === 'COMPLETED';
 };
 

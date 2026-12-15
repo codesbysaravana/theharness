@@ -22,6 +22,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +31,7 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,6 +39,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
@@ -71,6 +75,22 @@ public class LLMService {
     private static final long MAX_RETRY_AFTER_MS = 10_000L;
     private static final Set<Integer> RETRYABLE_STATUS_CODES = Set.of(429, 500, 502, 503);
 
+    private static final class ActiveRun {
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicReference<Runnable> cancelHook = new AtomicReference<>();
+
+        void cancel() {
+            cancelled.set(true);
+            Runnable hook = cancelHook.getAndSet(null);
+            if (hook != null) {
+                try {
+                    hook.run();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+    }
+
     private final HttpClient httpClient;
     private final ObjectMapper mapper;
     private final String apiKey;
@@ -80,9 +100,13 @@ public class LLMService {
     private final WorkspaceManager workspaceManager;
     private final SandboxExecutor sandboxExecutor;
     private final int maxToolSteps;
+    private final Duration runWallClock;
+    private final Clock clock;
     private final Semaphore runSemaphore;
     private final BackoffSleeper sleeper;
     private final DoubleSupplier jitterSource;
+    private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
+    private final ThreadLocal<Long> activeDeadlineMs = new ThreadLocal<>();
 
     public LLMService() {
         this(new ToolRegistry());
@@ -113,6 +137,8 @@ public class LLMService {
                 sandboxExecutor,
                 Config.getMaxConcurrentRuns(),
                 Config.getMaxToolSteps(),
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble());
     }
@@ -158,6 +184,8 @@ public class LLMService {
                 sandboxExecutor,
                 Config.getMaxConcurrentRuns(),
                 Config.getMaxToolSteps(),
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble()
         );
@@ -180,6 +208,8 @@ public class LLMService {
                 noopSandboxExecutor(),
                 maxConcurrentRuns,
                 Config.getMaxToolSteps(),
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble()
         );
@@ -198,11 +228,46 @@ public class LLMService {
             BackoffSleeper sleeper,
             DoubleSupplier jitterSource
     ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                sandboxExecutor,
+                maxConcurrentRuns,
+                maxToolSteps,
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
+                sleeper,
+                jitterSource
+        );
+    }
+
+    LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            int maxConcurrentRuns,
+            int maxToolSteps,
+            Duration runWallClock,
+            Clock clock,
+            BackoffSleeper sleeper,
+            DoubleSupplier jitterSource
+    ) {
         if (maxConcurrentRuns < 1) {
             throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
         }
         if (maxToolSteps < 1) {
             throw new IllegalArgumentException("maxToolSteps must be at least 1");
+        }
+        if (runWallClock == null || runWallClock.isZero() || runWallClock.isNegative()) {
+            throw new IllegalArgumentException("runWallClock must be positive");
         }
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
@@ -213,6 +278,8 @@ public class LLMService {
         this.workspaceManager = workspaceManager != null ? workspaceManager : new WorkspaceManager();
         this.sandboxExecutor = sandboxExecutor != null ? sandboxExecutor : noopSandboxExecutor();
         this.maxToolSteps = maxToolSteps;
+        this.runWallClock = runWallClock;
+        this.clock = clock != null ? clock : Clock.systemUTC();
         this.runSemaphore = new Semaphore(maxConcurrentRuns);
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
@@ -320,6 +387,19 @@ public class LLMService {
         }, VIRTUAL_EXECUTOR);
     }
 
+    public CompletableFuture<List<RunRecord>> listRunsAsync(String userId, Integer limit) {
+        if (limit == null) {
+            return listRunsAsync(userId);
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return listRuns(userId, limit);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
     public CompletableFuture<RunRecord> getRunAsync(String runId, String userId) {
         return CompletableFuture.supplyAsync(() -> {
             try {
@@ -330,22 +410,73 @@ public class LLMService {
         }, VIRTUAL_EXECUTOR);
     }
 
+    public CompletableFuture<RunRecord> cancelRunAsync(String runId, String userId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return cancelRun(runId, userId);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
     public List<RunRecord> listRuns() {
-        return listRuns(null);
+        return listRuns(null, null);
     }
 
     public List<RunRecord> listRuns(String userId) {
-        List<RunRecord> all = runStore.listAll();
-        if (userId == null) {
-            return all;
+        return listRuns(userId, null);
+    }
+
+    public List<RunRecord> listRuns(String userId, Integer limit) {
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
         }
-        List<RunRecord> owned = new ArrayList<>();
+        List<RunRecord> all = runStore.listAll();
+        List<RunRecord> filtered = new ArrayList<>();
         for (RunRecord record : all) {
-            if (userId.equals(record.userId)) {
-                owned.add(record);
+            if (userId == null || userId.equals(record.userId)) {
+                filtered.add(record);
+                if (limit != null && filtered.size() >= limit) {
+                    break;
+                }
             }
         }
-        return owned;
+        return filtered;
+    }
+
+    public RunRecord cancelRun(String runId, String userId) {
+        RunRecord existing = getRun(runId, userId);
+        if (existing.status == RunStatus.COMPLETED || existing.status == RunStatus.CANCELLED) {
+            return existing;
+        }
+        ActiveRun active = activeRuns.get(runId);
+        if (active != null) {
+            active.cancel();
+            existing.status = RunStatus.CANCELLED;
+            existing.error = "Run cancelled by user";
+            return existing;
+        }
+        try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+            RunRecord reloaded = getRun(runId, userId);
+            if (reloaded.status == RunStatus.COMPLETED || reloaded.status == RunStatus.CANCELLED) {
+                return reloaded;
+            }
+            reloaded.status = RunStatus.CANCELLED;
+            reloaded.error = "Run cancelled by user";
+            reloaded.endedAt = clock.millis();
+            releaseSandbox(reloaded);
+            emitEvent(reloaded, new TraceEvent(
+                    "ev-err-" + System.nanoTime(),
+                    "error",
+                    0,
+                    "run cancelled",
+                    null, null, null, null, null, null, null,
+                    reloaded.error
+            ));
+            saveState(reloaded);
+            return reloaded;
+        }
     }
 
     public RunRecord getRun(String runId, String userId) {
@@ -392,7 +523,7 @@ public class LLMService {
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             RunRecord record = new RunRecord(runId, prompt);
             record.userId = userId;
-            saveAndPublish(record);
+            saveState(record);
             return continueRun(record, false);
         }
     }
@@ -451,17 +582,31 @@ public class LLMService {
         record.error = null;
         record.endedAt = null;
         if (record.startedAt == 0L) {
-            record.startedAt = System.currentTimeMillis();
+            record.startedAt = clock.millis();
         }
+        ActiveRun active = new ActiveRun();
+        activeRuns.put(record.runId, active);
+        long deadlineMs = clock.millis() + runWallClock.toMillis();
+        activeDeadlineMs.set(deadlineMs);
         try {
             while (record.step < maxToolSteps) {
+                if (active.cancelled.get()) {
+                    return failCancelled(record);
+                }
+                checkWallClock(deadlineMs);
+
                 ArrayNode pendingOutputs = null;
                 if (record.currentToolCalls != null && !record.currentToolCalls.isEmpty()) {
-                    pendingOutputs = executeAndCheckpointToolCalls(record, retryRunning);
+                    pendingOutputs = executeAndCheckpointToolCalls(record, retryRunning, active, deadlineMs);
                 }
 
+                if (active.cancelled.get()) {
+                    return failCancelled(record);
+                }
+                checkWallClock(deadlineMs);
+
                 int stepNumber = record.step + 1;
-                record.events.add(new TraceEvent(
+                emitEvent(record, new TraceEvent(
                         "ev-step-" + stepNumber + "-" + System.nanoTime(),
                         "step",
                         0,
@@ -475,7 +620,6 @@ public class LLMService {
                         null,
                         null
                 ));
-                saveAndPublish(record);
 
                 ObjectNode body = mapper.createObjectNode();
                 body.put("model", "gpt-4o-mini");
@@ -491,14 +635,24 @@ public class LLMService {
                     reqMeta = "previous_response_id " + record.lastResponseId;
                 }
 
-                long reqStart = System.currentTimeMillis();
+                long reqStart = clock.millis();
                 JsonNode root = sendResponsesRequest(body);
-                long reqLatencyMs = Math.max(0L, System.currentTimeMillis() - reqStart);
+                long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
+
+                if (active.cancelled.get()) {
+                    return failCancelled(record);
+                }
 
                 JsonNode usage = root.path("usage");
                 Integer tokensIn = usage.has("input_tokens") ? usage.path("input_tokens").asInt() : null;
                 Integer tokensOut = usage.has("output_tokens") ? usage.path("output_tokens").asInt() : null;
-                record.events.add(new TraceEvent(
+                if (tokensIn != null) {
+                    record.totalTokens += tokensIn;
+                }
+                if (tokensOut != null) {
+                    record.totalTokens += tokensOut;
+                }
+                emitEvent(record, new TraceEvent(
                         "ev-req-" + stepNumber + "-" + System.nanoTime(),
                         "request",
                         1,
@@ -518,7 +672,7 @@ public class LLMService {
                 if (nextCalls.isEmpty()) {
                     record.finalResponse = extractOutputText(root);
                     record.currentToolCalls = new ArrayList<>();
-                    record.events.add(new TraceEvent(
+                    emitEvent(record, new TraceEvent(
                             "ev-msg-" + stepNumber + "-" + System.nanoTime(),
                             "message",
                             2,
@@ -533,29 +687,34 @@ public class LLMService {
                             null
                     ));
                     record.status = RunStatus.COMPLETED;
-                    record.endedAt = System.currentTimeMillis();
+                    record.endedAt = clock.millis();
                     releaseSandbox(record);
-                    saveAndPublish(record);
+                    saveState(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
 
                 record.lastResponseId = root.path("id").asText();
                 record.currentToolCalls = nextCalls;
                 for (ToolCall tc : nextCalls) {
-                    upsertToolTraceEvent(record, tc, null);
+                    emitEvent(record, buildToolTraceEvent(tc, null));
                 }
                 record.step++;
                 record.status = RunStatus.RUNNING;
-                saveAndPublish(record);
+                saveState(record);
             }
 
             throw new RuntimeException("Exceeded max tool call steps (" + maxToolSteps + ")");
+        } catch (CancellationException cancelledEx) {
+            throw cancelledEx;
         } catch (Exception e) {
+            if (active.cancelled.get()) {
+                return failCancelled(record);
+            }
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
-            record.endedAt = System.currentTimeMillis();
+            record.endedAt = clock.millis();
             releaseSandbox(record);
-            record.events.add(new TraceEvent(
+            emitEvent(record, new TraceEvent(
                     "ev-err-" + System.nanoTime(),
                     "error",
                     0,
@@ -569,21 +728,58 @@ public class LLMService {
                     null,
                     e.getMessage()
             ));
-            saveAndPublish(record);
+            saveState(record);
             throw e;
+        } finally {
+            activeDeadlineMs.remove();
+            activeRuns.remove(record.runId, active);
         }
     }
 
+    private void checkWallClock(long deadlineMs) {
+        if (clock.millis() >= deadlineMs) {
+            throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
+        }
+    }
+
+    private RunResult failCancelled(RunRecord record) {
+        releaseSandbox(record);
+        emitEvent(record, new TraceEvent(
+                "ev-err-" + System.nanoTime(),
+                "error",
+                0,
+                "run cancelled",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "Run cancelled by user"
+        ));
+        record.status = RunStatus.CANCELLED;
+        record.error = "Run cancelled by user";
+        record.endedAt = clock.millis();
+        saveState(record);
+        throw new CancellationException("Run cancelled by user");
+    }
+
     protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        Long deadline = activeDeadlineMs.get();
+        long remainingMs = deadline != null ? Math.max(1L, deadline - clock.millis()) : 60_000L;
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(RESPONSES_URI)
-                .timeout(Duration.ofSeconds(60))
+                .timeout(Duration.ofMillis(Math.min(60_000L, Math.max(1_000L, remainingMs))))
                 .header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)))
                 .build();
 
         for (int attempt = 0; ; attempt++) {
+            if (deadline != null && clock.millis() >= deadline) {
+                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
+            }
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
 
@@ -598,6 +794,9 @@ public class LLMService {
             }
 
             long delayMs = computeBackoffMs(attempt, response);
+            if (deadline != null && clock.millis() + delayMs >= deadline) {
+                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
+            }
             try {
                 sleeper.sleep(delayMs);
             } catch (InterruptedException e) {
@@ -651,9 +850,18 @@ public class LLMService {
         return calls;
     }
 
-    private ArrayNode executeAndCheckpointToolCalls(RunRecord record, boolean retryRunning) {
+    private ArrayNode executeAndCheckpointToolCalls(
+            RunRecord record,
+            boolean retryRunning,
+            ActiveRun active,
+            long deadlineMs
+    ) {
         ArrayNode outputs = mapper.createArrayNode();
         for (int i = 0; i < record.currentToolCalls.size(); i++) {
+            if (active.cancelled.get()) {
+                return outputs;
+            }
+            checkWallClock(deadlineMs);
             ToolCall call = record.currentToolCalls.get(i);
             String result;
 
@@ -675,23 +883,29 @@ public class LLMService {
                         call.output()
                 );
                 record.currentToolCalls.set(i, running);
-                upsertToolTraceEvent(record, running, null);
-                saveAndPublish(record);
+                saveState(record);
+                emitEvent(record, buildToolTraceEvent(running, null));
 
-                long toolStart = System.currentTimeMillis();
-                result = runTool(record, call.name(), call.arguments());
-                long toolLatencyMs = Math.max(0L, System.currentTimeMillis() - toolStart);
+                long toolStart = clock.millis();
+                result = runTool(record, call.name(), call.arguments(), active);
+                long toolLatencyMs = Math.max(0L, clock.millis() - toolStart);
 
-                ToolCall completed = new ToolCall(
+                ToolCallStatus finalToolStatus = active.cancelled.get()
+                        ? ToolCallStatus.FAILED
+                        : ToolCallStatus.COMPLETED;
+                ToolCall finished = new ToolCall(
                         call.callId(),
                         call.name(),
                         call.arguments(),
-                        ToolCallStatus.COMPLETED,
+                        finalToolStatus,
                         result
                 );
-                record.currentToolCalls.set(i, completed);
-                upsertToolTraceEvent(record, completed, toolLatencyMs);
-                saveAndPublish(record);
+                record.currentToolCalls.set(i, finished);
+                emitEvent(record, buildToolTraceEvent(finished, toolLatencyMs));
+                saveState(record);
+                if (active.cancelled.get()) {
+                    return outputs;
+                }
             }
 
             ObjectNode outputItem = mapper.createObjectNode();
@@ -703,20 +917,78 @@ public class LLMService {
         return outputs;
     }
 
-    private String runTool(RunRecord record, String name, String rawArgs) {
+    private String runTool(RunRecord record, String name, String rawArgs, ActiveRun active) {
         Tool tool = toolRegistry.get(name);
         if (tool == null) {
             return "Unknown tool: " + name;
         }
+        StdoutBatcher stdoutBatcher = new StdoutBatcher(record);
         try {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
                     : mapper.readTree(rawArgs);
             Path workspace = workspaceManager.workspaceFor(record.runId);
-            Tool.Context context = new Tool.Context(record.runId, workspace);
+            Tool.Context context = new Tool.Context(
+                    record.runId,
+                    workspace,
+                    stdoutBatcher::append,
+                    hook -> active.cancelHook.set(hook),
+                    active.cancelled::get
+            );
             return tool.handler().apply(context, args);
         } catch (Exception e) {
             return "Tool error: " + e.getMessage();
+        } finally {
+            active.cancelHook.set(null);
+            stdoutBatcher.flush();
+        }
+    }
+
+    private final class StdoutBatcher {
+        private final RunRecord record;
+        private final StringBuilder pending = new StringBuilder();
+        private long lastFlushMs = 0L;
+
+        StdoutBatcher(RunRecord record) {
+            this.record = record;
+        }
+
+        void append(String chunk) {
+            if (chunk == null || chunk.isEmpty()) {
+                return;
+            }
+            pending.append(chunk);
+            long now = clock.millis();
+            if (now - lastFlushMs >= 250L || pending.length() >= 1024) {
+                flushAt(now);
+            }
+        }
+
+        void flush() {
+            flushAt(clock.millis());
+        }
+
+        private void flushAt(long now) {
+            if (pending.isEmpty()) {
+                return;
+            }
+            String text = pending.toString();
+            pending.setLength(0);
+            lastFlushMs = now;
+            emitEvent(record, new TraceEvent(
+                    "ev-stdout-" + System.nanoTime(),
+                    "stdout",
+                    3,
+                    "stdout",
+                    text,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null
+            ));
         }
     }
 
@@ -762,19 +1034,24 @@ public class LLMService {
         };
     }
 
-    private void saveAndPublish(RunRecord record) {
-        record.lastHeartbeatAt = System.currentTimeMillis();
+    private void saveState(RunRecord record) {
+        record.lastHeartbeatAt = clock.millis();
         runStore.save(record);
         eventBus.publish(snapshotOf(record));
     }
 
-    private void upsertToolTraceEvent(RunRecord record, ToolCall call, Long latencyMs) {
+    private void emitEvent(RunRecord record, TraceEvent event) {
         if (record.events == null) {
             record.events = new ArrayList<>();
         }
-        String eventId = "ev-tool-" + call.callId();
-        TraceEvent updated = new TraceEvent(
-                eventId,
+        upsertInMemory(record.events, event);
+        runStore.appendEvent(record.runId, event);
+        eventBus.publish(snapshotOf(record));
+    }
+
+    private TraceEvent buildToolTraceEvent(ToolCall call, Long latencyMs) {
+        return new TraceEvent(
+                "ev-tool-" + call.callId(),
                 "tool",
                 2,
                 call.name(),
@@ -791,13 +1068,18 @@ public class LLMService {
                 call.status(),
                 null
         );
-        for (int idx = 0; idx < record.events.size(); idx++) {
-            if (eventId.equals(record.events.get(idx).id())) {
-                record.events.set(idx, updated);
-                return;
+    }
+
+    private static void upsertInMemory(List<TraceEvent> events, TraceEvent event) {
+        if (event.id() != null && !event.id().isBlank()) {
+            for (int idx = 0; idx < events.size(); idx++) {
+                if (event.id().equals(events.get(idx).id())) {
+                    events.set(idx, event);
+                    return;
+                }
             }
         }
-        record.events.add(updated);
+        events.add(event);
     }
 
     private static RunRecord snapshotOf(RunRecord source) {
@@ -820,6 +1102,7 @@ public class LLMService {
         copy.startedAt = source.startedAt;
         copy.lastHeartbeatAt = source.lastHeartbeatAt;
         copy.endedAt = source.endedAt;
+        copy.totalTokens = source.totalTokens;
         return copy;
     }
 

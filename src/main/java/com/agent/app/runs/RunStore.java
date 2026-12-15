@@ -12,6 +12,8 @@ public interface RunStore {
 
     void save(RunRecord record);
 
+    default void appendEvent(String runId, RunRecord.TraceEvent event) {}
+
     Optional<RunRecord> load(String runId);
 
     default List<RunRecord> listAll() {

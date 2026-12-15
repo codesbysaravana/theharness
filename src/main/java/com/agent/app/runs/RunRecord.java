@@ -49,6 +49,7 @@ public class RunRecord {
     public long startedAt;
     public long lastHeartbeatAt;
     public Long endedAt;
+    public int totalTokens;
 
     public RunRecord() {}
 

@@ -17,8 +17,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -67,7 +69,7 @@ class DockerSandboxExecutorTest {
         ExecutionResult second = executor.execute("run-42", ws, "pwd", Duration.ofSeconds(10));
         assertEquals(0, second.exitCode());
         assertEquals(4, commands.size());
-        assertEquals(List.of("docker", "exec", "cid-1", "sh", "-c", "pwd"), commands.get(3));
+        assertExecCommand(commands.get(3), "cid-1", "pwd");
 
         // Still under TTL -> nothing evicted
         clock.advanceMillis(20_000L);
@@ -84,7 +86,7 @@ class DockerSandboxExecutorTest {
         ExecutionResult third = executor.execute("run-42", ws, "cat out.txt", Duration.ofSeconds(10));
         assertEquals(0, third.exitCode());
         assertEquals(2, createdCount.get());
-        assertEquals(List.of("docker", "exec", "cid-2", "sh", "-c", "cat out.txt"), commands.get(7));
+        assertExecCommand(commands.get(7), "cid-2", "cat out.txt");
     }
 
     @Test
@@ -173,10 +175,62 @@ class DockerSandboxExecutorTest {
 
         ExecutionResult second = executor.execute("run-wake", ws, "second", Duration.ofSeconds(10));
         assertEquals(0, second.exitCode());
-        assertEquals(List.of("docker", "exec", "cid-1", "sh", "-c", "second"), commands.get(0));
+        assertExecCommand(commands.get(0), "cid-1", "second");
         assertEquals(List.of("docker", "inspect", "-f", "{{.State.Running}}", "cid-1"), commands.get(1));
         assertEquals(List.of("docker", "start", "cid-1"), commands.get(2));
-        assertEquals(List.of("docker", "exec", "cid-1", "sh", "-c", "second"), commands.get(3));
+        assertExecCommand(commands.get(3), "cid-1", "second");
+    }
+
+    @Test
+    void streamsStdoutAndKillsProcessGroupOnCancel() throws Exception {
+        List<List<String>> commands = new ArrayList<>();
+        List<String> chunks = new ArrayList<>();
+        AtomicReference<Runnable> cancelHook = new AtomicReference<>();
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir);
+        Path ws = workspaces.ensureWorkspace("run-cancel");
+
+        DockerSandboxExecutor executor = new DockerSandboxExecutor(
+                spec(),
+                (cmd, timeout, onChunk, onKill, isCancelled) -> {
+                    commands.add(cmd);
+                    if ("inspect".equals(cmd.get(1))) {
+                        return new ExecutionResult(1, "", false);
+                    }
+                    if ("run".equals(cmd.get(1))) {
+                        return new ExecutionResult(0, "cid-cancel", false);
+                    }
+                    if ("exec".equals(cmd.get(1)) && cmd.size() > 3 && "setsid".equals(cmd.get(3))) {
+                        onChunk.accept("tick-1\n");
+                        cancelled.set(true);
+                        if (cancelHook.get() != null) {
+                            cancelHook.get().run();
+                        }
+                        return new ExecutionResult(-1, "tick-1\n", false, true);
+                    }
+                    return new ExecutionResult(0, "", false);
+                },
+                Duration.ofSeconds(30),
+                Clock.systemUTC(),
+                false
+        );
+
+        ExecutionResult result = executor.execute(
+                "run-cancel",
+                ws,
+                "while true; do sleep 1; done",
+                Duration.ofSeconds(10),
+                chunks::add,
+                new SandboxExecutor.CancelControl() {
+                    @Override public boolean isCancelled() { return cancelled.get(); }
+                    @Override public void onCancel(Runnable hook) { cancelHook.set(hook); }
+                }
+        );
+
+        assertTrue(result.cancelled());
+        assertEquals(List.of("tick-1\n"), chunks);
+        assertTrue(commands.stream().anyMatch(cmd ->
+                "exec".equals(cmd.get(1)) && cmd.contains("sh") && cmd.get(cmd.size() - 1).contains("kill -TERM -")));
     }
 
     @Test
@@ -207,25 +261,59 @@ class DockerSandboxExecutorTest {
     }
 
     @Test
-    void runProcessDrainsOutputOnCallingThreadAndTimesOutCleanly() throws Exception {
+    void runProcessDrainsOutputOnCallingThreadAndSupportsCancel() throws Exception {
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("java.class.path");
 
         ExecutionResult ok = DockerSandboxExecutor.runProcess(
                 List.of(javaBin, "-cp", classpath, ProcessHelper.class.getName(), "fast"),
-                Duration.ofSeconds(10)
+                Duration.ofSeconds(10),
+                chunk -> {},
+                () -> {},
+                () -> false
         );
         assertFalse(ok.timedOut());
+        assertFalse(ok.cancelled());
         assertEquals(0, ok.exitCode());
         assertTrue(ok.output().contains("drained-output"));
 
         ExecutionResult timedOut = DockerSandboxExecutor.runProcess(
                 List.of(javaBin, "-cp", classpath, ProcessHelper.class.getName(), "slow"),
-                Duration.ofMillis(400)
+                Duration.ofMillis(400),
+                chunk -> {},
+                () -> {},
+                () -> false
         );
         assertTrue(timedOut.timedOut());
         assertEquals(-1, timedOut.exitCode());
         assertTrue(timedOut.output().contains("drained-before-timeout"));
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean killInvoked = new AtomicBoolean(false);
+        List<String> streamed = new ArrayList<>();
+        ExecutionResult cancelledRes = DockerSandboxExecutor.runProcess(
+                List.of(javaBin, "-cp", classpath, ProcessHelper.class.getName(), "slow"),
+                Duration.ofSeconds(10),
+                chunk -> {
+                    streamed.add(chunk);
+                    if (chunk.contains("drained-before-timeout")) {
+                        cancelled.set(true);
+                    }
+                },
+                () -> killInvoked.set(true),
+                cancelled::get
+        );
+        assertTrue(cancelledRes.cancelled());
+        assertTrue(killInvoked.get());
+        assertTrue(String.join("", streamed).contains("drained-before-timeout"));
+    }
+
+    private static void assertExecCommand(List<String> cmd, String containerRef, String shellCommand) {
+        assertEquals("docker", cmd.get(0));
+        assertEquals("exec", cmd.get(1));
+        assertEquals(containerRef, cmd.get(2));
+        assertEquals("setsid", cmd.get(3));
+        assertEquals(shellCommand, cmd.get(cmd.size() - 1));
     }
 
     public static final class ProcessHelper {

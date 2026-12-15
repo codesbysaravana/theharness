@@ -3,9 +3,8 @@ package com.agent.app.tools;
 import com.agent.app.config.Config;
 import com.agent.app.workspace.WorkspaceManager;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -15,16 +14,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
- * Docker-backed {@link SandboxExecutor} that caches warm containers per run and reaps them after an
- * idle TTL while leaving the host workspace volume untouched.
+ * Docker-backed {@link SandboxExecutor} that caches warm containers per run, isolates commands in
+ * their own process group for timeout/cancel cleanup, streams output chunks, and reaps idle
+ * containers after an idle TTL while leaving the host workspace volume untouched.
  */
 public final class DockerSandboxExecutor implements SandboxExecutor {
 
@@ -33,10 +36,27 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
 
     private static final Duration SETUP_TIMEOUT = Duration.ofMinutes(2);
     private static final Duration REAP_TIMEOUT = Duration.ofSeconds(30);
-    private static final int MAX_OUTPUT_BYTES = 16_384;
+    private static final Duration KILL_TIMEOUT = Duration.ofSeconds(5);
+    private static final int MAX_OUTPUT_CHARS = 16_384;
 
     @FunctionalInterface
     interface CommandExecutor {
+        ExecutionResult execute(
+                List<String> command,
+                Duration timeout,
+                Consumer<String> onOutputChunk,
+                Runnable onKill,
+                BooleanSupplier isCancelled
+        ) throws IOException, InterruptedException;
+
+        default ExecutionResult executeSimple(List<String> command, Duration timeout)
+                throws IOException, InterruptedException {
+            return execute(command, timeout, chunk -> {}, () -> {}, () -> false);
+        }
+    }
+
+    @FunctionalInterface
+    interface SimpleCommandExecutor {
         ExecutionResult execute(List<String> command, Duration timeout) throws IOException, InterruptedException;
     }
 
@@ -66,6 +86,31 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
 
     public DockerSandboxExecutor(SandboxSpec spec, Duration idleTtl) {
         this(spec, DockerSandboxExecutor::runProcess, idleTtl, Clock.systemUTC(), true);
+    }
+
+    DockerSandboxExecutor(
+            SandboxSpec spec,
+            SimpleCommandExecutor simpleExecutor,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper
+    ) {
+        this(
+                spec,
+                (cmd, timeout, onChunk, onKill, isCancelled) -> {
+                    ExecutionResult result = simpleExecutor.execute(cmd, timeout);
+                    if (result.output() != null && !result.output().isEmpty()) {
+                        onChunk.accept(result.output());
+                    }
+                    if ((result.timedOut() || isCancelled.getAsBoolean()) && onKill != null) {
+                        onKill.run();
+                    }
+                    return result;
+                },
+                idleTtl,
+                clock,
+                startBackgroundReaper
+        );
     }
 
     DockerSandboxExecutor(
@@ -108,10 +153,28 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     @Override
     public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout)
             throws IOException, InterruptedException {
+        return execute(runId, workspace, command, timeout, chunk -> {}, CancelControl.NONE);
+    }
+
+    @Override
+    public ExecutionResult execute(
+            String runId,
+            Path workspace,
+            String command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl
+    ) throws IOException, InterruptedException {
         Objects.requireNonNull(workspace, "workspace must not be null");
         Objects.requireNonNull(command, "command must not be null");
         Objects.requireNonNull(timeout, "timeout must not be null");
+        Consumer<String> chunkSink = onOutputChunk != null ? onOutputChunk : chunk -> {};
+        CancelControl cancel = cancelControl != null ? cancelControl : CancelControl.NONE;
         String validRunId = WorkspaceManager.validateRunId(runId);
+
+        if (cancel.isCancelled()) {
+            return new ExecutionResult(-1, "", false, true);
+        }
 
         ContainerSlot slot = slots.compute(validRunId, (k, existing) -> {
             ContainerSlot s = existing != null ? existing : new ContainerSlot();
@@ -123,15 +186,21 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             slot.lock.lock();
             try {
                 if (slot.containerRef != null && !slot.containerRef.isBlank()) {
-                    ExecutionResult direct = execInContainer(slot.containerRef, command, timeout);
-                    if (direct.timedOut() || !isContainerUnavailable(direct)) {
+                    ExecutionResult direct = execInContainer(
+                            slot.containerRef, command, timeout, chunkSink, cancel
+                    );
+                    if (direct.timedOut() || direct.cancelled() || !isContainerUnavailable(direct)) {
                         return direct;
                     }
                 }
 
+                if (cancel.isCancelled()) {
+                    return new ExecutionResult(-1, "", false, true);
+                }
+
                 String containerRef = ensureContainer(validRunId, workspace, slot.containerRef);
                 slot.containerRef = containerRef;
-                return execInContainer(containerRef, command, timeout);
+                return execInContainer(containerRef, command, timeout, chunkSink, cancel);
             } finally {
                 slot.lock.unlock();
             }
@@ -191,7 +260,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         List<String> orphanRefs = new ArrayList<>();
 
         try {
-            ExecutionResult listed = executor.execute(
+            ExecutionResult listed = executor.executeSimple(
                     List.of(
                             "docker", "ps", "-a",
                             "--filter", "label=" + APP_LABEL,
@@ -254,9 +323,50 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         }
     }
 
-    private ExecutionResult execInContainer(String containerRef, String shellCommand, Duration timeout)
-            throws IOException, InterruptedException {
-        return executor.execute(List.of("docker", "exec", containerRef, "sh", "-c", shellCommand), timeout);
+    private ExecutionResult execInContainer(
+            String containerRef,
+            String shellCommand,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl
+    ) throws IOException, InterruptedException {
+        String execId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String pgidFile = "/tmp/.pgid-" + execId;
+        List<String> cmd = List.of(
+                "docker", "exec", containerRef,
+                "setsid", "sh", "-c",
+                "echo $$ > " + pgidFile + "; exec sh -c \"$1\"",
+                "_", shellCommand
+        );
+
+        AtomicBoolean killAttempted = new AtomicBoolean(false);
+        Runnable killGroup = () -> {
+            if (!killAttempted.compareAndSet(false, true)) {
+                return;
+            }
+            killProcessGroup(containerRef, pgidFile);
+        };
+        cancelControl.onCancel(killGroup);
+
+        return executor.execute(cmd, timeout, onOutputChunk, killGroup, cancelControl::isCancelled);
+    }
+
+    private void killProcessGroup(String containerRef, String pgidFile) {
+        String script = "pgid=$(cat " + pgidFile + " 2>/dev/null); "
+                + "if [ -n \"$pgid\" ]; then "
+                + "kill -TERM -\"$pgid\" 2>/dev/null || true; "
+                + "sleep 0.2; "
+                + "kill -KILL -\"$pgid\" 2>/dev/null || true; "
+                + "fi; rm -f " + pgidFile;
+        try {
+            executor.executeSimple(
+                    List.of("docker", "exec", containerRef, "sh", "-c", script),
+                    KILL_TIMEOUT
+            );
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+        }
     }
 
     private String ensureContainer(String runId, Path workspace, String previousRef)
@@ -273,7 +383,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             return byName;
         }
 
-        ExecutionResult created = executor.execute(createCommand(runId, workspace), SETUP_TIMEOUT);
+        ExecutionResult created = executor.executeSimple(createCommand(runId, workspace), SETUP_TIMEOUT);
         if (created.timedOut() || created.exitCode() != 0) {
             throw new IOException("Failed to start sandbox container: " + created.output());
         }
@@ -285,7 +395,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     }
 
     private String adopt(String containerRef) throws IOException, InterruptedException {
-        ExecutionResult inspect = executor.execute(
+        ExecutionResult inspect = executor.executeSimple(
                 List.of("docker", "inspect", "-f", "{{.State.Running}}", containerRef),
                 SETUP_TIMEOUT
         );
@@ -298,7 +408,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             return containerRef;
         }
 
-        ExecutionResult started = executor.execute(List.of("docker", "start", containerRef), SETUP_TIMEOUT);
+        ExecutionResult started = executor.executeSimple(List.of("docker", "start", containerRef), SETUP_TIMEOUT);
         if (started.exitCode() == 0 && !started.timedOut()) {
             return containerRef;
         }
@@ -331,7 +441,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             return false;
         }
         try {
-            ExecutionResult removed = executor.execute(
+            ExecutionResult removed = executor.executeSimple(
                     List.of("docker", "rm", "-f", containerRef),
                     REAP_TIMEOUT
             );
@@ -365,55 +475,88 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         return output == null ? "" : output.trim().replaceAll("\\s+", " ");
     }
 
-    static ExecutionResult runProcess(List<String> command, Duration timeout)
-            throws IOException, InterruptedException {
+    static ExecutionResult runProcess(
+            List<String> command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            Runnable onKill,
+            BooleanSupplier isCancelled
+    ) throws IOException, InterruptedException {
         Process process = new ProcessBuilder(command)
                 .redirectErrorStream(true)
                 .start();
 
         AtomicBoolean timedOut = new AtomicBoolean(false);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean done = new AtomicBoolean(false);
+
         Thread watchdog = Thread.ofVirtual().start(() -> {
-            try {
-                if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                    timedOut.set(true);
-                    process.destroyForcibly();
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while (!done.get()) {
+                if (isCancelled.getAsBoolean()) {
+                    cancelled.set(true);
+                    killProcessTree(process, onKill);
+                    return;
                 }
-            } catch (InterruptedException ignored) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (remainingMs <= 0L) {
+                    timedOut.set(true);
+                    killProcessTree(process, onKill);
+                    return;
+                }
+                try {
+                    if (process.waitFor(Math.min(50L, remainingMs), TimeUnit.MILLISECONDS)) {
+                        return;
+                    }
+                } catch (InterruptedException ignored) {
+                    return;
+                }
             }
         });
 
-        String output;
-        try (InputStream in = process.getInputStream()) {
-            output = readBounded(in, MAX_OUTPUT_BYTES);
+        StringBuilder buffer = new StringBuilder();
+        boolean truncated = false;
+        try (var reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
+            char[] chunk = new char[1024];
+            int read;
+            while ((read = reader.read(chunk)) != -1) {
+                String text = new String(chunk, 0, read);
+                onOutputChunk.accept(text);
+                int remaining = MAX_OUTPUT_CHARS - buffer.length();
+                if (remaining > 0) {
+                    int toWrite = Math.min(read, remaining);
+                    buffer.append(chunk, 0, toWrite);
+                    if (toWrite < read) {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
         } finally {
+            done.set(true);
             watchdog.interrupt();
         }
 
         int exitCode = process.waitFor();
-        if (timedOut.get()) {
-            return new ExecutionResult(-1, output, true);
+        String output = truncated ? buffer + "\n...[truncated]" : buffer.toString();
+        if (cancelled.get() || isCancelled.getAsBoolean()) {
+            return new ExecutionResult(-1, output, false, true);
         }
-        return new ExecutionResult(exitCode, output, false);
+        if (timedOut.get()) {
+            return new ExecutionResult(-1, output, true, false);
+        }
+        return new ExecutionResult(exitCode, output, false, false);
     }
 
-    private static String readBounded(InputStream in, int maxBytes) throws IOException {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        byte[] chunk = new byte[1024];
-        boolean truncated = false;
-        int read;
-        while ((read = in.read(chunk)) != -1) {
-            int remaining = maxBytes - buffer.size();
-            if (remaining > 0) {
-                int toWrite = Math.min(read, remaining);
-                buffer.write(chunk, 0, toWrite);
-                if (toWrite < read) {
-                    truncated = true;
-                }
-            } else {
-                truncated = true;
+    private static void killProcessTree(Process process, Runnable onKill) {
+        if (onKill != null) {
+            try {
+                onKill.run();
+            } catch (RuntimeException ignored) {
             }
         }
-        String text = buffer.toString(StandardCharsets.UTF_8);
-        return truncated ? text + "\n...[truncated]" : text;
+        process.descendants().forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
     }
 }

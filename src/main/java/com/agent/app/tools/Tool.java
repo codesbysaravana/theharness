@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 public record Tool(
@@ -15,10 +17,17 @@ public record Tool(
 ) {
     public record Context(
             String runId,
-            Path workspace
+            Path workspace,
+            Consumer<String> onOutputChunk,
+            Consumer<Runnable> onCancelHook,
+            BooleanSupplier isCancelled
     ) {
         public Context(String runId) {
-            this(runId, null);
+            this(runId, null, chunk -> {}, hook -> {}, () -> false);
+        }
+
+        public Context(String runId, Path workspace) {
+            this(runId, workspace, chunk -> {}, hook -> {}, () -> false);
         }
     }
 

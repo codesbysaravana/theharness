@@ -38,6 +38,7 @@ import io.netty.util.CharsetUtil;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -153,7 +154,14 @@ public class OpenaiHandler implements RouteHandler {
 
     public void listRuns(ChannelHandlerContext ctx, FullHttpRequest req) {
         boolean keepAlive = HttpUtil.isKeepAlive(req);
-        llmService.listRunsAsync(callerUserId(ctx)).whenComplete((runs, err) ->
+        Integer limit;
+        try {
+            limit = parseLimitParam(req);
+        } catch (IllegalArgumentException e) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, e.getMessage()), keepAlive);
+            return;
+        }
+        llmService.listRunsAsync(callerUserId(ctx), limit).whenComplete((runs, err) ->
                 ctx.executor().execute(() -> {
                     if (!ctx.channel().isActive()) {
                         return;
@@ -166,6 +174,50 @@ public class OpenaiHandler implements RouteHandler {
                     sendJson(ctx, HttpResponseStatus.OK, runsListJson(runs), keepAlive);
                 })
         );
+    }
+
+    public void cancelRun(ChannelHandlerContext ctx, FullHttpRequest req) {
+        boolean keepAlive = HttpUtil.isKeepAlive(req);
+        String runId = extractRunId(ctx, req);
+        if (runId == null || runId.isBlank()) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, "Missing run id"), keepAlive);
+            return;
+        }
+
+        llmService.cancelRunAsync(runId, callerUserId(ctx)).whenComplete((record, err) ->
+                ctx.executor().execute(() -> {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
+                    if (err != null) {
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
+                        return;
+                    }
+                    sendJson(ctx, HttpResponseStatus.OK, runDetailJson(record), keepAlive);
+                })
+        );
+    }
+
+    private static Integer parseLimitParam(FullHttpRequest req) {
+        List<String> values = new QueryStringDecoder(req.uri()).parameters().get("limit");
+        if (values == null || values.isEmpty()) {
+            return null;
+        }
+        String raw = values.get(0);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid 'limit' query parameter: " + raw);
+        }
+        if (parsed < 1) {
+            throw new IllegalArgumentException("'limit' must be at least 1");
+        }
+        return parsed;
     }
 
     public void getRun(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -266,7 +318,10 @@ public class OpenaiHandler implements RouteHandler {
     }
 
     private static boolean isTerminal(RunStatus status) {
-        return status == RunStatus.COMPLETED || status == RunStatus.FAILED || status == RunStatus.INTERRUPTED;
+        return status == RunStatus.COMPLETED
+                || status == RunStatus.FAILED
+                || status == RunStatus.INTERRUPTED
+                || status == RunStatus.CANCELLED;
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -349,7 +404,7 @@ public class OpenaiHandler implements RouteHandler {
         if (cause instanceof NoSuchElementException) {
             return HttpResponseStatus.NOT_FOUND;
         }
-        if (cause instanceof IllegalStateException) {
+        if (cause instanceof IllegalStateException || cause instanceof CancellationException) {
             return HttpResponseStatus.CONFLICT;
         }
         return HttpResponseStatus.INTERNAL_SERVER_ERROR;
@@ -485,8 +540,8 @@ public class OpenaiHandler implements RouteHandler {
         if (run.endedAt != null) {
             node.put("ended_at", run.endedAt);
         }
-        int totalTokens = 0;
-        if (run.events != null) {
+        int totalTokens = run.totalTokens;
+        if (totalTokens == 0 && run.events != null) {
             for (TraceEvent ev : run.events) {
                 if (ev.tokensIn() != null) totalTokens += ev.tokensIn();
                 if (ev.tokensOut() != null) totalTokens += ev.tokensOut();

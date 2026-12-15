@@ -29,7 +29,10 @@ import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -37,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
@@ -44,6 +48,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -816,6 +821,191 @@ class LLMServiceTest {
         assertTrue(err400.getMessage().contains("OpenAI API error (400): bad-request"));
         assertEquals(1, attempts400.get());
         assertTrue(noSleeps.isEmpty());
+    }
+
+    @Test
+    void streamsStdoutEventsAndPersistsViaAppendOnlyLog(@TempDir Path tempDir) throws Exception {
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        AtomicInteger saveCount = new AtomicInteger(0);
+        List<RunRecord.TraceEvent> appended = new ArrayList<>();
+        RunStore trackingStore = new RunStore() {
+            @Override public void save(RunRecord record) {
+                saveCount.incrementAndGet();
+                store.save(record);
+            }
+            @Override public void appendEvent(String runId, RunRecord.TraceEvent event) {
+                appended.add(event);
+                store.appendEvent(runId, event);
+            }
+            @Override public Optional<RunRecord> load(String runId) { return store.load(runId); }
+            @Override public RunLock acquireLock(String runId) { return store.acquireLock(runId); }
+        };
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("run_command", "Streams", null, (ctx, args) -> {
+            ctx.onOutputChunk().accept("line 1\n");
+            ctx.onOutputChunk().accept("line 2\n");
+            return "exit_code: 0\nline 1\nline 2\n";
+        }));
+
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                trackingStore,
+                new RunEventBus(),
+                new WorkspaceManager(tempDir.resolve("workspaces")),
+                null
+        ) {
+            int calls = 0;
+
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "usage": { "input_tokens": 10, "output_tokens": 5 },
+                              "output": [
+                                { "type": "function_call", "call_id": "c1", "name": "run_command", "arguments": "{\\"command\\":\\"echo hi\\"}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "usage": { "input_tokens": 12, "output_tokens": 8 },
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = service.start("run-stream", "stream please");
+        assertEquals("done", result.response());
+        // Initial start, RUNNING step save, tool RUNNING, tool COMPLETED, final COMPLETED = 5 state saves,
+        // while step/request/stdout/message events went exclusively through appendEvent.
+        assertEquals(5, saveCount.get());
+        assertTrue(appended.stream().anyMatch(ev -> "stdout".equals(ev.kind()) && ev.meta().contains("line 1")));
+        RunRecord reloaded = store.load("run-stream").orElseThrow();
+        assertEquals(35, reloaded.totalTokens);
+        assertTrue(reloaded.events.stream().anyMatch(ev -> "stdout".equals(ev.kind())));
+    }
+
+    @Test
+    void cancelsInFlightRunAndInvokesCancelHook(@TempDir Path tempDir) throws Exception {
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        CountDownLatch inTool = new CountDownLatch(1);
+        CountDownLatch killTriggered = new CountDownLatch(1);
+        List<String> releasedRuns = new ArrayList<>();
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("run_command", "Blocks until cancelled", null, (ctx, args) -> {
+            ctx.onCancelHook().accept(killTriggered::countDown);
+            inTool.countDown();
+            try {
+                assertTrue(killTriggered.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return "Command cancelled";
+        }));
+
+        SandboxExecutor fakeExec = new SandboxExecutor() {
+            @Override public ExecutionResult execute(String runId, Path ws, String cmd, Duration t) {
+                return new ExecutionResult(0, "", false);
+            }
+            @Override public void release(String runId) { releasedRuns.add(runId); }
+            @Override public int sweepOrphans(java.util.Set<String> liveRunIds) { return 0; }
+        };
+
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                store,
+                new RunEventBus(),
+                new WorkspaceManager(tempDir.resolve("workspaces")),
+                fakeExec
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                return mapper.readTree("""
+                        {
+                          "id": "resp_1",
+                          "output": [
+                            { "type": "function_call", "call_id": "c1", "name": "run_command", "arguments": "{\\"command\\":\\"sleep 60\\"}" }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        CompletableFuture<RunResult> future = service.startAsync("run-cancel-1", "hang", "user-a");
+        assertTrue(inTool.await(5, TimeUnit.SECONDS));
+
+        assertThrows(SecurityException.class, () -> service.cancelRun("run-cancel-1", "other-user"));
+        RunRecord cancelAck = service.cancelRun("run-cancel-1", "user-a");
+        assertEquals(RunStatus.CANCELLED, cancelAck.status);
+
+        CompletionException err = assertThrows(CompletionException.class, future::join);
+        assertTrue(err.getCause() instanceof CancellationException);
+        assertEquals(RunStatus.CANCELLED, store.load("run-cancel-1").orElseThrow().status);
+        assertTrue(releasedRuns.contains("run-cancel-1"));
+    }
+
+    @Test
+    void failsWhenWallClockBudgetExpires(@TempDir Path tempDir) throws Exception {
+        AtomicLong now = new AtomicLong(10_000L);
+        Clock mutableClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneId.of("UTC"); }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(now.get()); }
+            @Override public long millis() { return now.get(); }
+        };
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("work", "Advances clock past wall budget", null, (ctx, args) -> {
+            now.addAndGet(15_000L);
+            return "ok";
+        }));
+
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                store,
+                new RunEventBus(),
+                new WorkspaceManager(tempDir.resolve("workspaces")),
+                null,
+                2,
+                12,
+                Duration.ofSeconds(10),
+                mutableClock,
+                ms -> {},
+                () -> 0.5
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                return mapper.readTree("""
+                        {
+                          "id": "resp_1",
+                          "output": [
+                            { "type": "function_call", "call_id": "c1", "name": "work", "arguments": "{}" }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RuntimeException err = assertThrows(RuntimeException.class, () -> service.start("run-wall", "loop"));
+        assertTrue(err.getMessage().contains("wall-clock limit"));
+        assertEquals(RunStatus.FAILED, store.load("run-wall").orElseThrow().status);
     }
 
     private record StubResponseSpec(int statusCode, String body, Map<String, List<String>> headers) {}

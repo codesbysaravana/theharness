@@ -2,9 +2,9 @@ import { authorizedFetch } from './auth';
 
 export { signIn, signUp, signOut, useAuth, restoreSession, authorizedFetch, isAuthenticated } from './auth';
 
-export type RunStatus = 'IN_PROGRESS' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'INTERRUPTED';
+export type RunStatus = 'IN_PROGRESS' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'INTERRUPTED' | 'CANCELLED';
 export type ToolCallStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';
-export type TraceKind = 'step' | 'request' | 'tool' | 'message' | 'error';
+export type TraceKind = 'step' | 'request' | 'tool' | 'stdout' | 'message' | 'error';
 
 export interface ToolCall {
   callId: string;
@@ -204,8 +204,9 @@ function mapRunDetail(data: BackendRunDetail): Run {
   };
 }
 
-export async function listRuns(): Promise<RunSummary[]> {
-  const res = await authorizedFetch('/api/runs');
+export async function listRuns(limit = 100): Promise<RunSummary[]> {
+  const qs = limit > 0 ? `?limit=${encodeURIComponent(String(limit))}` : '';
+  const res = await authorizedFetch(`/api/runs${qs}`);
   if (!res.ok) {
     throw new Error(`Failed to load runs (${res.status}).`);
   }
@@ -272,6 +273,16 @@ export async function resumeRun(runId: string, retryRunning = false): Promise<{ 
     throw new Error(data.error || `Resume failed (${res.status}).`);
   }
   return { runId: data.run_id ?? runId, status: data.status ?? 'IN_PROGRESS' };
+}
+
+export async function cancelRun(runId: string): Promise<void> {
+  const res = await authorizedFetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST'
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `Cancel failed (${res.status}).`);
+  }
 }
 
 /**

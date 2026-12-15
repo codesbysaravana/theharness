@@ -69,6 +69,7 @@ public class App {
 
         RunStore runStore = new FileRunStore();
         reapOrphanedSandboxes(runStore, sandboxExecutor);
+        pruneExpiredWorkspaces(runStore, workspaces);
         LLMService llmService = new LLMService(tools, runStore, workspaces, sandboxExecutor);
         Router router = new Router();
 
@@ -92,6 +93,7 @@ public class App {
         router.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(authVerifier, chatHandler::listRuns));
         router.addRoute(HttpMethod.GET, "/runs/{id}", AuthFilter.requireAuth(authVerifier, chatHandler::getRun));
         router.addRoute(HttpMethod.GET, "/runs/{id}/events", AuthFilter.requireAuth(authVerifier, chatHandler::streamRunEvents));
+        router.addRoute(HttpMethod.POST, "/runs/{id}/cancel", AuthFilter.requireAuth(authVerifier, chatHandler::cancelRun));
         router.addRoute(HttpMethod.POST, "/chat", AuthFilter.requireAuth(authVerifier, chatHandler));
         router.addRoute(HttpMethod.POST, "/resume", AuthFilter.requireAuth(authVerifier, chatHandler::resume));
 
@@ -167,6 +169,19 @@ public class App {
             System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
         }
         return reaped;
+    }
+
+    private static void pruneExpiredWorkspaces(RunStore runStore, WorkspaceManager workspaces) {
+        Set<String> activeRunIds = new HashSet<>();
+        for (RunRecord record : runStore.listAll()) {
+            if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
+                activeRunIds.add(record.runId);
+            }
+        }
+        int pruned = workspaces.pruneExpired(activeRunIds, System.currentTimeMillis(), Config.getWorkspaceRetention());
+        if (pruned > 0) {
+            System.out.println("Pruned " + pruned + " expired workspace directory(ies)");
+        }
     }
 
     public static CorsHandler createCorsHandler() {

@@ -8,8 +8,12 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Comparator;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Owns durable run workspace directories on the host volume ({@code workspaces/<runId>}).
@@ -114,6 +118,62 @@ public final class WorkspaceManager {
 
         ensureNoSymlinkEscape(realWorkspace, candidate, rawPath);
         return candidate;
+    }
+
+    /**
+     * Deletes expired workspace directories for runs that are no longer active. Run history in
+     * {@code runs/} is kept untouched.
+     */
+    public int pruneExpired(Set<String> activeRunIds, long nowMillis, Duration retention) {
+        Objects.requireNonNull(retention, "retention must not be null");
+        if (!Files.isDirectory(workspaceRoot)) {
+            return 0;
+        }
+        Set<String> active = activeRunIds == null ? Set.of() : activeRunIds;
+        long cutoffMillis = nowMillis - retention.toMillis();
+        int pruned = 0;
+
+        try (Stream<Path> dirs = Files.list(workspaceRoot)) {
+            for (Path dir : dirs.filter(Files::isDirectory).toList()) {
+                String runId = dir.getFileName().toString();
+                if (active.contains(runId)) {
+                    continue;
+                }
+                if (latestModifiedMillis(dir) <= cutoffMillis) {
+                    deleteRecursively(dir);
+                    pruned++;
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Could not prune expired workspaces: " + e.getMessage());
+        }
+        return pruned;
+    }
+
+    private static long latestModifiedMillis(Path dir) {
+        try (Stream<Path> walk = Files.walk(dir)) {
+            long latest = 0L;
+            for (Path path : (Iterable<Path>) walk::iterator) {
+                try {
+                    long mtime = Files.getLastModifiedTime(path).toMillis();
+                    if (mtime > latest) {
+                        latest = mtime;
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            return latest;
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    private static void deleteRecursively(Path dir) throws IOException {
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
+        }
     }
 
     private static String normalizeContainerPrefix(String path) {

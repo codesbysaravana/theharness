@@ -74,6 +74,24 @@ public class Config {
         );
     }
 
+    public static java.time.Duration getSandboxCommandTimeout() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("SANDBOX_COMMAND_TIMEOUT_SECONDS", get("SANDBOX_COMMAND_TIMEOUT_SECONDS"), 60L)
+        );
+    }
+
+    public static java.time.Duration getRunWallClock() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("RUN_WALL_CLOCK_SECONDS", get("RUN_WALL_CLOCK_SECONDS"), 300L)
+        );
+    }
+
+    public static java.time.Duration getWorkspaceRetention() {
+        return java.time.Duration.ofDays(
+                parsePositiveLong("WORKSPACE_RETENTION_DAYS", get("WORKSPACE_RETENTION_DAYS"), 7L)
+        );
+    }
+
     public static long getStaleRunTimeoutMs() {
         return parsePositiveLong("RUN_STALE_TIMEOUT_MS", get("RUN_STALE_TIMEOUT_MS"), 60_000L);
     }

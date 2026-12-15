@@ -54,15 +54,17 @@ export const STATUS_LABEL: Record<string, string> = {
   RUNNING: 'running',
   COMPLETED: 'completed',
   FAILED: 'failed',
-  INTERRUPTED: 'interrupted'
+  INTERRUPTED: 'interrupted',
+  CANCELLED: 'cancelled'
 };
 
-export const STATUS_MARK: Record<string, 'pending' | 'running' | 'done' | 'failed'> = {
+export const STATUS_MARK: Record<string, 'pending' | 'running' | 'done' | 'failed' | 'cancelled'> = {
   IN_PROGRESS: 'pending',
   RUNNING: 'running',
   COMPLETED: 'done',
   FAILED: 'failed',
-  INTERRUPTED: 'failed'
+  INTERRUPTED: 'failed',
+  CANCELLED: 'cancelled'
 };
 
 export function fmtCompact(n: number): string {

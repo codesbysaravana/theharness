@@ -1,6 +1,7 @@
 package com.agent.app.tools;
 
 import com.agent.app.config.Config;
+import com.agent.app.tools.SandboxExecutor.CancelControl;
 import com.agent.app.tools.SandboxExecutor.ExecutionResult;
 import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -21,7 +22,7 @@ public final class DockerCommandTool {
     public static final String TOOL_NAME = "run_command";
     public static final String DEFAULT_IMAGE = SandboxSpec.DEFAULT_IMAGE;
 
-    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration DEFAULT_TIMEOUT = Config.getSandboxCommandTimeout();
 
     private DockerCommandTool() {}
 
@@ -76,7 +77,28 @@ public final class DockerCommandTool {
                     }
 
                     try {
-                        ExecutionResult result = executor.execute(runId, workspace, shellCommand, timeout);
+                        CancelControl cancelControl = ctx == null ? CancelControl.NONE : new CancelControl() {
+                            @Override
+                            public boolean isCancelled() {
+                                return ctx.isCancelled().getAsBoolean();
+                            }
+
+                            @Override
+                            public void onCancel(Runnable hook) {
+                                ctx.onCancelHook().accept(hook);
+                            }
+                        };
+                        ExecutionResult result = executor.execute(
+                                runId,
+                                workspace,
+                                shellCommand,
+                                timeout,
+                                ctx != null ? ctx.onOutputChunk() : chunk -> {},
+                                cancelControl
+                        );
+                        if (result.cancelled()) {
+                            return formatResult("Command cancelled", result.output());
+                        }
                         if (result.timedOut()) {
                             return formatResult("Command timed out after " + timeout.toSeconds() + "s", result.output());
                         }

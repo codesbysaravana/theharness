@@ -4,7 +4,7 @@ import Counter from '../components/reactbits/Counter';
 import SplitWords from '../components/SplitWords';
 import StatusMark from '../components/reactbits/StatusMark';
 import TraceTree from '../components/TraceTree';
-import { ResumeConflictError, SERVER, resumeRun } from '../lib/harness';
+import { ResumeConflictError, SERVER, cancelRun, resumeRun } from '../lib/harness';
 import { STATUS_LABEL, STATUS_MARK, fmtClock, fmtCost, fmtDate, fmtDuration, fmtTokens, shortId } from '../lib/format';
 import { useDocumentTitle, useNow, useRun } from '../lib/hooks';
 import { useScrollProgress, useSpringPointer } from '../lib/motion';
@@ -47,6 +47,7 @@ export default function RunPage() {
   const { runId } = useParams();
   const [streamKey, setStreamKey] = useState(0);
   const [resuming, setResuming] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [needsRetryFlag, setNeedsRetryFlag] = useState(false);
 
@@ -90,12 +91,27 @@ export default function RunPage() {
   const canResume =
     run.status === 'FAILED' ||
     run.status === 'INTERRUPTED' ||
+    run.status === 'CANCELLED' ||
     (run.status === 'RUNNING' && run.hasInterruptedTool);
   const showRetryOption = needsRetryFlag || Boolean(run.hasInterruptedTool);
   const latencies = events
     .filter((event) => event.kind === 'request' || event.kind === 'tool')
     .map((event) => event.latencyMs ?? 0);
   const peakLatency = Math.max(1, ...latencies);
+
+  const handleCancel = async () => {
+    if (!runId || cancelling) return;
+    setCancelling(true);
+    setResumeError(null);
+    try {
+      await cancelRun(runId);
+      setStreamKey((k) => k + 1);
+    } catch (cause) {
+      setResumeError(cause instanceof Error ? cause.message : 'Cancel failed.');
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const handleResume = async (retryRunning: boolean) => {
     if (!runId || resuming) return;
@@ -138,12 +154,24 @@ export default function RunPage() {
         </div>
 
         <div className="run-head__side">
-          {canResume ? (
+          {live || canResume ? (
             <div className="run-actions">
-              <button type="button" className="run-resume" onClick={() => void handleResume(false)} disabled={resuming}>
-                {resuming ? 'resuming…' : 'Resume'}
-              </button>
-              {showRetryOption ? (
+              {live ? (
+                <button
+                  type="button"
+                  className="run-resume run-resume--retry"
+                  onClick={() => void handleCancel()}
+                  disabled={cancelling}
+                >
+                  {cancelling ? 'cancelling…' : 'Cancel'}
+                </button>
+              ) : null}
+              {canResume ? (
+                <button type="button" className="run-resume" onClick={() => void handleResume(false)} disabled={resuming}>
+                  {resuming ? 'resuming…' : 'Resume'}
+                </button>
+              ) : null}
+              {canResume && showRetryOption ? (
                 <button
                   type="button"
                   className="run-resume run-resume--retry"

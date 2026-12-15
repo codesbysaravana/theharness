@@ -428,10 +428,67 @@ class OpenaiHandlerTest {
         }
     }
 
+    @Test
+    void listRunsParsesLimitAndCancelRouteCancelsOwnedRun() throws Exception {
+        LLMService service = new StubLLMService() {
+            @Override
+            public CompletableFuture<List<RunRecord>> listRunsAsync(String userId, Integer limit) {
+                assertEquals(2, limit);
+                return CompletableFuture.completedFuture(
+                        List.of(new RunRecord("r1", "one"), new RunRecord("r2", "two"))
+                );
+            }
+
+            @Override
+            public CompletableFuture<RunRecord> cancelRunAsync(String runId, String userId) {
+                if ("missing".equals(runId)) {
+                    return CompletableFuture.failedFuture(new java.util.NoSuchElementException("Run not found: " + runId));
+                }
+                RunRecord rec = new RunRecord(runId, "cancel me");
+                rec.status = RunStatus.CANCELLED;
+                rec.error = "Run cancelled by user";
+                return CompletableFuture.completedFuture(rec);
+            }
+        };
+
+        FullHttpResponse limited = dispatch(service, HttpMethod.GET, "/runs?limit=2", "");
+        try {
+            assertEquals(HttpResponseStatus.OK, limited.status());
+            JsonNode json = mapper.readTree(limited.content().toString(CharsetUtil.UTF_8));
+            assertEquals(2, json.path("runs").size());
+        } finally {
+            limited.release();
+        }
+
+        FullHttpResponse badLimit = dispatch(service, HttpMethod.GET, "/runs?limit=0", "");
+        try {
+            assertEquals(HttpResponseStatus.BAD_REQUEST, badLimit.status());
+        } finally {
+            badLimit.release();
+        }
+
+        FullHttpResponse cancelled = dispatch(service, HttpMethod.POST, "/runs/run-9/cancel", "");
+        try {
+            assertEquals(HttpResponseStatus.OK, cancelled.status());
+            JsonNode json = mapper.readTree(cancelled.content().toString(CharsetUtil.UTF_8));
+            assertEquals("CANCELLED", json.path("status").asText());
+        } finally {
+            cancelled.release();
+        }
+
+        FullHttpResponse missing = dispatch(service, HttpMethod.POST, "/runs/missing/cancel", "");
+        try {
+            assertEquals(HttpResponseStatus.NOT_FOUND, missing.status());
+        } finally {
+            missing.release();
+        }
+    }
+
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);
         router.addRoute(HttpMethod.GET, "/runs", handler::listRuns);
+        router.addRoute(HttpMethod.POST, "/runs/{id}/cancel", handler::cancelRun);
         router.addRoute(HttpMethod.POST, "/chat", handler);
         router.addRoute(HttpMethod.POST, "/resume", handler::resume);
 

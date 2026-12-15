@@ -4,9 +4,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,7 +16,9 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -56,8 +60,43 @@ public class FileRunStore implements RunStore {
     public void save(RunRecord record) {
         Objects.requireNonNull(record, "record must not be null");
         Path target = resolveRunFile(record.runId, ".json");
-        Path lockFile = resolveRunFile(record.runId, ".lock");
+        Path eventsFile = resolveRunFile(record.runId, ".events.jsonl");
 
+        withWriteLock(record.runId, "Failed to save run record: " + record.runId, () -> {
+            // If an external caller populated events directly without appendEvent, persist them once
+            // into the append-only log instead of keeping a growing events array in the state snapshot.
+            if (!Files.exists(eventsFile) && record.events != null && !record.events.isEmpty()) {
+                appendEventLines(eventsFile, record.events);
+            }
+            writeAtomically(metadataSnapshot(record), target);
+        });
+    }
+
+    @Override
+    public void appendEvent(String runId, RunRecord.TraceEvent event) {
+        Objects.requireNonNull(event, "event must not be null");
+        Path eventsFile = resolveRunFile(runId, ".events.jsonl");
+        withWriteLock(runId, "Failed to append event for run: " + runId, () ->
+                appendEventLines(eventsFile, List.of(event))
+        );
+    }
+
+    @Override
+    public Optional<RunRecord> load(String runId) {
+        Path target = resolveRunFile(runId, ".json");
+        Path eventsFile = resolveRunFile(runId, ".events.jsonl");
+        Optional<RunRecord> loaded = readWithFallback(target, runId);
+        loaded.ifPresent(record -> mergeEventLog(record, eventsFile));
+        return loaded;
+    }
+
+    @FunctionalInterface
+    private interface IoAction {
+        void run() throws IOException;
+    }
+
+    private void withWriteLock(String runId, String errorMessage, IoAction action) {
+        Path lockFile = resolveRunFile(runId, ".lock");
         LockEntry entry = pin(lockFile);
         entry.reentrantLock.lock();
         FileChannel channel = null;
@@ -67,20 +106,14 @@ public class FileRunStore implements RunStore {
                 channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                 osLock = channel.lock();
             }
-            writeAtomically(record, target);
+            action.run();
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to save run record: " + record.runId, e);
+            throw new UncheckedIOException(errorMessage, e);
         } finally {
             releaseOsLockQuietly(osLock, channel);
             entry.reentrantLock.unlock();
             unpin(lockFile, entry);
         }
-    }
-
-    @Override
-    public Optional<RunRecord> load(String runId) {
-        Path target = resolveRunFile(runId, ".json");
-        return readWithFallback(target, runId);
     }
 
     @Override
@@ -213,6 +246,87 @@ public class FileRunStore implements RunStore {
                 }
             }
         }
+    }
+
+    private void appendEventLines(Path eventsFile, List<RunRecord.TraceEvent> events) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        for (RunRecord.TraceEvent event : events) {
+            sb.append(mapper.writeValueAsString(event)).append('\n');
+        }
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        try (FileChannel ch = FileChannel.open(
+                eventsFile,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND
+        )) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) {
+                ch.write(buf);
+            }
+        }
+    }
+
+    private void mergeEventLog(RunRecord record, Path eventsFile) {
+        if (!Files.exists(eventsFile)) {
+            return;
+        }
+        Map<String, RunRecord.TraceEvent> byId = new LinkedHashMap<>();
+        List<RunRecord.TraceEvent> unkeyed = new ArrayList<>();
+        if (record.events != null) {
+            for (RunRecord.TraceEvent ev : record.events) {
+                indexEvent(ev, byId, unkeyed);
+            }
+        }
+        try {
+            for (String line : Files.readAllLines(eventsFile, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                RunRecord.TraceEvent ev = mapper.readValue(line, RunRecord.TraceEvent.class);
+                indexEvent(ev, byId, unkeyed);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to read events log: " + eventsFile, e);
+        }
+        List<RunRecord.TraceEvent> merged = new ArrayList<>(byId.size() + unkeyed.size());
+        merged.addAll(byId.values());
+        merged.addAll(unkeyed);
+        record.events = merged;
+    }
+
+    private static void indexEvent(
+            RunRecord.TraceEvent ev,
+            Map<String, RunRecord.TraceEvent> byId,
+            List<RunRecord.TraceEvent> unkeyed
+    ) {
+        if (ev.id() != null && !ev.id().isBlank()) {
+            byId.put(ev.id(), ev);
+        } else {
+            unkeyed.add(ev);
+        }
+    }
+
+    private static RunRecord metadataSnapshot(RunRecord source) {
+        RunRecord copy = new RunRecord();
+        copy.runId = source.runId;
+        copy.userId = source.userId;
+        copy.status = source.status;
+        copy.step = source.step;
+        copy.lastResponseId = source.lastResponseId;
+        copy.containerId = source.containerId;
+        copy.currentToolCalls = source.currentToolCalls == null
+                ? new ArrayList<>()
+                : new ArrayList<>(source.currentToolCalls);
+        copy.events = new ArrayList<>();
+        copy.prompt = source.prompt;
+        copy.finalResponse = source.finalResponse;
+        copy.error = source.error;
+        copy.startedAt = source.startedAt;
+        copy.lastHeartbeatAt = source.lastHeartbeatAt;
+        copy.endedAt = source.endedAt;
+        copy.totalTokens = source.totalTokens;
+        return copy;
     }
 
     private Optional<RunRecord> readSnapshot(Path target, String runId) {
