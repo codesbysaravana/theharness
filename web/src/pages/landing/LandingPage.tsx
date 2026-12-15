@@ -6,6 +6,7 @@ import Bento from './Bento';
 import BoltH from './BoltH';
 import Close from './Close';
 import Hero from './Hero';
+import LoopJourney from './LoopJourney';
 import Measured from './Measured';
 import Shape from './Shape';
 import Surface from './Surface';
@@ -59,8 +60,8 @@ export default function LandingPage() {
       return;
     }
 
-    // The mark holds the page still until the visitor asks for more, the way
-    // Zentry's intro does. No timer: the first scroll, tap or key lifts it.
+    // The mark holds the page still until the visitor asks for more. No timer:
+    // the first scroll, tap or key lifts it.
     lenis?.stop();
     const intro = gsap.timeline();
     intro.fromTo(
@@ -139,6 +140,7 @@ export default function LandingPage() {
       </nav>
 
       <Hero />
+      <LoopJourney />
       <TraceScene />
       <Shape />
       <Bento />
