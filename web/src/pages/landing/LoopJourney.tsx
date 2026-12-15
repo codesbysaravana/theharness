@@ -58,8 +58,8 @@ export default function LoopJourney() {
     const captions = Array.from(stage.querySelectorAll<HTMLElement>('.lp-journey__cap'));
     const capWindows: Array<[number, number]> = [
       [0.08, 0.38],
-      [0.4, 0.62],
-      [0.64, 0.88]
+      [0.4, 0.66],
+      [0.62, 0.9]
     ];
     const stepEls = counters ? Array.from(counters.querySelectorAll<HTMLElement>('b')) : [];
 
@@ -162,13 +162,14 @@ export default function LoopJourney() {
         ctx.restore();
       });
 
-      // Labels ride the pieces.
+      // Labels ride the pieces, dropped clear of them.
+      const labelDrop = scale * 0.6 * 55 + 20;
       labels.forEach((el, i) => {
         const x = lerp(lerp((PIECES[i].cx - 50) * scale, triangle[i].x, apart), ring[i].x, loop);
         const y = lerp(lerp((PIECES[i].cy - 55) * scale, triangle[i].y, apart), ring[i].y, loop);
         const nodeAlpha = seg(p, 0.2, 0.32) * (1 - seg(p, 0.6, 0.7)) * (1 - leave);
         el.style.opacity = String(nodeAlpha);
-        el.style.transform = `translate(-50%, -50%) translate(${cx + x}px, ${cy + y + 44}px)`;
+        el.style.transform = `translate(-50%, -50%) translate(${cx + x}px, ${cy + y + labelDrop}px)`;
       });
 
       // Counters tick up as the loop closes.
