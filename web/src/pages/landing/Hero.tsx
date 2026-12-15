@@ -1,10 +1,9 @@
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import BoltH from './BoltH';
 import { demoRows, demoRun, repoUrl } from './data';
 import { TraceRows } from './Trace';
 import { gsap, prefersReducedMotion, useGsapScope } from './useGsap';
-
-const WORD = 'HARNESS';
 
 export default function Hero() {
   const [open, setOpen] = useState(false);
@@ -12,19 +11,19 @@ export default function Hero() {
   const miniRef = useRef<HTMLButtonElement | null>(null);
 
   const scope = useGsapScope<HTMLElement>((root) => {
-    const letters = root.querySelectorAll('.lp-hero__letter');
+    const mark = root.querySelector('.lp-hero__mark svg');
     const reduced = prefersReducedMotion();
 
     if (reduced) {
-      gsap.set(letters, { y: 0, opacity: 1 });
+      gsap.set(mark, { yPercent: 0, opacity: 1, scale: 1 });
     } else {
-      gsap.from(letters, {
-        yPercent: 62,
+      gsap.from(mark, {
+        yPercent: 16,
+        scale: 0.94,
         opacity: 0,
-        duration: 1.15,
+        duration: 1.2,
         ease: 'expo.out',
-        stagger: 0.045,
-        delay: 0.35
+        delay: 0.2
       });
       gsap.from(root.querySelectorAll('.lp-hero__sub > *'), {
         y: 26,
@@ -32,8 +31,21 @@ export default function Hero() {
         duration: 0.9,
         ease: 'power3.out',
         stagger: 0.09,
-        delay: 0.7
+        delay: 0.6
       });
+
+      // The mark holds, then gives the page over as you scroll.
+      gsap.fromTo(
+        '.lp-hero__mark',
+        { y: 0, scale: 1, opacity: 1 },
+        {
+          y: -30,
+          scale: 0.9,
+          opacity: 0.15,
+          ease: 'none',
+          scrollTrigger: { trigger: '.lp-hero', start: 'top top', end: '80% top', scrub: true }
+        }
+      );
     }
 
     // The card tips away as it leaves. This used to be a clip-path polygon
@@ -99,19 +111,8 @@ export default function Hero() {
       <div className="lp-hero__top">
         <p className="lp-eyebrow">Java 21 · Netty · virtual threads · Responses API</p>
 
-        <h1 className="lp-hero__word lp-display" aria-label="theharness">
-          {WORD.split('').map((letter, index) => {
-            const serif = index >= WORD.length - 2;
-            return (
-              <span
-                key={`${letter}-${index}`}
-                className={`lp-hero__letter${serif ? ' lp-hero__letter--serif' : ''}`}
-                aria-hidden="true"
-              >
-                {serif ? letter.toLowerCase() : letter}
-              </span>
-            );
-          })}
+        <h1 className="lp-hero__mark" aria-label="theharness">
+          <BoltH />
         </h1>
 
         <div className="lp-hero__sub">

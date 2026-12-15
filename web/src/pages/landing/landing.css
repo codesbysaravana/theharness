@@ -297,33 +297,19 @@
   gap: 22px;
 }
 
-.lp-hero__word {
+.lp-hero__mark {
   position: relative;
   display: flex;
-  align-items: flex-end;
   justify-content: center;
-  gap: 0.01em;
-  margin: 4px 0 0;
-  font-size: clamp(64px, 17.4vw, 264px);
-  font-weight: 700;
-  letter-spacing: -0.055em;
-  line-height: 0.8;
-  padding-bottom: 0.06em;
-}
-
-.lp-hero__letter {
-  display: inline-block;
+  margin: 6px 0 0;
+  color: var(--lp-paper);
   will-change: transform;
 }
 
-.lp-hero__letter--serif {
-  font-family: var(--lp-serif);
-  font-style: italic;
-  font-weight: 400;
-  font-size: 0.96em;
-  letter-spacing: -0.03em;
-  color: var(--lp-gold);
-  transform: translateY(-0.02em);
+.lp-hero__mark svg {
+  display: block;
+  height: clamp(104px, 15.4vw, 194px);
+  width: auto;
 }
 
 .lp-hero__sub {
@@ -1632,18 +1618,11 @@
   background: #050506;
 }
 
-.lp-veil__word {
-  display: flex;
-  overflow: hidden;
-  font-size: clamp(34px, 9vw, 120px);
-  font-weight: 700;
-  letter-spacing: -0.05em;
-  line-height: 0.86;
+.lp-veil__mark {
+  display: block;
+  height: clamp(168px, 30vh, 300px);
+  width: auto;
   color: var(--lp-paper);
-}
-
-.lp-veil__word span {
-  display: inline-block;
   will-change: transform;
 }
 
@@ -1771,9 +1750,9 @@
   color: rgba(23, 17, 10, 0.88);
 }
 
-/* the wordmark's gold serif "ss" overflows the viewport at phone widths */
+/* the mark reads at phone width without crowding the lede */
 @media (max-width: 480px) {
-  .lp-hero__word {
-    font-size: clamp(48px, 15.4vw, 264px);
+  .lp-hero__mark svg {
+    height: clamp(92px, 26vw, 120px);
   }
 }
