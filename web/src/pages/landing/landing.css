@@ -198,10 +198,28 @@
   gap: 10px;
 }
 
-.lp-brand__lockup {
+.lp-brand__mark {
   display: block;
-  height: 20px;
+  height: 22px;
   width: auto;
+  color: var(--lp-paper);
+}
+
+.lp-brand__name {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--lp-paper);
+  white-space: nowrap;
+}
+
+.lp-brand__name i {
+  font-family: var(--lp-serif);
+  font-style: italic;
+  font-weight: 400;
+  font-size: 20px;
+  letter-spacing: 0;
+  color: var(--lp-gold);
 }
 
 .lp-nav__links {
@@ -1754,5 +1772,17 @@
 @media (max-width: 480px) {
   .lp-hero__mark svg {
     height: clamp(92px, 26vw, 120px);
+  }
+
+  .lp-brand__mark {
+    height: 19px;
+  }
+
+  .lp-brand__name {
+    font-size: 15px;
+  }
+
+  .lp-brand__name i {
+    font-size: 17px;
   }
 }
