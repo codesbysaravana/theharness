@@ -218,12 +218,13 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_CPUS` | `1.0` | `--cpus` |
 | `SANDBOX_PIDS_LIMIT` | `256` | `--pids-limit` |
 | `SANDBOX_WORKSPACE_DIR` | `workspaces` | Host directory that holds one workspace per run |
+| `MAX_CONCURRENT_RUNS` | `4` | Max concurrent active runs (`429` with `Retry-After` when full) |
 
-Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-5-nano`, 5 tool steps, 30 s per command, 2 min to create a container, 16 KB of tool output per call before truncation.
+Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 5 tool steps, 30 s per command, 2 min to create a container, 16 KB of tool output per call before truncation.
 
 ## Testing
 
-`mvn test`, 46 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 51 tests, JUnit 5, no network and no Docker needed:
 
 | Suite | What it covers |
 | :--- | :--- |
@@ -241,7 +242,7 @@ What the suite does not do: start a real container. Every Docker call is asserte
 2. **No seccomp or AppArmor profile**, and no read-only root filesystem. The limits above make an accident cheap; they do not contain a determined exploit.
 3. **Workspace directories are never cleaned up.** `workspaces/<runId>` stays after the run ends, on purpose (that is what makes a resume work), but nothing prunes it, so the directory grows one folder per run.
 4. **30 seconds per command.** A slow build or a test suite longer than that is killed and reported as a timeout. There is no streaming output for long commands.
-5. **5 tool steps per run**, and the model is hardcoded to `gpt-5-nano` in `LLMService`.
+5. **5 tool steps per run**, and the model is hardcoded to `gpt-4o-mini` in `LLMService`.
 6. **The sandbox is the only tool that touches files.** There is no `read_file` or `edit_file` tool in this repo; the model reads and writes everything through `sh`.
 7. **Run ids come from the client on `/resume`** and are validated only as path-safe characters; ownership is checked against the token's user id, but there is no rate limit.
 8. **One run per run id at a time**, enforced by an in-JVM lock plus an OS file lock. A second request gets `409` rather than queueing.

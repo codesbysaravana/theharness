@@ -25,22 +25,49 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
 
 public class LLMService {
 
     public record RunResult(String runId, String response) {}
 
+    public static final class RunCapacityException extends RuntimeException {
+        private final int retryAfterSeconds;
+
+        public RunCapacityException(int retryAfterSeconds, String message) {
+            super(message);
+            this.retryAfterSeconds = Math.max(1, retryAfterSeconds);
+        }
+
+        public int retryAfterSeconds() {
+            return retryAfterSeconds;
+        }
+    }
+
+    @FunctionalInterface
+    interface BackoffSleeper {
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    public static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
     private static final URI RESPONSES_URI = URI.create("https://api.openai.com/v1/responses");
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final int MAX_TOOL_STEPS = 5;
+    private static final int MAX_HTTP_RETRIES = 3;
+    private static final long INITIAL_BACKOFF_MS = 500L;
+    private static final long MAX_RETRY_AFTER_MS = 10_000L;
+    private static final Set<Integer> RETRYABLE_STATUS_CODES = Set.of(429, 500, 502, 503);
 
     private final HttpClient httpClient;
     private final ObjectMapper mapper;
@@ -49,6 +76,9 @@ public class LLMService {
     private final RunStore runStore;
     private final RunEventBus eventBus;
     private final Consumer<String> containerReaper;
+    private final Semaphore runSemaphore;
+    private final BackoffSleeper sleeper;
+    private final DoubleSupplier jitterSource;
 
     public LLMService() {
         this(new ToolRegistry());
@@ -107,6 +137,53 @@ public class LLMService {
             RunEventBus eventBus,
             Consumer<String> containerReaper
     ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                eventBus,
+                containerReaper,
+                Config.getMaxConcurrentRuns(),
+                Thread::sleep,
+                () -> ThreadLocalRandom.current().nextDouble()
+        );
+    }
+
+    LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            int maxConcurrentRuns
+    ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                new RunEventBus(),
+                containerId -> {},
+                maxConcurrentRuns,
+                Thread::sleep,
+                () -> ThreadLocalRandom.current().nextDouble()
+        );
+    }
+
+    LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            Consumer<String> containerReaper,
+            int maxConcurrentRuns,
+            BackoffSleeper sleeper,
+            DoubleSupplier jitterSource
+    ) {
+        if (maxConcurrentRuns < 1) {
+            throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
+        }
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
         this.apiKey = apiKey;
@@ -114,6 +191,9 @@ public class LLMService {
         this.runStore = runStore;
         this.eventBus = eventBus;
         this.containerReaper = containerReaper != null ? containerReaper : containerId -> {};
+        this.runSemaphore = new Semaphore(maxConcurrentRuns);
+        this.sleeper = sleeper != null ? sleeper : Thread::sleep;
+        this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
     }
 
     public AutoCloseable subscribeRun(String runId, Consumer<RunRecord> listener) {
@@ -139,26 +219,14 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return start(runId, prompt, null);
-            } catch (Exception e) {
-                throw new CompletionException(e);
-            }
-        }, VIRTUAL_EXECUTOR);
+        return supplyWithPermit(() -> runStart(runId, prompt, null));
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
         if (userId == null) {
             return startAsync(runId, prompt);
         }
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return start(runId, prompt, userId);
-            } catch (Exception e) {
-                throw new CompletionException(e);
-            }
-        }, VIRTUAL_EXECUTOR);
+        return supplyWithPermit(() -> runStart(runId, prompt, userId));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId) {
@@ -166,26 +234,41 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return resume(runId, retryRunning, null);
-            } catch (Exception e) {
-                throw new CompletionException(e);
-            }
-        }, VIRTUAL_EXECUTOR);
+        return supplyWithPermit(() -> runResume(runId, retryRunning, null));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
         if (userId == null) {
             return resumeAsync(runId, retryRunning);
         }
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return resume(runId, retryRunning, userId);
-            } catch (Exception e) {
-                throw new CompletionException(e);
-            }
-        }, VIRTUAL_EXECUTOR);
+        return supplyWithPermit(() -> runResume(runId, retryRunning, userId));
+    }
+
+    @FunctionalInterface
+    private interface CheckedRunSupplier {
+        RunResult get() throws Exception;
+    }
+
+    private CompletableFuture<RunResult> supplyWithPermit(CheckedRunSupplier action) {
+        try {
+            acquireRunPermit();
+        } catch (RunCapacityException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        try {
+            return CompletableFuture.supplyAsync(() -> {
+                try {
+                    return action.get();
+                } catch (Exception e) {
+                    throw new CompletionException(e);
+                } finally {
+                    runSemaphore.release();
+                }
+            }, VIRTUAL_EXECUTOR);
+        } catch (RuntimeException | Error e) {
+            runSemaphore.release();
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     public CompletableFuture<List<RunRecord>> listRunsAsync() {
@@ -264,6 +347,15 @@ public class LLMService {
     }
 
     public RunResult start(String runId, String prompt, String userId) throws Exception {
+        acquireRunPermit();
+        try {
+            return runStart(runId, prompt, userId);
+        } finally {
+            runSemaphore.release();
+        }
+    }
+
+    private RunResult runStart(String runId, String prompt, String userId) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
@@ -288,6 +380,15 @@ public class LLMService {
     }
 
     public RunResult resume(String runId, boolean retryRunning, String userId) throws Exception {
+        acquireRunPermit();
+        try {
+            return runResume(runId, retryRunning, userId);
+        } finally {
+            runSemaphore.release();
+        }
+    }
+
+    private RunResult runResume(String runId, boolean retryRunning, String userId) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
@@ -305,6 +406,15 @@ public class LLMService {
             }
 
             return continueRun(record, retryRunning);
+        }
+    }
+
+    private void acquireRunPermit() {
+        if (!runSemaphore.tryAcquire()) {
+            throw new RunCapacityException(
+                    DEFAULT_RETRY_AFTER_SECONDS,
+                    "Too many concurrent runs in progress; retry shortly"
+            );
         }
     }
 
@@ -447,15 +557,55 @@ public class LLMService {
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)))
                 .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        for (int attempt = 0; ; attempt++) {
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            int status = response.statusCode();
 
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new RuntimeException(
-                    "OpenAI API error (" + response.statusCode() + "): " + response.body()
-            );
+            if (status >= 200 && status < 300) {
+                return mapper.readTree(response.body());
+            }
+
+            if (!RETRYABLE_STATUS_CODES.contains(status) || attempt >= MAX_HTTP_RETRIES) {
+                throw new RuntimeException(
+                        "OpenAI API error (" + status + "): " + response.body()
+                );
+            }
+
+            long delayMs = computeBackoffMs(attempt, response);
+            try {
+                sleeper.sleep(delayMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
         }
+    }
 
-        return mapper.readTree(response.body());
+    private long computeBackoffMs(int attempt, HttpResponse<String> response) {
+        long windowMs = INITIAL_BACKOFF_MS << attempt;
+        long halfWindowMs = windowMs / 2;
+        double sample = Math.max(0.0, Math.min(1.0, jitterSource.getAsDouble()));
+        long jitteredMs = halfWindowMs + Math.round(sample * (windowMs - halfWindowMs));
+
+        if (response.statusCode() == 429) {
+            long retryAfterMs = parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(null));
+            if (retryAfterMs > jitteredMs) {
+                return Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
+            }
+        }
+        return jitteredMs;
+    }
+
+    private static long parseRetryAfterMs(String headerValue) {
+        if (headerValue == null || headerValue.isBlank()) {
+            return 0L;
+        }
+        try {
+            long seconds = Long.parseLong(headerValue.trim());
+            return seconds > 0 ? seconds * 1000L : 0L;
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
     }
 
     private List<ToolCall> extractToolCalls(JsonNode root) {

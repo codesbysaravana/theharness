@@ -57,15 +57,11 @@ public class Config {
     }
 
     public static int getSandboxPidsLimit() {
-        String value = get("SANDBOX_PIDS_LIMIT");
-        if (value == null || value.isBlank()) {
-            return 256;
-        }
-        try {
-            return Integer.parseInt(value.trim());
-        } catch (NumberFormatException e) {
-            throw new IllegalStateException("SANDBOX_PIDS_LIMIT must be a whole number, got: " + value);
-        }
+        return getPositiveInt("SANDBOX_PIDS_LIMIT", 256);
+    }
+
+    public static int getMaxConcurrentRuns() {
+        return getPositiveInt("MAX_CONCURRENT_RUNS", 4);
     }
 
     public static Path getSandboxWorkspaceDir() {
@@ -76,6 +72,26 @@ public class Config {
     public static String get(String key) {
         String value = System.getenv(key);
         return (value != null && !value.isBlank()) ? value : DOT_ENV.get(key);
+    }
+
+    static int parsePositiveInt(String key, String value, int fallback) {
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(key + " must be a whole number, got: " + value);
+        }
+        if (parsed < 1) {
+            throw new IllegalStateException(key + " must be at least 1, got: " + parsed);
+        }
+        return parsed;
+    }
+
+    private static int getPositiveInt(String key, int fallback) {
+        return parsePositiveInt(key, get(key), fallback);
     }
 
     private static String getOrDefault(String key, String fallback) {

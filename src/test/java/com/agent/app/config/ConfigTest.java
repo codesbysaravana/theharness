@@ -1,6 +1,7 @@
 package com.agent.app.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -29,5 +30,15 @@ class ConfigTest {
     @Test
     void missingEnvFileReturnsEmpty() {
         assertTrue(Config.loadDotEnv(tempDir.resolve("missing.env")).isEmpty());
+    }
+
+    @Test
+    void parsePositiveIntValidatesValues() {
+        assertEquals(4, Config.parsePositiveInt("MAX_CONCURRENT_RUNS", null, 4));
+        assertEquals(4, Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "  ", 4));
+        assertEquals(8, Config.parsePositiveInt("MAX_CONCURRENT_RUNS", " 8 ", 4));
+        assertThrows(IllegalStateException.class, () -> Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "0", 4));
+        assertThrows(IllegalStateException.class, () -> Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "-2", 4));
+        assertThrows(IllegalStateException.class, () -> Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "nope", 4));
     }
 }

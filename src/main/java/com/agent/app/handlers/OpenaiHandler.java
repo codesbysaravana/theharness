@@ -10,6 +10,7 @@ import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunRecord.TraceEvent;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.services.LLMService;
+import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -69,6 +70,10 @@ public class OpenaiHandler implements RouteHandler {
         CompletableFuture<RunResult> future = llmService.startAsync(runId, prompt, userId);
 
         if (async) {
+            if (future.isCompletedExceptionally()) {
+                completeRunAsync(ctx, keepAlive, runId, future);
+                return;
+            }
             sendJson(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
             return;
         }
@@ -120,7 +125,11 @@ public class OpenaiHandler implements RouteHandler {
                         );
                         return;
                     }
-                    llmService.resumeAsync(runId, retryRunning, userId);
+                    CompletableFuture<RunResult> future = llmService.resumeAsync(runId, retryRunning, userId);
+                    if (future.isCompletedExceptionally()) {
+                        completeRunAsync(ctx, keepAlive, runId, future);
+                        return;
+                    }
                     sendJson(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
                 })
         );
@@ -300,7 +309,10 @@ public class OpenaiHandler implements RouteHandler {
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
                         HttpResponseStatus status = mapErrorStatus(cause);
-                        sendJson(ctx, status, errorJson(runId, cause.getMessage()), keepAlive);
+                        Integer retryAfter = cause instanceof RunCapacityException capacityEx
+                                ? capacityEx.retryAfterSeconds()
+                                : null;
+                        sendJson(ctx, status, errorJson(runId, cause.getMessage()), keepAlive, retryAfter);
                         return;
                     }
                     sendJson(ctx, HttpResponseStatus.OK, runResultJson(result), keepAlive);
@@ -309,6 +321,9 @@ public class OpenaiHandler implements RouteHandler {
     }
 
     private HttpResponseStatus mapErrorStatus(Throwable cause) {
+        if (cause instanceof RunCapacityException) {
+            return HttpResponseStatus.TOO_MANY_REQUESTS;
+        }
         if (cause instanceof IllegalArgumentException) {
             return HttpResponseStatus.BAD_REQUEST;
         }
@@ -475,6 +490,16 @@ public class OpenaiHandler implements RouteHandler {
     }
 
     private void sendJson(ChannelHandlerContext ctx, HttpResponseStatus status, String body, boolean keepAlive) {
+        sendJson(ctx, status, body, keepAlive, null);
+    }
+
+    private void sendJson(
+            ChannelHandlerContext ctx,
+            HttpResponseStatus status,
+            String body,
+            boolean keepAlive,
+            Integer retryAfterSeconds
+    ) {
         byte[] bytes = body.getBytes(CharsetUtil.UTF_8);
         FullHttpResponse response = new DefaultFullHttpResponse(
                 HttpVersion.HTTP_1_1,
@@ -483,6 +508,9 @@ public class OpenaiHandler implements RouteHandler {
         );
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+        if (retryAfterSeconds != null) {
+            response.headers().setInt(HttpHeaderNames.RETRY_AFTER, retryAfterSeconds);
+        }
 
         if (keepAlive) {
             response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);

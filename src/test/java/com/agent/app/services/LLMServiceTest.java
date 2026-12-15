@@ -10,6 +10,7 @@ import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
+import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -17,19 +18,34 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.net.Authenticator;
+import java.net.CookieHandler;
+import java.net.ProxySelector;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -630,6 +646,193 @@ class LLMServiceTest {
         assertEquals("finished once", result.response());
         assertEquals(1, toolRuns.get());
         assertEquals(RunStatus.COMPLETED, store.load("run-concurrent").orElseThrow().status);
+    }
+
+    @Test
+    void rejectsWhenSemaphoreFullAndReleasesOnFinish() throws Exception {
+        Map<String, RunRecord> backing = new HashMap<>();
+        RunStore store = testStore(backing);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch allowFinish = new CountDownLatch(1);
+
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                entered.countDown();
+                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+                return mapper.readTree("""
+                        {
+                          "id": "resp_1",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+        CompletableFuture<RunResult> rejected = service.startAsync("run-2", "hi");
+        assertTrue(rejected.isCompletedExceptionally());
+        CompletionException capErr = assertThrows(CompletionException.class, rejected::join);
+        assertTrue(capErr.getCause() instanceof RunCapacityException);
+        assertEquals(LLMService.DEFAULT_RETRY_AFTER_SECONDS, ((RunCapacityException) capErr.getCause()).retryAfterSeconds());
+        assertTrue(store.load("run-2").isEmpty(), "Rejected run must not persist a record");
+
+        allowFinish.countDown();
+        assertEquals("ok", first.get(5, TimeUnit.SECONDS).response());
+
+        RunResult third = service.startAsync("run-3", "hi").get(5, TimeUnit.SECONDS);
+        assertEquals("ok", third.response());
+    }
+
+    @Test
+    void retriesTransientStatusesWithJitteredBackoffAndHonorsRetryAfter() throws Exception {
+        Queue<StubResponseSpec> responses = new ArrayDeque<>(List.of(
+                new StubResponseSpec(429, "{\"error\":\"rate\"}", Map.of("Retry-After", List.of("1"))),
+                new StubResponseSpec(500, "{\"error\":\"ise\"}", Map.of()),
+                new StubResponseSpec(502, "{\"error\":\"bad gateway\"}", Map.of()),
+                new StubResponseSpec(200, """
+                        {
+                          "id": "resp_ok",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "recovered" } ] }
+                          ]
+                        }
+                        """, Map.of())
+        ));
+        List<Long> sleeps = new ArrayList<>();
+        AtomicInteger attempts = new AtomicInteger(0);
+
+        LLMService service = new LLMService(
+                new StubHttpClient(responses, attempts),
+                "test-key",
+                new ToolRegistry(),
+                testStore(new HashMap<>()),
+                new RunEventBus(),
+                id -> {},
+                2,
+                sleeps::add,
+                () -> 0.5
+        );
+
+        RunResult result = service.start("run-retry", "hello");
+        assertEquals("recovered", result.response());
+        assertEquals(4, attempts.get());
+        assertEquals(List.of(1000L, 750L, 1500L), sleeps);
+    }
+
+    @Test
+    void stopsAfterThreeRetriesAndDoesNotRetry400() throws Exception {
+        Queue<StubResponseSpec> fiveOhThrees = new ArrayDeque<>(List.of(
+                new StubResponseSpec(503, "busy-1", Map.of()),
+                new StubResponseSpec(503, "busy-2", Map.of()),
+                new StubResponseSpec(503, "busy-3", Map.of()),
+                new StubResponseSpec(503, "busy-4", Map.of())
+        ));
+        List<Long> sleeps = new ArrayList<>();
+        AtomicInteger attempts503 = new AtomicInteger(0);
+        LLMService retryExhaustedService = new LLMService(
+                new StubHttpClient(fiveOhThrees, attempts503),
+                "test-key",
+                new ToolRegistry(),
+                testStore(new HashMap<>()),
+                new RunEventBus(),
+                id -> {},
+                2,
+                sleeps::add,
+                () -> 0.0
+        );
+
+        RuntimeException err503 = assertThrows(RuntimeException.class,
+                () -> retryExhaustedService.start("run-503", "hello"));
+        assertTrue(err503.getMessage().contains("OpenAI API error (503): busy-4"));
+        assertEquals(4, attempts503.get());
+        assertEquals(List.of(250L, 500L, 1000L), sleeps);
+
+        Queue<StubResponseSpec> fourHundreds = new ArrayDeque<>(List.of(
+                new StubResponseSpec(400, "bad-request", Map.of())
+        ));
+        List<Long> noSleeps = new ArrayList<>();
+        AtomicInteger attempts400 = new AtomicInteger(0);
+        LLMService fastFailService = new LLMService(
+                new StubHttpClient(fourHundreds, attempts400),
+                "test-key",
+                new ToolRegistry(),
+                testStore(new HashMap<>()),
+                new RunEventBus(),
+                id -> {},
+                2,
+                noSleeps::add,
+                () -> 0.5
+        );
+
+        RuntimeException err400 = assertThrows(RuntimeException.class,
+                () -> fastFailService.start("run-400", "hello"));
+        assertTrue(err400.getMessage().contains("OpenAI API error (400): bad-request"));
+        assertEquals(1, attempts400.get());
+        assertTrue(noSleeps.isEmpty());
+    }
+
+    private record StubResponseSpec(int statusCode, String body, Map<String, List<String>> headers) {}
+
+    private static final class StubHttpClient extends HttpClient {
+        private final Queue<StubResponseSpec> responses;
+        private final AtomicInteger attempts;
+
+        StubHttpClient(Queue<StubResponseSpec> responses, AtomicInteger attempts) {
+            this.responses = responses;
+            this.attempts = attempts;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) {
+            attempts.incrementAndGet();
+            StubResponseSpec spec = responses.remove();
+            return (HttpResponse<T>) new StubHttpResponse(request, spec.statusCode(), spec.body(), spec.headers());
+        }
+
+        @Override public Optional<CookieHandler> cookieHandler() { return Optional.empty(); }
+        @Override public Optional<Duration> connectTimeout() { return Optional.empty(); }
+        @Override public Redirect followRedirects() { return Redirect.NEVER; }
+        @Override public Optional<ProxySelector> proxy() { return Optional.empty(); }
+        @Override public SSLContext sslContext() { return null; }
+        @Override public SSLParameters sslParameters() { return null; }
+        @Override public Optional<Authenticator> authenticator() { return Optional.empty(); }
+        @Override public Version version() { return Version.HTTP_1_1; }
+        @Override public Optional<Executor> executor() { return Optional.empty(); }
+        @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest r, HttpResponse.BodyHandler<T> h) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest r, HttpResponse.BodyHandler<T> h, HttpResponse.PushPromiseHandler<T> p) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class StubHttpResponse implements HttpResponse<String> {
+        private final HttpRequest request;
+        private final int statusCode;
+        private final String body;
+        private final HttpHeaders headers;
+
+        StubHttpResponse(HttpRequest request, int statusCode, String body, Map<String, List<String>> headerMap) {
+            this.request = request;
+            this.statusCode = statusCode;
+            this.body = body;
+            this.headers = HttpHeaders.of(headerMap, (k, v) -> true);
+        }
+
+        @Override public int statusCode() { return statusCode; }
+        @Override public HttpRequest request() { return request; }
+        @Override public Optional<HttpResponse<String>> previousResponse() { return Optional.empty(); }
+        @Override public HttpHeaders headers() { return headers; }
+        @Override public String body() { return body; }
+        @Override public Optional<SSLSession> sslSession() { return Optional.empty(); }
+        @Override public URI uri() { return request.uri(); }
+        @Override public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
     }
 
     private RunStore testStore(Map<String, RunRecord> backing) {

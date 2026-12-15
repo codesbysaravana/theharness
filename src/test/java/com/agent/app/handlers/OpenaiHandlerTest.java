@@ -11,6 +11,7 @@ import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.services.LLMService;
+import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -336,6 +337,53 @@ class OpenaiHandlerTest {
         assertTrue(ssePayload.contains("event: done\n"));
         assertTrue(ssePayload.contains("\"final_response\":\"ponged\""));
         assertEquals(0, service.subscriberCount(runId));
+    }
+
+    @Test
+    void chatAndAsyncResumeReturnTooManyRequestsWithRetryAfterWhenFull() throws Exception {
+        LLMService service = new StubLLMService() {
+            @Override
+            public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
+                return CompletableFuture.failedFuture(
+                        new RunCapacityException(7, "Too many concurrent runs in progress; retry shortly")
+                );
+            }
+
+            @Override
+            public CompletableFuture<RunRecord> getRunAsync(String runId, String userId) {
+                RunRecord record = new RunRecord(runId, "hi");
+                record.status = RunStatus.FAILED;
+                return CompletableFuture.completedFuture(record);
+            }
+
+            @Override
+            public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
+                return CompletableFuture.failedFuture(
+                        new RunCapacityException(7, "Too many concurrent runs in progress; retry shortly")
+                );
+            }
+        };
+
+        for (String payload : List.of("{\"prompt\":\"hi\"}", "{\"prompt\":\"hi\",\"async\":true}")) {
+            FullHttpResponse res = dispatch(service, HttpMethod.POST, "/chat", payload);
+            try {
+                assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, res.status());
+                assertEquals("7", res.headers().get(HttpHeaderNames.RETRY_AFTER));
+                JsonNode json = mapper.readTree(res.content().toString(CharsetUtil.UTF_8));
+                assertEquals("Too many concurrent runs in progress; retry shortly", json.path("error").asText());
+            } finally {
+                res.release();
+            }
+        }
+
+        FullHttpResponse resumeRes = dispatch(service, HttpMethod.POST, "/resume",
+                "{\"run_id\":\"run-1\",\"async\":true}");
+        try {
+            assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, resumeRes.status());
+            assertEquals("7", resumeRes.headers().get(HttpHeaderNames.RETRY_AFTER));
+        } finally {
+            resumeRes.release();
+        }
     }
 
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
