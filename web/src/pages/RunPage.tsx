@@ -87,7 +87,10 @@ export default function RunPage() {
   const cost = requests.reduce((sum, event) => sum + (event.costUsd ?? 0), 0);
   const elapsed = (run.endedAt ?? now) - run.startedAt;
   const live = run.status === 'RUNNING' || run.status === 'IN_PROGRESS';
-  const canResume = run.status === 'FAILED' || (run.status === 'RUNNING' && run.hasInterruptedTool);
+  const canResume =
+    run.status === 'FAILED' ||
+    run.status === 'INTERRUPTED' ||
+    (run.status === 'RUNNING' && run.hasInterruptedTool);
   const showRetryOption = needsRetryFlag || Boolean(run.hasInterruptedTool);
   const latencies = events
     .filter((event) => event.kind === 'request' || event.kind === 'tool')

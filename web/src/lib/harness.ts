@@ -2,7 +2,7 @@ import { authorizedFetch } from './auth';
 
 export { signIn, signUp, signOut, useAuth, restoreSession, authorizedFetch, isAuthenticated } from './auth';
 
-export type RunStatus = 'IN_PROGRESS' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+export type RunStatus = 'IN_PROGRESS' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'INTERRUPTED';
 export type ToolCallStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';
 export type TraceKind = 'step' | 'request' | 'tool' | 'message' | 'error';
 
@@ -64,7 +64,7 @@ export interface RunSummary {
 }
 
 export const MODEL = 'gpt-4o-mini';
-export const MAX_TOOL_STEPS = 5;
+export const MAX_TOOL_STEPS = 12;
 export const SERVER = ':8082';
 
 const RATE_IN_PER_M = 0.15;

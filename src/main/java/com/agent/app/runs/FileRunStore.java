@@ -203,7 +203,7 @@ public class FileRunStore implements RunStore {
         Path tempFile = null;
         try {
             tempFile = Files.createTempFile(baseDir, record.runId + ".", ".tmp");
-            mapper.writerWithDefaultPrettyPrinter().writeValue(tempFile.toFile(), record);
+            mapper.writeValue(tempFile.toFile(), record);
             moveAtomically(tempFile, target);
         } finally {
             if (tempFile != null) {

@@ -64,6 +64,36 @@ public class Config {
         return getPositiveInt("MAX_CONCURRENT_RUNS", 4);
     }
 
+    public static int getMaxToolSteps() {
+        return getPositiveInt("MAX_TOOL_STEPS", 12);
+    }
+
+    public static java.time.Duration getSandboxIdleTtl() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("SANDBOX_IDLE_TTL_SECONDS", get("SANDBOX_IDLE_TTL_SECONDS"), 45L)
+        );
+    }
+
+    public static long getStaleRunTimeoutMs() {
+        return parsePositiveLong("RUN_STALE_TIMEOUT_MS", get("RUN_STALE_TIMEOUT_MS"), 60_000L);
+    }
+
+    static long parsePositiveLong(String key, String value, long fallback) {
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        long parsed;
+        try {
+            parsed = Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(key + " must be a whole number, got: " + value);
+        }
+        if (parsed < 1L) {
+            throw new IllegalStateException(key + " must be at least 1, got: " + parsed);
+        }
+        return parsed;
+    }
+
     public static Path getSandboxWorkspaceDir() {
         String value = get("SANDBOX_WORKSPACE_DIR");
         return Path.of(value == null || value.isBlank() ? "workspaces" : value.trim());

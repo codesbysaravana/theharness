@@ -386,6 +386,48 @@ class OpenaiHandlerTest {
         }
     }
 
+    @Test
+    void chatAcceptsOptionalRunIdAndRejectsDuplicatesOrInvalidIds() throws Exception {
+        LLMService service = new StubLLMService() {
+            @Override
+            public boolean runExists(String runId) {
+                return "existing-run".equals(runId);
+            }
+
+            @Override
+            public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
+                return CompletableFuture.completedFuture(new RunResult(runId, "ok:" + runId));
+            }
+        };
+
+        FullHttpResponse ok = dispatch(service, HttpMethod.POST, "/chat",
+                "{\"run_id\":\"demo-repo-1\",\"prompt\":\"fix test\"}");
+        try {
+            assertEquals(HttpResponseStatus.OK, ok.status());
+            JsonNode json = mapper.readTree(ok.content().toString(CharsetUtil.UTF_8));
+            assertEquals("demo-repo-1", json.path("run_id").asText());
+            assertEquals("ok:demo-repo-1", json.path("response").asText());
+        } finally {
+            ok.release();
+        }
+
+        FullHttpResponse duplicate = dispatch(service, HttpMethod.POST, "/chat",
+                "{\"run_id\":\"existing-run\",\"prompt\":\"fix test\"}");
+        try {
+            assertEquals(HttpResponseStatus.CONFLICT, duplicate.status());
+        } finally {
+            duplicate.release();
+        }
+
+        FullHttpResponse invalid = dispatch(service, HttpMethod.POST, "/chat",
+                "{\"run_id\":\"../escape\",\"prompt\":\"fix test\"}");
+        try {
+            assertEquals(HttpResponseStatus.BAD_REQUEST, invalid.status());
+        } finally {
+            invalid.release();
+        }
+    }
+
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);

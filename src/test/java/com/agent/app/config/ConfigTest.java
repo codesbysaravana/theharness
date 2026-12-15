@@ -41,4 +41,12 @@ class ConfigTest {
         assertThrows(IllegalStateException.class, () -> Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "-2", 4));
         assertThrows(IllegalStateException.class, () -> Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "nope", 4));
     }
+
+    @Test
+    void parsePositiveLongValidatesValues() {
+        assertEquals(60_000L, Config.parsePositiveLong("RUN_STALE_TIMEOUT_MS", null, 60_000L));
+        assertEquals(15_000L, Config.parsePositiveLong("RUN_STALE_TIMEOUT_MS", " 15000 ", 60_000L));
+        assertThrows(IllegalStateException.class, () -> Config.parsePositiveLong("RUN_STALE_TIMEOUT_MS", "0", 60_000L));
+        assertThrows(IllegalStateException.class, () -> Config.parsePositiveLong("RUN_STALE_TIMEOUT_MS", "abc", 60_000L));
+    }
 }

@@ -3,8 +3,8 @@ package com.agent.app.tools;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.nio.file.Path;
 import java.util.function.BiFunction;
-import java.util.function.Consumer;
 import java.util.function.Function;
 
 public record Tool(
@@ -15,11 +15,10 @@ public record Tool(
 ) {
     public record Context(
             String runId,
-            String containerId,
-            Consumer<String> onContainerId
+            Path workspace
     ) {
         public Context(String runId) {
-            this(runId, null, id -> {});
+            this(runId, null);
         }
     }
 

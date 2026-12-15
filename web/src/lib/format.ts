@@ -53,14 +53,16 @@ export const STATUS_LABEL: Record<string, string> = {
   IN_PROGRESS: 'queued',
   RUNNING: 'running',
   COMPLETED: 'completed',
-  FAILED: 'failed'
+  FAILED: 'failed',
+  INTERRUPTED: 'interrupted'
 };
 
 export const STATUS_MARK: Record<string, 'pending' | 'running' | 'done' | 'failed'> = {
   IN_PROGRESS: 'pending',
   RUNNING: 'running',
   COMPLETED: 'done',
-  FAILED: 'failed'
+  FAILED: 'failed',
+  INTERRUPTED: 'failed'
 };
 
 export function fmtCompact(n: number): string {

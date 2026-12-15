@@ -12,8 +12,10 @@ import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
+import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
+import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -55,27 +57,43 @@ class LLMServiceTest {
     private final ObjectMapper mapper = new ObjectMapper();
 
     @Test
-    void reapsTheSandboxContainerWhenTheRunCompletes(@TempDir Path runsDir) throws Exception {
+    void releasesSandboxExecutorWhenTheRunCompletes(@TempDir Path tempDir) throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
         ToolRegistry registry = new ToolRegistry();
         registry.register(new Tool(
                 "shell",
-                "Pretends to be the sandbox tool and registers its container id.",
+                "Pretends to run a sandbox command.",
                 null,
-                (ctx, args) -> {
-                    ctx.onContainerId().accept("cid-1");
-                    return "exit_code: 0";
-                }
+                (ctx, args) -> "exit_code: 0"
         ));
 
-        List<String> reaped = new ArrayList<>();
+        List<String> releasedRuns = new ArrayList<>();
+        SandboxExecutor fakeExecutor = new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+                return new ExecutionResult(0, "", false);
+            }
+
+            @Override
+            public void release(String runId) {
+                releasedRuns.add(runId);
+            }
+
+            @Override
+            public int sweepOrphans(java.util.Set<String> liveRunIds) {
+                return 0;
+            }
+        };
+
         List<ObjectNode> requests = new ArrayList<>();
         LLMService service = new LLMService(
                 null,
                 "test-key",
                 registry,
-                new FileRunStore(runsDir),
+                new FileRunStore(tempDir.resolve("runs")),
                 new RunEventBus(),
-                reaped::add
+                workspaces,
+                fakeExecutor
         ) {
             @Override
             protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
@@ -114,7 +132,7 @@ class LLMServiceTest {
         RunResult result = service.start("run-1", "list the workspace");
 
         assertEquals("done", result.response());
-        assertEquals(List.of("cid-1"), reaped, "the container must be removed once the run is done");
+        assertEquals(List.of("run-1"), releasedRuns, "executor must be released once the run completes");
     }
 
     @Test
@@ -524,19 +542,27 @@ class LLMServiceTest {
     }
 
     @Test
-    void persistsContainerIdAndPassesItToSubsequentStepsAndResume(@TempDir Path tempDir) throws Exception {
-        List<String> seenContainerIds = new ArrayList<>();
+    void passesSameWorkspaceAcrossStepsAndPortableResume(@TempDir Path tempDir) throws Exception {
+        Path workspacesRoot = tempDir.resolve("workspaces");
+        Path runsDir = tempDir.resolve("runs");
+        List<Path> seenWorkspaces = new ArrayList<>();
+
         ToolRegistry registry = new ToolRegistry();
-        registry.register(new Tool("sandbox_op", "Uses container", null, (ctx, args) -> {
-            seenContainerIds.add(ctx.containerId());
-            if (ctx.containerId() == null) {
-                ctx.onContainerId().accept("cid-persisted");
-            }
+        registry.register(new Tool("sandbox_op", "Uses workspace", null, (ctx, args) -> {
+            seenWorkspaces.add(ctx.workspace());
             return "ok";
         }));
 
-        FileRunStore storeBeforeCrash = new FileRunStore(tempDir);
-        LLMService crashingService = new LLMService(null, "test-key", registry, storeBeforeCrash) {
+        FileRunStore storeBeforeCrash = new FileRunStore(runsDir);
+        LLMService crashingService = new LLMService(
+                null,
+                "test-key",
+                registry,
+                storeBeforeCrash,
+                new RunEventBus(),
+                new WorkspaceManager(workspacesRoot),
+                null
+        ) {
             int calls = 0;
 
             @Override
@@ -557,10 +583,19 @@ class LLMServiceTest {
         };
 
         assertThrows(RuntimeException.class, () -> crashingService.start("run-box", "create file"));
-        assertEquals("cid-persisted", storeBeforeCrash.load("run-box").orElseThrow().containerId);
+        assertEquals(null, storeBeforeCrash.load("run-box").orElseThrow().containerId,
+                "durable RunRecord should not depend on containerId");
 
-        FileRunStore storeAfterRestart = new FileRunStore(tempDir);
-        LLMService resumedService = new LLMService(null, "test-key", registry, storeAfterRestart) {
+        FileRunStore storeAfterRestart = new FileRunStore(runsDir);
+        LLMService resumedService = new LLMService(
+                null,
+                "test-key",
+                registry,
+                storeAfterRestart,
+                new RunEventBus(),
+                new WorkspaceManager(workspacesRoot),
+                null
+        ) {
             int calls = 0;
 
             @Override
@@ -590,7 +625,8 @@ class LLMServiceTest {
         RunResult result = resumedService.resume("run-box");
 
         assertEquals("all set", result.response());
-        assertEquals(java.util.Arrays.asList(null, "cid-persisted"), seenContainerIds);
+        Path expectedWorkspace = workspacesRoot.toAbsolutePath().normalize().resolve("run-box");
+        assertEquals(List.of(expectedWorkspace, expectedWorkspace), seenWorkspaces);
     }
 
     @Test
@@ -712,8 +748,10 @@ class LLMServiceTest {
                 new ToolRegistry(),
                 testStore(new HashMap<>()),
                 new RunEventBus(),
-                id -> {},
+                null,
+                null,
                 2,
+                12,
                 sleeps::add,
                 () -> 0.5
         );
@@ -740,8 +778,10 @@ class LLMServiceTest {
                 new ToolRegistry(),
                 testStore(new HashMap<>()),
                 new RunEventBus(),
-                id -> {},
+                null,
+                null,
                 2,
+                12,
                 sleeps::add,
                 () -> 0.0
         );
@@ -763,8 +803,10 @@ class LLMServiceTest {
                 new ToolRegistry(),
                 testStore(new HashMap<>()),
                 new RunEventBus(),
-                id -> {},
+                null,
+                null,
                 2,
+                12,
                 noSleeps::add,
                 () -> 0.5
         );
@@ -856,6 +898,7 @@ class LLMServiceTest {
                 copy.finalResponse = record.finalResponse;
                 copy.error = record.error;
                 copy.startedAt = record.startedAt;
+                copy.lastHeartbeatAt = record.lastHeartbeatAt;
                 copy.endedAt = record.endedAt;
                 backing.put(record.runId, copy);
             }
@@ -881,6 +924,7 @@ class LLMServiceTest {
                 copy.finalResponse = stored.finalResponse;
                 copy.error = stored.error;
                 copy.startedAt = stored.startedAt;
+                copy.lastHeartbeatAt = stored.lastHeartbeatAt;
                 copy.endedAt = stored.endedAt;
                 return Optional.of(copy);
             }

@@ -47,6 +47,7 @@ public class RunRecord {
     public String finalResponse;
     public String error;
     public long startedAt;
+    public long lastHeartbeatAt;
     public Long endedAt;
 
     public RunRecord() {}
@@ -57,5 +58,6 @@ public class RunRecord {
         this.status = RunStatus.IN_PROGRESS;
         this.step = 0;
         this.startedAt = System.currentTimeMillis();
+        this.lastHeartbeatAt = this.startedAt;
     }
 }

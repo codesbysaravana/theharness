@@ -8,8 +8,10 @@ import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunRecord.TraceEvent;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
+import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
+import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -19,6 +21,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,7 +66,6 @@ public class LLMService {
     public static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
     private static final URI RESPONSES_URI = URI.create("https://api.openai.com/v1/responses");
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
-    private static final int MAX_TOOL_STEPS = 5;
     private static final int MAX_HTTP_RETRIES = 3;
     private static final long INITIAL_BACKOFF_MS = 500L;
     private static final long MAX_RETRY_AFTER_MS = 10_000L;
@@ -75,7 +77,9 @@ public class LLMService {
     private final ToolRegistry toolRegistry;
     private final RunStore runStore;
     private final RunEventBus eventBus;
-    private final Consumer<String> containerReaper;
+    private final WorkspaceManager workspaceManager;
+    private final SandboxExecutor sandboxExecutor;
+    private final int maxToolSteps;
     private final Semaphore runSemaphore;
     private final BackoffSleeper sleeper;
     private final DoubleSupplier jitterSource;
@@ -89,14 +93,15 @@ public class LLMService {
     }
 
     public LLMService(ToolRegistry toolRegistry, RunStore runStore) {
-        this(toolRegistry, runStore, containerId -> {});
+        this(toolRegistry, runStore, new WorkspaceManager(), noopSandboxExecutor());
     }
 
-    /**
-     * @param containerReaper removes a run's sandbox container once the run reaches a terminal state.
-     *                        The workspace directory on the host is left alone; only the container goes.
-     */
-    public LLMService(ToolRegistry toolRegistry, RunStore runStore, Consumer<String> containerReaper) {
+    public LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor
+    ) {
         this(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build(),
@@ -104,7 +109,12 @@ public class LLMService {
                 toolRegistry,
                 runStore,
                 new RunEventBus(),
-                containerReaper);
+                workspaceManager,
+                sandboxExecutor,
+                Config.getMaxConcurrentRuns(),
+                Config.getMaxToolSteps(),
+                Thread::sleep,
+                () -> ThreadLocalRandom.current().nextDouble());
     }
 
     LLMService(HttpClient httpClient, String apiKey) {
@@ -126,7 +136,7 @@ public class LLMService {
             RunStore runStore,
             RunEventBus eventBus
     ) {
-        this(httpClient, apiKey, toolRegistry, runStore, eventBus, containerId -> {});
+        this(httpClient, apiKey, toolRegistry, runStore, eventBus, new WorkspaceManager(), noopSandboxExecutor());
     }
 
     protected LLMService(
@@ -135,7 +145,8 @@ public class LLMService {
             ToolRegistry toolRegistry,
             RunStore runStore,
             RunEventBus eventBus,
-            Consumer<String> containerReaper
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor
     ) {
         this(
                 httpClient,
@@ -143,8 +154,10 @@ public class LLMService {
                 toolRegistry,
                 runStore,
                 eventBus,
-                containerReaper,
+                workspaceManager,
+                sandboxExecutor,
                 Config.getMaxConcurrentRuns(),
+                Config.getMaxToolSteps(),
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble()
         );
@@ -163,8 +176,10 @@ public class LLMService {
                 toolRegistry,
                 runStore,
                 new RunEventBus(),
-                containerId -> {},
+                new WorkspaceManager(),
+                noopSandboxExecutor(),
                 maxConcurrentRuns,
+                Config.getMaxToolSteps(),
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble()
         );
@@ -176,13 +191,18 @@ public class LLMService {
             ToolRegistry toolRegistry,
             RunStore runStore,
             RunEventBus eventBus,
-            Consumer<String> containerReaper,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
             int maxConcurrentRuns,
+            int maxToolSteps,
             BackoffSleeper sleeper,
             DoubleSupplier jitterSource
     ) {
         if (maxConcurrentRuns < 1) {
             throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
+        }
+        if (maxToolSteps < 1) {
+            throw new IllegalArgumentException("maxToolSteps must be at least 1");
         }
         this.httpClient = httpClient;
         this.mapper = new ObjectMapper();
@@ -190,7 +210,9 @@ public class LLMService {
         this.toolRegistry = toolRegistry;
         this.runStore = runStore;
         this.eventBus = eventBus;
-        this.containerReaper = containerReaper != null ? containerReaper : containerId -> {};
+        this.workspaceManager = workspaceManager != null ? workspaceManager : new WorkspaceManager();
+        this.sandboxExecutor = sandboxExecutor != null ? sandboxExecutor : noopSandboxExecutor();
+        this.maxToolSteps = maxToolSteps;
         this.runSemaphore = new Semaphore(maxConcurrentRuns);
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
@@ -202,6 +224,10 @@ public class LLMService {
 
     public int subscriberCount(String runId) {
         return eventBus.subscriberCount(runId);
+    }
+
+    public boolean runExists(String runId) {
+        return runId != null && !runId.isBlank() && runStore.load(runId).isPresent();
     }
 
     public CompletableFuture<String> generateAsync(String prompt) {
@@ -428,7 +454,7 @@ public class LLMService {
             record.startedAt = System.currentTimeMillis();
         }
         try {
-            while (record.step < MAX_TOOL_STEPS) {
+            while (record.step < maxToolSteps) {
                 ArrayNode pendingOutputs = null;
                 if (record.currentToolCalls != null && !record.currentToolCalls.isEmpty()) {
                     pendingOutputs = executeAndCheckpointToolCalls(record, retryRunning);
@@ -508,7 +534,7 @@ public class LLMService {
                     ));
                     record.status = RunStatus.COMPLETED;
                     record.endedAt = System.currentTimeMillis();
-                    reapSandbox(record);
+                    releaseSandbox(record);
                     saveAndPublish(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
@@ -523,12 +549,12 @@ public class LLMService {
                 saveAndPublish(record);
             }
 
-            throw new RuntimeException("Exceeded max tool call steps (" + MAX_TOOL_STEPS + ")");
+            throw new RuntimeException("Exceeded max tool call steps (" + maxToolSteps + ")");
         } catch (Exception e) {
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
             record.endedAt = System.currentTimeMillis();
-            reapSandbox(record);
+            releaseSandbox(record);
             record.events.add(new TraceEvent(
                     "ev-err-" + System.nanoTime(),
                     "error",
@@ -686,14 +712,8 @@ public class LLMService {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
                     : mapper.readTree(rawArgs);
-            Tool.Context context = new Tool.Context(
-                    record.runId,
-                    record.containerId,
-                    newContainerId -> {
-                        record.containerId = newContainerId;
-                        runStore.save(record);
-                    }
-            );
+            Path workspace = workspaceManager.workspaceFor(record.runId);
+            Tool.Context context = new Tool.Context(record.runId, workspace);
             return tool.handler().apply(context, args);
         } catch (Exception e) {
             return "Tool error: " + e.getMessage();
@@ -714,21 +734,36 @@ public class LLMService {
     }
 
     /**
-     * The run is over, so the container has nothing left to do. Its workspace directory stays on the
-     * host: that is what a resumed run picks up again.
+     * Releases any cached ephemeral sandbox executor once the run reaches a terminal state.
+     * The durable workspace directory on the host volume stays intact for future resume.
      */
-    private void reapSandbox(RunRecord record) {
-        if (record.containerId == null || record.containerId.isBlank()) {
-            return;
-        }
+    private void releaseSandbox(RunRecord record) {
         try {
-            containerReaper.accept(record.containerId);
+            sandboxExecutor.release(record.runId);
         } catch (RuntimeException e) {
-            System.err.println("Could not reap sandbox for run " + record.runId + ": " + e.getMessage());
+            System.err.println("Could not release sandbox for run " + record.runId + ": " + e.getMessage());
         }
     }
 
+    private static SandboxExecutor noopSandboxExecutor() {
+        return new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+                return new ExecutionResult(0, "", false);
+            }
+
+            @Override
+            public void release(String runId) {}
+
+            @Override
+            public int sweepOrphans(Set<String> liveRunIds) {
+                return 0;
+            }
+        };
+    }
+
     private void saveAndPublish(RunRecord record) {
+        record.lastHeartbeatAt = System.currentTimeMillis();
         runStore.save(record);
         eventBus.publish(snapshotOf(record));
     }
@@ -783,6 +818,7 @@ public class LLMService {
         copy.finalResponse = source.finalResponse;
         copy.error = source.error;
         copy.startedAt = source.startedAt;
+        copy.lastHeartbeatAt = source.lastHeartbeatAt;
         copy.endedAt = source.endedAt;
         return copy;
     }

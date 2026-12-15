@@ -17,8 +17,12 @@ import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
 import com.agent.app.tools.DockerCommandTool;
+import com.agent.app.tools.DockerSandboxExecutor;
+import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
+import com.agent.app.tools.WorkspaceFileTools;
+import com.agent.app.workspace.WorkspaceManager;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
@@ -50,6 +54,9 @@ public class App {
     private static final int port = 8082;
 
     public static void main(String[] args) throws IOException {
+        WorkspaceManager workspaces = new WorkspaceManager();
+        SandboxExecutor sandboxExecutor = new DockerSandboxExecutor();
+
         ToolRegistry tools = new ToolRegistry();
         tools.register(new Tool(
                 "get_current_time",
@@ -57,11 +64,12 @@ public class App {
                 null,
                 argsNode -> ZonedDateTime.now().toString()
         ));
-        tools.register(DockerCommandTool.create());
+        WorkspaceFileTools.registerAll(tools, workspaces);
+        tools.register(DockerCommandTool.create(sandboxExecutor, workspaces));
 
         RunStore runStore = new FileRunStore();
-        reapOrphanedSandboxes(runStore);
-        LLMService llmService = new LLMService(tools, runStore, DockerCommandTool::removeContainerQuietly);
+        reapOrphanedSandboxes(runStore, sandboxExecutor);
+        LLMService llmService = new LLMService(tools, runStore, workspaces, sandboxExecutor);
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
@@ -112,26 +120,53 @@ public class App {
         } catch (Exception e) {
             System.out.print(e);
         } finally {
+            sandboxExecutor.close();
             workerGroup.shutdownGracefully();
             bossGroup.shutdownGracefully();
-        }   
+        }
     }
 
     /**
-     * A harness that dies mid-run leaves its containers behind. At startup, keep the containers whose
-     * run is still unfinished (the run adopts them by name when it resumes) and remove the rest.
+     * A harness that dies mid-run leaves stale in-progress records and containers behind. At startup,
+     * mark any in-progress/running run whose heartbeat is stale as INTERRUPTED and only preserve
+     * containers for runs with a fresh heartbeat.
      */
-    private static void reapOrphanedSandboxes(RunStore runStore) {
+    private static void reapOrphanedSandboxes(RunStore runStore, SandboxExecutor sandboxExecutor) {
+        reapOrphanedSandboxes(
+                runStore,
+                System.currentTimeMillis(),
+                Config.getStaleRunTimeoutMs(),
+                sandboxExecutor::sweepOrphans
+        );
+    }
+
+    static int reapOrphanedSandboxes(
+            RunStore runStore,
+            long nowMillis,
+            long staleTimeoutMs,
+            java.util.function.ToIntFunction<Set<String>> orphanSweeper
+    ) {
         Set<String> liveRunIds = new HashSet<>();
         for (RunRecord record : runStore.listAll()) {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
-                liveRunIds.add(record.runId);
+                long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
+                if (nowMillis - heartbeat >= staleTimeoutMs) {
+                    record.status = RunStatus.INTERRUPTED;
+                    record.endedAt = nowMillis;
+                    if (record.error == null || record.error.isBlank()) {
+                        record.error = "Run interrupted after stale heartbeat";
+                    }
+                    runStore.save(record);
+                } else {
+                    liveRunIds.add(record.runId);
+                }
             }
         }
-        int reaped = DockerCommandTool.sweepOrphans(liveRunIds);
+        int reaped = orphanSweeper.applyAsInt(liveRunIds);
         if (reaped > 0) {
             System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
         }
+        return reaped;
     }
 
     public static CorsHandler createCorsHandler() {

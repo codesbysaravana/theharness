@@ -12,6 +12,7 @@ import com.agent.app.runs.RunStatus;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
+import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -64,7 +65,22 @@ public class OpenaiHandler implements RouteHandler {
             return;
         }
 
-        String runId = UUID.randomUUID().toString();
+        String requestedRunId = json.path("run_id").asText("");
+        String runId;
+        if (!requestedRunId.isBlank()) {
+            try {
+                runId = WorkspaceManager.validateRunId(requestedRunId.trim());
+            } catch (IllegalArgumentException e) {
+                sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(null, e.getMessage()), keepAlive);
+                return;
+            }
+            if (llmService.runExists(runId)) {
+                sendJson(ctx, HttpResponseStatus.CONFLICT, errorJson(runId, "Run already exists: " + runId), keepAlive);
+                return;
+            }
+        } else {
+            runId = UUID.randomUUID().toString();
+        }
         String userId = callerUserId(ctx);
         boolean async = json.path("async").asBoolean(false);
         CompletableFuture<RunResult> future = llmService.startAsync(runId, prompt, userId);
@@ -250,7 +266,7 @@ public class OpenaiHandler implements RouteHandler {
     }
 
     private static boolean isTerminal(RunStatus status) {
-        return status == RunStatus.COMPLETED || status == RunStatus.FAILED;
+        return status == RunStatus.COMPLETED || status == RunStatus.FAILED || status == RunStatus.INTERRUPTED;
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -462,6 +478,9 @@ public class OpenaiHandler implements RouteHandler {
         }
         if (run.startedAt > 0L) {
             node.put("started_at", run.startedAt);
+        }
+        if (run.lastHeartbeatAt > 0L) {
+            node.put("last_heartbeat_at", run.lastHeartbeatAt);
         }
         if (run.endedAt != null) {
             node.put("ended_at", run.endedAt);

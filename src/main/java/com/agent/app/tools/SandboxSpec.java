@@ -1,10 +1,10 @@
 package com.agent.app.tools;
 
+import com.agent.app.workspace.WorkspaceManager;
+
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.regex.Pattern;
-
-import com.agent.app.config.Config;
 
 public record SandboxSpec(
         String image,
@@ -23,13 +23,12 @@ public record SandboxSpec(
     public static final Path DEFAULT_WORKSPACE_ROOT = Path.of("workspaces");
 
     /** Where the host workspace directory shows up inside the container. */
-    public static final String WORKSPACE_MOUNT = "/workspace";
+    public static final String WORKSPACE_MOUNT = WorkspaceManager.CONTAINER_WORKSPACE_MOUNT;
 
     /** Prefix for the deterministic container name, so a restarted harness can find its container again. */
     static final String CONTAINER_PREFIX = "theharness-";
 
     private static final Pattern NO_WHITESPACE = Pattern.compile("\\S+");
-    private static final Pattern SAFE_RUN_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}");
 
     public SandboxSpec {
         image = requireToken(image, "image");
@@ -57,12 +56,12 @@ public record SandboxSpec(
 
     public static SandboxSpec fromConfig() {
         return new SandboxSpec(
-                Config.getSandboxImage(),
-                Config.getSandboxNetwork(),
-                Config.getSandboxMemory(),
-                Config.getSandboxCpus(),
-                Config.getSandboxPidsLimit(),
-                Config.getSandboxWorkspaceDir()
+                com.agent.app.config.Config.getSandboxImage(),
+                com.agent.app.config.Config.getSandboxNetwork(),
+                com.agent.app.config.Config.getSandboxMemory(),
+                com.agent.app.config.Config.getSandboxCpus(),
+                com.agent.app.config.Config.getSandboxPidsLimit(),
+                com.agent.app.config.Config.getSandboxWorkspaceDir()
         );
     }
 
@@ -84,21 +83,11 @@ public record SandboxSpec(
 
     /** The host directory bind-mounted at {@link #WORKSPACE_MOUNT} for this run. */
     public Path workspaceFor(String runId) {
-        if (runId == null || !SAFE_RUN_ID.matcher(runId).matches()) {
-            throw new IllegalArgumentException("Invalid runId for a workspace path: " + runId);
-        }
-        Path dir = workspaceRoot.resolve(runId).normalize();
-        if (!dir.startsWith(workspaceRoot)) {
-            throw new IllegalArgumentException("runId escapes the workspace root: " + runId);
-        }
-        return dir;
+        return new WorkspaceManager(workspaceRoot).workspaceFor(runId);
     }
 
     public String containerName(String runId) {
-        if (runId == null || !SAFE_RUN_ID.matcher(runId).matches()) {
-            throw new IllegalArgumentException("Invalid runId for a container name: " + runId);
-        }
-        return CONTAINER_PREFIX + runId;
+        return CONTAINER_PREFIX + WorkspaceManager.validateRunId(runId);
     }
 
     private static String requireToken(String value, String field) {

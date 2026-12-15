@@ -49,9 +49,11 @@ export default function OverviewBand({ runs, now }: Props) {
 
   const totals = useMemo(() => {
     const completed = runs.filter((run) => run.status === 'COMPLETED');
-    const failed = runs.filter((run) => run.status === 'FAILED');
+    const failed = runs.filter((run) => run.status === 'FAILED' || run.status === 'INTERRUPTED');
     const live = runs.filter((run) => run.status === 'RUNNING' || run.status === 'IN_PROGRESS');
-    const settled = runs.filter((run) => run.status === 'COMPLETED' || run.status === 'FAILED');
+    const settled = runs.filter(
+      (run) => run.status === 'COMPLETED' || run.status === 'FAILED' || run.status === 'INTERRUPTED'
+    );
     const durations = settled
       .map((run) => run.elapsedMs)
       .filter((ms) => ms > 0)
@@ -91,7 +93,7 @@ export default function OverviewBand({ runs, now }: Props) {
       if (index < 0 || index >= windowDays) continue;
       const bucket = buckets[index];
       bucket.total += 1;
-      if (run.status === 'FAILED') bucket.failed += 1;
+      if (run.status === 'FAILED' || run.status === 'INTERRUPTED') bucket.failed += 1;
       else bucket.ok += 1;
     }
 
