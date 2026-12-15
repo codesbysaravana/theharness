@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useLenis } from 'lenis/react';
 import { navLinks } from './data';
 import Bento from './Bento';
+import BoltH from './BoltH';
 import Close from './Close';
 import Hero from './Hero';
 import Measured from './Measured';
@@ -47,27 +48,48 @@ export default function LandingPage() {
   useEffect(() => {
     if (!veiled) return;
     const node = veilRef.current;
-    const done = () => setVeiled(false);
     if (!node) {
-      done();
+      setVeiled(false);
       return;
     }
-    const timeline = gsap.timeline({ onComplete: done });
-    timeline.to(node.querySelectorAll('.lp-veil__word span'), {
-      yPercent: -110,
-      duration: 0.7,
-      ease: 'expo.inOut',
-      stagger: 0.03,
-      delay: 0.35
-    });
-    timeline.to(node, { opacity: 0, duration: 0.5, ease: 'power2.inOut' }, '-=0.15');
-    // never let a stalled timeline hold the page hostage
-    const guard = window.setTimeout(done, 2600);
-    return () => {
-      timeline.kill();
-      window.clearTimeout(guard);
+    const mark = node.querySelector('.lp-veil__mark');
+    const reduced = prefersReducedMotion();
+    if (reduced || !mark) {
+      setVeiled(false);
+      return;
+    }
+
+    // The mark holds the page still until the visitor asks for more, the way
+    // Zentry's intro does. No timer: the first scroll, tap or key lifts it.
+    lenis?.stop();
+    const intro = gsap.timeline();
+    intro.fromTo(
+      mark,
+      { scale: 0.94, opacity: 0 },
+      { scale: 1, opacity: 1, duration: 0.9, ease: 'expo.out' }
+    );
+
+    let closed = false;
+    const dismiss = () => {
+      if (closed) return;
+      closed = true;
+      intro.kill();
+      lenis?.start();
+      gsap
+        .timeline({ onComplete: () => setVeiled(false) })
+        .to(mark, { scale: 1.14, opacity: 0, duration: 0.6, ease: 'power2.in' }, 0)
+        .to(node, { opacity: 0, duration: 0.55, ease: 'power2.inOut' }, 0.05);
     };
-  }, [veiled]);
+
+    const intents: Array<keyof WindowEventMap> = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    intents.forEach((name) => window.addEventListener(name, dismiss, { passive: true }));
+
+    return () => {
+      intro.kill();
+      lenis?.start();
+      intents.forEach((name) => window.removeEventListener(name, dismiss));
+    };
+  }, [veiled, lenis]);
 
   // images settle late; re-measure the pinned scenes once they do
   useEffect(() => {
@@ -86,11 +108,7 @@ export default function LandingPage() {
 
       {veiled ? (
         <div className="lp-veil" ref={veilRef} aria-hidden="true">
-          <div className="lp-veil__word">
-            {'HARNESS'.split('').map((letter, index) => (
-              <span key={index}>{letter}</span>
-            ))}
-          </div>
+          <BoltH className="lp-veil__mark" />
         </div>
       ) : null}
 
