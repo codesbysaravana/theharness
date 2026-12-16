@@ -1,6 +1,5 @@
-# The landing page is public. The console is a single-admin surface, so its
-# routes stay out of indexes.
+# The landing page is public. Nothing below it needs to be in an index, and this
+# file does not describe what is there.
 User-agent: *
-Allow: /
-Disallow: /runs
-Disallow: /signin
+Allow: /$
+Disallow: /
