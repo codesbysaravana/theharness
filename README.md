@@ -4,6 +4,7 @@ A coding-agent harness in Java 21. One prompt goes in; a loop of OpenAI Response
 
 <p>
   <a href="#what-it-does">What it does</a> &nbsp;|&nbsp;
+  <a href="#conversations-and-turns">Conversations</a> &nbsp;|&nbsp;
   <a href="#the-sandbox">The sandbox</a> &nbsp;|&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;|&nbsp;
   <a href="#run-it">Run it</a> &nbsp;|&nbsp;
@@ -26,7 +27,7 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **Runs locally. Nothing is deployed.** Last checked on `main`, 14 December 2026: `mvn test` runs 46 tests, all passing (JDK 21, Maven 3.9.9).
+- **Runs locally. Nothing is deployed.** Last checked on `feat/conversations`, 16 December 2026: `mvn test` runs 94 tests, all passing (JDK 21, Maven 3.9.9).
 - **The sandbox image is not built by anything automatic.** `sandbox/Dockerfile` was written on a machine with no Docker daemon, so the first `docker build` on a real machine will also be its first real test. Until it is built, `run_command` fails with Docker's "Unable to find image" error.
 - **No test starts a container.** The Docker command lines are asserted against a fake executor; nothing in this repo has run `docker run` in CI. See [Testing](#testing).
 
@@ -34,15 +35,29 @@ This README describes what the code does today, including what does not work yet
 
 ### The agent loop
 
-`POST /chat` starts a run. `LLMService` asks `/v1/responses` for the next step with the registered tools attached. If the model returns `function_call`s, the harness runs each one, sends the outputs back as `function_call_output` alongside `previous_response_id`, and asks again. It stops when the model returns text instead of a tool call, or after 5 tool steps, whichever comes first.
+`POST /chat` starts a run. `LLMService` asks `/v1/responses` for the next step with the registered tools attached. If the model returns `function_call`s, the harness runs each one, sends the outputs back as `function_call_output` alongside `previous_response_id`, and asks again. It stops when the model returns text instead of a tool call, or after `MAX_TOOL_STEPS` tool calls (12 by default), whichever comes first.
 
 Every transition is saved before the next network call: step count, `previous_response_id`, the pending tool calls and their statuses, and the trace events the console renders. That file is the run.
 
 `POST /resume` picks a run up from that file. A tool call that was left `RUNNING` because the process died mid-command is not re-run silently: `resume` returns `409` and only re-executes it when the caller passes `retry_running: true`, because some commands are safe to run twice and some of them are `rm -rf`.
 
+### Conversations and turns
+
+A run is one execution. A conversation is what a person comes back to, and it is what owns the workspace.
+
+- A **conversation** has an id, an owner, a title (the first line of the message that started it), timestamps, and its turns in order. It is one JSON file under `conversations/`, replaced atomically on every write.
+- A **turn** is one user message and the run that executed it: the message, the run id, the assistant's answer, and a status. Turns are stored inside their conversation, so appending one is a single write.
+- A **run** carries `conversationId` and `turnId`. The trace, the tool calls and the checkpoints stay on the run.
+
+The first model call of a turn carries the conversation so far: earlier user messages and earlier assistant answers, as text. Tool calls and their output are never replayed into a later turn, because a result from a run that already finished is not something the next turn can act on, and it would grow every turn's context for nothing.
+
+Past `CONVERSATION_HISTORY_TOKEN_BUDGET` (6000 tokens, estimated at four characters to a token) the last two turns stay verbatim and the turns before them are cut down to one line each in a single digest, which says how many turns it dropped. The digest is built in `ConversationCompactor` rather than by another model call: a model-written summary would add a request and a failure mode to the path that runs before a turn's first token.
+
+A run made before conversations existed is migrated at startup: it gets a conversation with one turn, and its `workspaces/<runId>` directory moves under that conversation. Running the migration again is a no-op.
+
 ### The sandbox
 
-`run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. A host directory per run id is bind-mounted at `/workspace`, so files the agent writes outlive the container, and a resumed run comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
+`run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. One host directory per conversation is bind-mounted at `/workspace`, so files the agent writes outlive the container, and the next turn of the conversation comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
 
 ### Streaming
 
@@ -71,7 +86,7 @@ flowchart LR
     Auth --> H[OpenaiHandler]
     Auth -->|401 / 503| Reject[Reject]
 
-    H -->|virtual thread| LLM["LLMService (agent loop, 5 steps)"]
+    H -->|virtual thread| LLM["LLMService (agent loop, MAX_TOOL_STEPS)"]
     LLM <-->|"POST /v1/responses"| OpenAI[("OpenAI")]
     LLM -->|"function_call"| Tools[ToolRegistry]
     Tools --> Time[get_current_time]
@@ -110,10 +125,12 @@ sequenceDiagram
 
 All routes except `/health` require `Authorization: Bearer <jwt>` and answer `401` without one, `503` when the authentication service cannot be reached.
 
+`GET /metrics` is a separate listener on `METRICS_PORT` (9091, bound to `METRICS_BIND`, `127.0.0.1` by default): Prometheus text with JVM heap, GC and the harness's own meters. It has no auth, which is why it does not share the API port.
+
 | Method | Path | What it does |
 | :--- | :--- | :--- |
 | `GET` | `/health` | Liveness. `{"status":"ok"}` |
-| `POST` | `/chat` | Start a run. `{"prompt": "..."}`, optional `"async": true` to return `202` with the run id immediately |
+| `POST` | `/chat` | Start a run. `{"prompt": "..."}`, optional `"async": true` to return `202` with the run id immediately, optional `"conversation_id": "..."` to add the run to an existing conversation as a new turn |
 | `POST` | `/resume` | Continue a run from its checkpoint. `{"run_id": "...", "retry_running": false, "async": false}` |
 | `GET` | `/runs` | Every run the caller owns, newest first |
 | `GET` | `/runs/{id}` | One run: status, steps, tool calls, trace events |
@@ -135,11 +152,13 @@ curl -s -N http://localhost:8082/runs/<run-id>/events \
 
 | Status | When |
 | :--- | :--- |
-| `400` | Malformed JSON, missing `prompt`, missing `run_id`, or a run id with no snapshot |
+| `400` | Malformed JSON, missing `prompt`, missing `run_id`, a run id or conversation id that is not path-safe |
 | `401` | No token, expired token, bad signature, or a session revoked in Redis |
 | `403` | The run belongs to a different user |
+| `404` | The run or the conversation does not exist |
 | `409` | `resume` hit a tool call left `RUNNING` and `retry_running` is false; or the run is already locked by another request |
-| `500` | OpenAI error, `Exceeded max tool call steps (5)`, or an unhandled fault |
+| `429` | `MAX_CONCURRENT_RUNS` runs are already active; the response carries `Retry-After` |
+| `500` | OpenAI error, `Exceeded max tool call steps (N)`, or an unhandled fault |
 | `503` | The authentication service is unreachable |
 
 ## The sandbox
@@ -166,7 +185,7 @@ docker build -t theharness-sandbox:latest sandbox/
 
 **The network is a choice, not a default.** It is `none`, so a command cannot reach the internet: no data leaves, and nothing can be pulled in. That also means `npm install` and `pip install` fail, which is exactly the kind of build a run often needs. Set `SANDBOX_NETWORK=bridge` when you want that, and the tool description changes with it so the model knows which world it is in. The point is that neither direction happens by accident.
 
-**The workspace outlives the container.** `workspaces/<runId>` on the host is bind-mounted at `/workspace`. The directory is created before the container starts and reused for the rest of the run, including across a harness restart. Everything outside `/workspace` dies with the container, which is stated in the tool description the model reads.
+**The workspace outlives the container.** `workspaces/conversations/<conversationId>` on the host is bind-mounted at `/workspace`. The directory is created before the container starts and reused by every run in that conversation, including across a harness restart. Everything outside `/workspace` dies with the container, which is stated in the tool description the model reads.
 
 **Adoption, not duplication.** The container has a deterministic name, `theharness-<runId>`, and carries `app=theharness` and `run_id=<runId>` labels. When the harness comes back with no container id in the run record, it looks the name up and adopts the container that is already running instead of starting a second one. Two sandboxes for one run would mean two filesystems and one of them leaking.
 
@@ -217,19 +236,36 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_MEMORY` | `1g` | `--memory` and `--memory-swap` |
 | `SANDBOX_CPUS` | `1.0` | `--cpus` |
 | `SANDBOX_PIDS_LIMIT` | `256` | `--pids-limit` |
-| `SANDBOX_WORKSPACE_DIR` | `workspaces` | Host directory that holds one workspace per run |
+| `SANDBOX_WORKSPACE_DIR` | `workspaces` | Host directory that holds one workspace per conversation, under `conversations/` |
+| `SANDBOX_COMMAND_TIMEOUT_SECONDS` | `60` | How long one `run_command` may run before it is killed |
+| `SANDBOX_IDLE_TTL_SECONDS` | `45` | How long a container sits unused before it is evicted |
+| `CONVERSATIONS_DIR` | `conversations` | Where conversation records are written |
+| `CONVERSATION_HISTORY_TOKEN_BUDGET` | `6000` | How much earlier conversation a new turn carries before the older turns are cut down to a digest |
 | `MAX_CONCURRENT_RUNS` | `4` | Max concurrent active runs (`429` with `Retry-After` when full) |
+| `MAX_TOOL_STEPS` | `12` | Tool calls one run may make before it fails |
+| `RUN_WALL_CLOCK_SECONDS` | `300` | Wall-clock limit for one run |
+| `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
+| `WORKSPACE_RETENTION_DAYS` | `7` | Conversation workspaces untouched for this long are pruned at startup |
+| `METRICS_PORT` | `9091` | Where `GET /metrics` is served, on `METRICS_BIND` (`127.0.0.1` by default), separate from the API port |
 
-Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 5 tool steps, 30 s per command, 2 min to create a container, 16 KB of tool output per call before truncation.
+Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 minutes to create a container, 16 KB of tool output per call before truncation. The tool-step limit, the per-command timeout and the retention window are the environment variables above.
 
 ## Testing
 
-`mvn test`, 51 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 94 tests, JUnit 5, no network and no Docker needed:
 
 | Suite | What it covers |
 | :--- | :--- |
 | `DockerCommandToolTest` | The exact `docker run` arguments (mount, limits, labels, network), adoption by recorded id and by name, waking a stopped container, recreating a missing one, refusing a run id that escapes the workspace root, reaping, the orphan sweep, output formatting and timeouts |
+| `DockerSandboxExecutorTest` | Container lifecycle against a fake docker binary: creation, reuse, eviction, cancel mid-command, and the orphan sweep |
+| `WorkspaceFileToolsTest` | `read_file`, `write_file` and `edit_file` inside the workspace, and their refusal to leave it |
 | `LLMServiceTest` | Virtual-thread dispatch, tool-call chaining through `previous_response_id`, the `RUNNING`-call guard, a real `FileRunStore` across a simulated restart, and the sandbox being reaped when a run completes |
+| `LLMServiceConversationTest` | A second turn in a conversation running in the workspace the first turn built, the conversation id surviving a save, and starting in a conversation that does not exist writing no run |
+| `LLMServiceHistoryTest` | What the first call of a turn carries: earlier turns as text, never a tool result, nothing from a turn that failed, and the digest once the budget is passed |
+| `FileConversationStoreTest`, `ConversationServiceTest` | The conversation file round trip, ordering, overwrite in place, rejected ids, append order, finishing a turn twice, foreign and missing conversations, and concurrent appends from eight threads |
+| `ConversationCompactorTest` | Under budget, over budget, the last two turns staying whole when they alone are too big, and the digest dropping its oldest lines first |
+| `ConversationMigrationTest` | A pre-conversation run getting a conversation and its directory moved, a second pass changing nothing, an interrupted migration being reused rather than duplicated |
+| `WorkspaceManagerTest` | Run and conversation directories, traversal and symlink rejection, and pruning that never deletes the directory holding the conversations |
 | `RunEventBusTest` | Fan-out per run id, unsubscribe, a listener that throws |
 | `OpenaiHandlerTest` | Request validation, error mapping, and the SSE stream end to end over an embedded channel |
 | `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
@@ -240,15 +276,16 @@ What the suite does not do: start a real container. Every Docker call is asserte
 
 1. **Nothing has run against a real container in CI.** The command lines are asserted, not executed. The first real test is `docker build` plus one `POST /chat` on a machine with Docker.
 2. **No seccomp or AppArmor profile**, and no read-only root filesystem. The limits above make an accident cheap; they do not contain a determined exploit.
-3. **Workspace directories are never cleaned up.** `workspaces/<runId>` stays after the run ends, on purpose (that is what makes a resume work), but nothing prunes it, so the directory grows one folder per run.
-4. **30 seconds per command.** A slow build or a test suite longer than that is killed and reported as a timeout. There is no streaming output for long commands.
-5. **5 tool steps per run**, and the model is hardcoded to `gpt-4o-mini` in `LLMService`.
-6. **The sandbox is the only tool that touches files.** There is no `read_file` or `edit_file` tool in this repo; the model reads and writes everything through `sh`.
-7. **Run ids come from the client on `/resume`** and are validated only as path-safe characters; ownership is checked against the token's user id, but there is no rate limit.
-8. **One run per run id at a time**, enforced by an in-JVM lock plus an OS file lock. A second request gets `409` rather than queueing.
-9. **The console keeps its access token in memory.** A page reload signs you out; there is no refresh flow wired in the UI yet.
-10. **No CI.** Tests run when someone runs them.
-11. **The sandbox runs as uid 1000.** If your host user is not 1000, files written into the mounted workspace may need a `chown` before you can edit them outside the container.
+3. **Workspaces are pruned only at startup.** `workspaces/conversations/<conversationId>` stays after a run ends, on purpose (that is what makes the next turn and a resume work), and the prune runs once, when the harness starts, for directories untouched past `WORKSPACE_RETENTION_DAYS`. A process that runs for months without a restart prunes nothing.
+4. **60 seconds per command by default.** A slow build or a test suite longer than `SANDBOX_COMMAND_TIMEOUT_SECONDS` is killed and reported as a timeout. There is no streaming output for long commands.
+5. **12 tool steps per run by default** (`MAX_TOOL_STEPS`), and the model is still hardcoded to `gpt-4o-mini` in `LLMService`.
+6. **History is text only, and compaction is a digest.** A new turn sees earlier messages and answers, not the tool results behind them, so a turn that has to know what a command printed has to run it again. Past the budget the older turns are cut to one line each rather than summarised by the model.
+7. **A conversation's turn list is appended under an in-process lock.** Correct for one harness process. Two processes appending to the same conversation would need an OS file lock, which the run store has and the conversation store does not.
+8. **Run ids come from the client on `/resume`** and are validated only as path-safe characters; ownership is checked against the token's user id, but there is no rate limit.
+9. **One run per run id at a time**, enforced by an in-JVM lock plus an OS file lock. A second request gets `409` rather than queueing.
+10. **The console keeps its access token in memory.** A page reload signs you out; there is no refresh flow wired in the UI yet.
+11. **No CI.** Tests run when someone runs them.
+12. **The sandbox runs as uid 1000.** If your host user is not 1000, files written into the mounted workspace may need a `chown` before you can edit them outside the container.
 
 ## Layout
 
@@ -258,8 +295,10 @@ src/main/java/com/agent/app/
 ├── router/                  Router, DispatcherHandler, CORS
 ├── handlers/                OpenaiHandler: /chat, /resume, /runs, SSE
 ├── services/LLMService      the agent loop, checkpoints, terminal reaping
-├── tools/                   Tool, ToolRegistry, DockerCommandTool, SandboxSpec
+├── tools/                   Tool, ToolRegistry, DockerCommandTool, SandboxSpec, WorkspaceFileTools
 ├── runs/                    RunRecord, RunStore, FileRunStore, RunEventBus
+├── conversations/           ConversationRecord, Turn, ConversationStore, FileConversationStore,
+│                            ConversationService (turn appends), ConversationCompactor, ConversationMigration
 ├── auth/                    AuthFilter, AuthVerifier (local HS512 + /validate)
 └── config/Config            env and .env loading
 
@@ -268,7 +307,8 @@ src/test/java/               the suite described above
 authentication/              separate Gradle build: JWT, Argon2id, Redis sessions (port 8081)
 web/                         React + Vite console (port 5173)
 runs/                        run snapshots and lock files (gitignored)
-workspaces/                  one workspace directory per run (gitignored)
+conversations/               conversation records (gitignored)
+workspaces/conversations/    one workspace directory per conversation (gitignored)
 ```
 
 `BENCHMARKS.md` records container cold-start measurements taken on Docker Desktop for Windows.

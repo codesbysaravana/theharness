@@ -23,5 +23,8 @@ Thumbs.db
 notes.txt
 *.txt
 
-# Sandbox workspaces, one directory per run
+# Conversation records, one file per conversation
+/conversations/
+
+# Sandbox workspaces, one directory per conversation
 /workspaces/
