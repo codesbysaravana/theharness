@@ -28,6 +28,7 @@ import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.agent.app.tools.WorkspaceFileTools;
+import com.agent.app.tools.WorkspaceScanTools;
 import com.agent.app.workspace.WorkspaceManager;
 
 import io.netty.bootstrap.ServerBootstrap;
@@ -73,6 +74,7 @@ public class App {
                 argsNode -> ZonedDateTime.now().toString()
         ));
         WorkspaceFileTools.registerAll(tools, workspaces);
+        WorkspaceScanTools.registerAll(tools, workspaces);
         for (Tool hostTool : HostFetchTools.createAll(workspaces)) {
             tools.register(hostTool);
         }
