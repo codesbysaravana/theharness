@@ -27,9 +27,10 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **Runs locally. Nothing is deployed.** Last checked on `feat/conversations`, 16 December 2026: `mvn test` runs 94 tests, all passing (JDK 21, Maven 3.9.9).
-- **The sandbox image is not built by anything automatic.** `sandbox/Dockerfile` was written on a machine with no Docker daemon, so the first `docker build` on a real machine will also be its first real test. Until it is built, `run_command` fails with Docker's "Unable to find image" error.
-- **No test starts a container.** The Docker command lines are asserted against a fake executor; nothing in this repo has run `docker run` in CI. See [Testing](#testing).
+- **It has run on a real machine.** Last checked on `feat/conversations`, 16 December 2026: `mvn test` runs 94 tests, all passing on an Ubuntu 24.04 EC2 box (ap-south-1, t3.xlarge, JDK 21, Maven 3.9.9) as well as locally.
+- **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. Nothing builds the image automatically.
+- **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain, no TLS and no CI, and it is a benchmark instance that gets terminated, not a service.
+- **No test starts a container.** The Docker command lines are still asserted against a fake executor, so a broken image or a Docker version that rejects a flag only shows up on a machine with Docker. See [Testing](#testing).
 
 ## What it does
 
@@ -274,7 +275,7 @@ What the suite does not do: start a real container. Every Docker call is asserte
 
 ## Known issues
 
-1. **Nothing has run against a real container in CI.** The command lines are asserted, not executed. The first real test is `docker build` plus one `POST /chat` on a machine with Docker.
+1. **No test starts a container.** The command lines are asserted, not executed, and nothing builds the image automatically. It has been built and used by hand on the EC2 box (see [Status](#status)), but the suite still cannot catch a broken `sandbox/Dockerfile` on its own.
 2. **No seccomp or AppArmor profile**, and no read-only root filesystem. The limits above make an accident cheap; they do not contain a determined exploit.
 3. **Workspaces are pruned only at startup.** `workspaces/conversations/<conversationId>` stays after a run ends, on purpose (that is what makes the next turn and a resume work), and the prune runs once, when the harness starts, for directories untouched past `WORKSPACE_RETENTION_DAYS`. A process that runs for months without a restart prunes nothing.
 4. **60 seconds per command by default.** A slow build or a test suite longer than `SANDBOX_COMMAND_TIMEOUT_SECONDS` is killed and reported as a timeout. There is no streaming output for long commands.
