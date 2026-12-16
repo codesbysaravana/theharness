@@ -9,6 +9,7 @@ import com.agent.app.auth.AuthFilter;
 import com.agent.app.auth.AuthVerifier;
 import com.agent.app.config.Config;
 import com.agent.app.handlers.OpenaiHandler;
+
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
@@ -54,6 +55,8 @@ public class App {
     private static final int port = 8082;
 
     public static void main(String[] args) throws IOException {
+        MetricsServer.start();
+
         WorkspaceManager workspaces = new WorkspaceManager();
         SandboxExecutor sandboxExecutor = new DockerSandboxExecutor();
 
