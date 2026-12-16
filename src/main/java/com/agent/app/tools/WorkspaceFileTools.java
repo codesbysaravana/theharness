@@ -253,7 +253,8 @@ public final class WorkspaceFileTools {
         return workspaces.resolvePath(runId, rawPath);
     }
 
-    private static boolean looksBinary(Path file) throws IOException {
+    /** True when the first 8 KB hold a NUL byte, which is how a text tool spots a binary file. */
+    static boolean looksBinary(Path file) throws IOException {
         byte[] probe = new byte[Math.min(8192, (int) Math.min(Files.size(file), 8192L))];
         if (probe.length == 0) {
             return false;

@@ -102,6 +102,10 @@ public class LLMService {
             run_command.
 
             Prefer read_file, write_file and edit_file over shell commands when reading or editing files.
+            Use list_files to find out what a repository holds before reading its files one at a time.
+            Use search_text to find where something is defined or used instead of reading every file.
+            Use git_commit to commit work in the workspace repository. It never pushes, so never tell the user a commit is on GitHub.
+            Use get_diff to see what a run changed, and report that diff instead of describing what you meant to change.
             """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final int MAX_HTTP_RETRIES = 3;
