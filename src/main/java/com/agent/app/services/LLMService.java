@@ -378,6 +378,14 @@ public class LLMService {
         return runId != null && !runId.isBlank() && runStore.load(runId).isPresent();
     }
 
+    /**
+     * The conversation store this service appends turns to. Reading the list and opening a
+     * conversation go through here so there is one place that decides what a conversation is.
+     */
+    public ConversationService conversations() {
+        return conversations;
+    }
+
     public CompletableFuture<String> generateAsync(String prompt) {
         return CompletableFuture.supplyAsync(() -> {
             try {

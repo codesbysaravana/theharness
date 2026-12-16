@@ -11,6 +11,7 @@ import com.agent.app.config.Config;
 import com.agent.app.conversations.ConversationMigration;
 import com.agent.app.conversations.ConversationStore;
 import com.agent.app.conversations.FileConversationStore;
+import com.agent.app.handlers.ConversationHandler;
 import com.agent.app.handlers.OpenaiHandler;
 
 import com.agent.app.router.DispatcherHandler;
@@ -98,10 +99,14 @@ public class App {
         AuthVerifier authVerifier = new AuthVerifier(Config.getJwtSecret(), Config.getAuthServiceUrl());
 
         OpenaiHandler chatHandler = new OpenaiHandler(llmService);
+        ConversationHandler conversationHandler = new ConversationHandler(llmService.conversations());
         router.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(authVerifier, chatHandler::listRuns));
         router.addRoute(HttpMethod.GET, "/runs/{id}", AuthFilter.requireAuth(authVerifier, chatHandler::getRun));
         router.addRoute(HttpMethod.GET, "/runs/{id}/events", AuthFilter.requireAuth(authVerifier, chatHandler::streamRunEvents));
         router.addRoute(HttpMethod.POST, "/runs/{id}/cancel", AuthFilter.requireAuth(authVerifier, chatHandler::cancelRun));
+        router.addRoute(HttpMethod.GET, "/conversations", AuthFilter.requireAuth(authVerifier, conversationHandler::list));
+        router.addRoute(HttpMethod.POST, "/conversations", AuthFilter.requireAuth(authVerifier, conversationHandler::create));
+        router.addRoute(HttpMethod.GET, "/conversations/{id}", AuthFilter.requireAuth(authVerifier, conversationHandler::get));
         router.addRoute(HttpMethod.POST, "/chat", AuthFilter.requireAuth(authVerifier, chatHandler));
         router.addRoute(HttpMethod.POST, "/resume", AuthFilter.requireAuth(authVerifier, chatHandler::resume));
 
