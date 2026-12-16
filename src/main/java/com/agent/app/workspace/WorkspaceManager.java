@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.Objects;
@@ -63,6 +64,13 @@ public final class WorkspaceManager {
         try {
             Files.createDirectories(workspaceRoot);
             Files.createDirectories(dir);
+            // The sandbox container runs as uid 1000 while the harness may run as root, so a
+            // root-owned 0755 workspace is not writable from inside the container.
+            try {
+                Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxrwxrwx"));
+            } catch (UnsupportedOperationException notPosix) {
+                // Filesystem without POSIX permissions: nothing to widen.
+            }
             Path realRoot = workspaceRoot.toRealPath();
             Path realDir = dir.toRealPath();
             if (!realDir.startsWith(realRoot)) {
