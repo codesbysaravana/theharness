@@ -174,6 +174,8 @@ def level(token, conc, duration, prompt):
                     lat.append(ms)
                 elif len(errs) < 5:
                     errs.append(str(body)[:200])
+            if status != 200:
+                time.sleep(1.0)  # a refused run backs off, as a client told to retry would, instead of hammering
 
     t0 = time.time()
     ws = [threading.Thread(target=worker) for _ in range(conc)]
