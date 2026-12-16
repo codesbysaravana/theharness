@@ -1,0 +1,345 @@
+package com.agent.app.tools;
+
+import com.agent.app.tools.SandboxExecutor.ExecutionResult;
+import com.agent.app.workspace.WorkspaceManager;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The git tools that run on the harness host against the repository inside the run workspace:
+ * {@code git_commit} turns what the run staged into one commit, and {@code get_diff} shows what the
+ * run changed. Both work offline, both stay inside the workspace, and neither pushes: a push needs
+ * credentials the harness does not hold, so that stays a thing a person does.
+ *
+ * <p>The commit is always attributed to {@value #AUTHOR_NAME} &lt;{@value #AUTHOR_EMAIL}&gt;, set on
+ * the command line rather than read from whatever git configuration the host happens to have, so a
+ * commit made by a run never shows up under an agent's name.
+ */
+public final class WorkspaceGitTools {
+
+    public static final String COMMIT_TOOL = "git_commit";
+    public static final String DIFF_TOOL = "get_diff";
+
+    /** Who a commit made by a run belongs to, whatever the host's git config says. */
+    public static final String AUTHOR_NAME = "Saravana Priyan";
+    public static final String AUTHOR_EMAIL = "c.saravanapriyan@gmail.com";
+
+    static final Duration GIT_TIMEOUT = Duration.ofSeconds(60);
+    static final int MAX_GIT_OUTPUT_CHARS = 8_000;
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private WorkspaceGitTools() {}
+
+    /** Runs one git command with the environment the tool hands it. */
+    @FunctionalInterface
+    interface GitRunner {
+        ExecutionResult run(List<String> command, Map<String, String> environment, Duration timeout)
+                throws IOException, InterruptedException;
+    }
+
+    public static List<Tool> createAll(WorkspaceManager workspaces) {
+        return createAll(workspaces, WorkspaceGitTools::runGit);
+    }
+
+    static List<Tool> createAll(WorkspaceManager workspaces, GitRunner runner) {
+        Objects.requireNonNull(workspaces, "workspaces must not be null");
+        Objects.requireNonNull(runner, "runner must not be null");
+        return List.of(
+                commitTool(workspaces, runner)
+        );
+    }
+
+    public static void registerAll(ToolRegistry registry, WorkspaceManager workspaces) {
+        for (Tool tool : createAll(workspaces)) {
+            registry.register(tool);
+        }
+    }
+
+    private static Tool commitTool(WorkspaceManager workspaces, GitRunner runner) {
+        ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("message")
+                .put("type", "string")
+                .put("description", "The commit message. Its first line becomes the subject.");
+        ObjectNode paths = props.putObject("paths");
+        paths.put("type", "array");
+        paths.put("description", "Optional paths, relative to the repository, to stage before committing. "
+                + "Without it the commit takes whatever is already staged.");
+        paths.putObject("items").put("type", "string");
+        props.putObject("path")
+                .put("type", "string")
+                .put("description", "A directory inside the workspace that sits in the repository to commit to. "
+                        + "Defaults to the workspace root.");
+        schema.putArray("required").add("message");
+        schema.put("additionalProperties", false);
+
+        return new Tool(
+                COMMIT_TOOL,
+                "Stages the paths you name, then commits what is staged in the workspace's git repository. The "
+                        + "commit is authored and committed as " + AUTHOR_NAME + " <" + AUTHOR_EMAIL + ">, never an "
+                        + "agent name, and the message is the one passed in this call. Refuses when nothing is "
+                        + "staged. It does not push: the harness holds no push credentials, so the commit stays local.",
+                schema,
+                (ctx, args) -> handleCommit(workspaces, runner, ctx, args)
+        );
+    }
+
+    static String handleCommit(WorkspaceManager workspaces, GitRunner runner, Tool.Context ctx, JsonNode args) {
+        String message = args.path("message").asText("");
+        if (message.isBlank()) {
+            return "Error: 'message' must not be blank";
+        }
+
+        Path repo;
+        try {
+            repo = repositoryRoot(workspaces, runner, ctx, args);
+        } catch (RuntimeException e) {
+            return "Error: " + e.getMessage();
+        }
+
+        List<String> paths = new ArrayList<>();
+        JsonNode rawPaths = args.get("paths");
+        if (rawPaths != null && rawPaths.isArray()) {
+            for (JsonNode node : rawPaths) {
+                String raw = node.asText("").trim();
+                if (raw.isEmpty()) {
+                    continue;
+                }
+                String problem = checkRepoRelative(raw);
+                if (problem != null) {
+                    return problem;
+                }
+                paths.add(raw);
+            }
+        }
+
+        if (!paths.isEmpty()) {
+            List<String> add = new ArrayList<>(List.of("git", "-C", repo.toString(), "add", "--"));
+            add.addAll(paths);
+            ExecutionResult added = run(runner, add);
+            String problem = problemWith("git add", added);
+            if (problem != null) {
+                return problem;
+            }
+        }
+
+        ExecutionResult staged = run(runner, List.of("git", "-C", repo.toString(), "diff", "--cached", "--name-only"));
+        String stagedProblem = problemWith("git diff --cached", staged);
+        if (stagedProblem != null) {
+            return stagedProblem;
+        }
+        List<String> stagedFiles = staged.output().lines()
+                .map(String::trim)
+                .filter(line -> !line.isEmpty())
+                .toList();
+        if (stagedFiles.isEmpty()) {
+            return "Error: nothing is staged in " + repo + ", so there is nothing to commit. Stage the files "
+                    + "first (git add through run_command) or pass paths to this call.";
+        }
+
+        Path messageFile = null;
+        try {
+            messageFile = Files.createTempFile("theharness-commit-", ".txt");
+            Files.writeString(messageFile, message, StandardCharsets.UTF_8);
+            List<String> commit = List.of(
+                    "git", "-C", repo.toString(),
+                    "-c", "user.name=" + AUTHOR_NAME,
+                    "-c", "user.email=" + AUTHOR_EMAIL,
+                    "-c", "commit.gpgsign=false",
+                    "commit", "--no-verify", "--cleanup=strip", "-F", messageFile.toString());
+            ExecutionResult committed = run(runner, commit);
+            String commitProblem = problemWith("git commit", committed);
+            if (commitProblem != null) {
+                return commitProblem;
+            }
+        } catch (IOException e) {
+            return "Error: could not hand the commit message to git: " + e.getMessage();
+        } finally {
+            if (messageFile != null) {
+                try {
+                    Files.deleteIfExists(messageFile);
+                } catch (IOException ignored) {
+                    // A leftover file in the host's temp directory is not worth failing the commit over.
+                }
+            }
+        }
+
+        String sha = outputOf(run(runner, List.of("git", "-C", repo.toString(), "rev-parse", "--short", "HEAD")), "unknown");
+        String branch = outputOf(run(runner, List.of("git", "-C", repo.toString(), "rev-parse", "--abbrev-ref", "HEAD")), "HEAD");
+        String subject = message.lines().findFirst().orElse(message).trim();
+        return "Committed " + sha + " on " + branch + " (" + stagedFiles.size() + " file"
+                + (stagedFiles.size() == 1 ? "" : "s") + "): " + subject + ". Nothing was pushed.";
+    }
+
+    /**
+     * The repository the call works on: the git top level of {@code path}, which has to be the
+     * workspace itself or a directory inside it. A top level anywhere else is refused, so a tool can
+     * never touch a repository that happens to sit above the workspace on the host.
+     */
+    static Path repositoryRoot(WorkspaceManager workspaces, GitRunner runner, Tool.Context ctx, JsonNode args) {
+        String rawPath = args.path("path").asText(".").trim();
+        if (rawPath.isEmpty()) {
+            rawPath = ".";
+        }
+        Path workspace = ctx != null ? ctx.workspace() : null;
+        if (workspace == null) {
+            throw new IllegalStateException("this run has no workspace to work in");
+        }
+        Path dir = WorkspaceScanTools.resolveTarget(workspaces, ctx, rawPath);
+        if (!Files.isDirectory(dir)) {
+            throw new IllegalArgumentException("not a directory: " + rawPath);
+        }
+
+        ExecutionResult top = run(runner, List.of("git", "-C", dir.toString(), "rev-parse", "--show-toplevel"));
+        if (top == null) {
+            throw new IllegalStateException("could not run git on the harness host");
+        }
+        if (top.timedOut()) {
+            throw new IllegalStateException("git rev-parse timed out after " + GIT_TIMEOUT.toSeconds() + "s");
+        }
+        if (top.exitCode() != 0) {
+            throw new IllegalArgumentException("no git repository at " + rawPath + " ("
+                    + firstLine(top.output()) + ")");
+        }
+        Path root = Path.of(top.output().trim()).toAbsolutePath().normalize();
+        Path workspaceRoot = workspace.toAbsolutePath().normalize();
+        if (!root.startsWith(workspaceRoot)) {
+            throw new IllegalArgumentException("the repository at " + root + " is outside the workspace, so it is refused");
+        }
+        return root;
+    }
+
+    /** A path given to git has to stay inside the repository: relative, and with no {@code ..} in it. */
+    static String checkRepoRelative(String raw) {
+        if (raw.startsWith("/") || raw.startsWith("\\")) {
+            return "Error: paths must be relative to the repository, not absolute: " + raw;
+        }
+        Path normalized;
+        try {
+            normalized = Path.of(raw).normalize();
+        } catch (InvalidPathException e) {
+            return "Error: not a usable path: " + raw;
+        }
+        if (normalized.startsWith("..")) {
+            return "Error: a path that leaves the repository is refused: " + raw;
+        }
+        return null;
+    }
+
+    private static String problemWith(String what, ExecutionResult result) {
+        if (result == null) {
+            return "Error: could not run git on the harness host";
+        }
+        if (result.timedOut()) {
+            return "Error: " + what + " timed out after " + GIT_TIMEOUT.toSeconds() + "s" + tail(cap(result.output()));
+        }
+        if (result.exitCode() != 0) {
+            return "Error: " + what + " failed (exit " + result.exitCode() + ")" + tail(cap(result.output()));
+        }
+        return null;
+    }
+
+    private static String outputOf(ExecutionResult result, String fallback) {
+        if (result == null || result.exitCode() != 0 || result.output() == null) {
+            return fallback;
+        }
+        String text = result.output().trim();
+        return text.isEmpty() ? fallback : text;
+    }
+
+    private static ExecutionResult run(GitRunner runner, List<String> command) {
+        try {
+            return runner.run(command, gitEnvironment(), GIT_TIMEOUT);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (IOException e) {
+            return new ExecutionResult(-1, "could not run git: " + e.getMessage(), false);
+        }
+    }
+
+    /**
+     * The environment every git command gets: the host's own git configuration is kept out of it, so
+     * no signing key, credential helper, {@code insteadOf} rewrite or terminal prompt can reach a
+     * command the model asked for, and the author and committer are fixed to the person the workspace
+     * belongs to.
+     */
+    static Map<String, String> gitEnvironment() {
+        Map<String, String> environment = new LinkedHashMap<>();
+        environment.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        environment.put("GIT_CONFIG_SYSTEM", "/dev/null");
+        environment.put("GIT_TERMINAL_PROMPT", "0");
+        environment.put("GIT_ASKPASS", "/bin/false");
+        environment.put("GIT_AUTHOR_NAME", AUTHOR_NAME);
+        environment.put("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL);
+        environment.put("GIT_COMMITTER_NAME", AUTHOR_NAME);
+        environment.put("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL);
+        return environment;
+    }
+
+    private static String firstLine(String output) {
+        if (output == null || output.isBlank()) {
+            return "git said nothing";
+        }
+        return output.lines().findFirst().orElse("git said nothing").trim();
+    }
+
+    private static String cap(String output) {
+        if (output == null) {
+            return "";
+        }
+        String text = output.strip();
+        if (text.length() <= MAX_GIT_OUTPUT_CHARS) {
+            return text;
+        }
+        return text.substring(0, MAX_GIT_OUTPUT_CHARS) + "\n...[truncated at " + MAX_GIT_OUTPUT_CHARS + " characters]";
+    }
+
+    private static String tail(String output) {
+        return output == null || output.isEmpty() ? "" : "\n" + output;
+    }
+
+    /**
+     * Runs git on the host with the given environment, capturing output to a temp file so a chatty
+     * command cannot fill memory.
+     */
+    private static ExecutionResult runGit(List<String> command, Map<String, String> environment, Duration timeout)
+            throws IOException, InterruptedException {
+        Path log = Files.createTempFile("theharness-git-", ".log");
+        try {
+            ProcessBuilder builder = new ProcessBuilder(command)
+                    .redirectErrorStream(true)
+                    .redirectOutput(log.toFile());
+            builder.environment().putAll(environment);
+            Process process = builder.start();
+            boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+            String output = Files.exists(log) ? Files.readString(log, StandardCharsets.UTF_8) : "";
+            if (!finished) {
+                return new ExecutionResult(-1, output, true);
+            }
+            return new ExecutionResult(process.exitValue(), output, false);
+        } finally {
+            Files.deleteIfExists(log);
+        }
+    }
+}

@@ -28,6 +28,7 @@ import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.agent.app.tools.WorkspaceFileTools;
+import com.agent.app.tools.WorkspaceGitTools;
 import com.agent.app.tools.WorkspaceScanTools;
 import com.agent.app.workspace.WorkspaceManager;
 
@@ -75,6 +76,7 @@ public class App {
         ));
         WorkspaceFileTools.registerAll(tools, workspaces);
         WorkspaceScanTools.registerAll(tools, workspaces);
+        WorkspaceGitTools.registerAll(tools, workspaces);
         for (Tool hostTool : HostFetchTools.createAll(workspaces)) {
             tools.register(hostTool);
         }
