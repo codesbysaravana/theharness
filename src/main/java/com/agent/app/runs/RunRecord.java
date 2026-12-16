@@ -20,7 +20,13 @@ public class RunRecord {
             String output
     ) {}
 
+    /**
+     * One line of a run's timeline. {@code ts} is epoch millis from the harness clock at the moment the
+     * event was made, so a run record on its own can say when each step happened. The event ids only
+     * ever carried {@link System#nanoTime()}, which is not a wall clock.
+     */
     public record TraceEvent(
+            long ts,
             String id,
             String kind,
             int depth,
@@ -33,7 +39,29 @@ public class RunRecord {
             Double costUsd,
             ToolCallStatus status,
             String error
-    ) {}
+    ) {
+        /** For a caller that does not hold a clock: the event happened now. */
+        public TraceEvent(
+                String id,
+                String kind,
+                int depth,
+                String label,
+                String meta,
+                List<List<String>> detail,
+                Long latencyMs,
+                Integer tokensIn,
+                Integer tokensOut,
+                Double costUsd,
+                ToolCallStatus status,
+                String error
+        ) {
+            this(
+                    System.currentTimeMillis(),
+                    id, kind, depth, label, meta, detail,
+                    latencyMs, tokensIn, tokensOut, costUsd, status, error
+            );
+        }
+    }
 
     public String runId;
     public String userId;

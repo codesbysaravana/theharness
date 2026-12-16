@@ -1016,6 +1016,75 @@ class LLMServiceTest {
         assertEquals(RunStatus.FAILED, store.load("run-wall").orElseThrow().status);
     }
 
+    @Test
+    void stampsEveryTraceEventWithTheClockTimeItHappened(@TempDir Path tempDir) throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        Clock mutableClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneId.of("UTC"); }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(now.get()); }
+            @Override public long millis() { return now.get(); }
+        };
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("shell", "Pretends to run a command", null, (ctx, args) -> {
+            now.addAndGet(250L);
+            return "exit_code: 0";
+        }));
+
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                store,
+                new RunEventBus(),
+                new WorkspaceManager(tempDir.resolve("workspaces")),
+                null,
+                2,
+                12,
+                Duration.ofMinutes(5),
+                mutableClock,
+                ms -> {},
+                () -> 0.5
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                now.addAndGet(100L);
+                return calls.incrementAndGet() == 1
+                        ? mapper.readTree("""
+                                {
+                                  "id": "resp_1",
+                                  "output": [
+                                    { "type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}" }
+                                  ]
+                                }
+                                """)
+                        : mapper.readTree("""
+                                {
+                                  "id": "resp_2",
+                                  "output": [
+                                    { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                                  ]
+                                }
+                                """);
+            }
+        };
+
+        service.start("run-timeline", "go");
+
+        RunRecord record = store.load("run-timeline").orElseThrow();
+        assertTrue(!record.events.isEmpty(), "a finished run keeps its trace");
+        long previous = 0L;
+        for (RunRecord.TraceEvent event : record.events) {
+            assertTrue(event.ts() >= 1_000L, "event " + event.id() + " has no clock time");
+            assertTrue(event.ts() >= previous, "event " + event.id() + " is stamped before the one above it");
+            previous = event.ts();
+        }
+        assertEquals(1_000L, record.events.get(0).ts(), "the first step is stamped when the run starts");
+    }
+
     private record StubResponseSpec(int statusCode, String body, Map<String, List<String>> headers) {}
 
     private static final class StubHttpClient extends HttpClient {

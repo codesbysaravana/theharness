@@ -488,6 +488,7 @@ public class OpenaiHandler implements RouteHandler {
                 for (TraceEvent ev : run.events) {
                     ObjectNode evNode = eventsNode.addObject();
                     evNode.put("id", ev.id());
+                    evNode.put("ts", ev.ts());
                     evNode.put("kind", ev.kind());
                     evNode.put("depth", ev.depth());
                     evNode.put("label", ev.label());
