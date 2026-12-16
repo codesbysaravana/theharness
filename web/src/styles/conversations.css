@@ -133,7 +133,9 @@
   display: flex;
   flex-direction: column;
   gap: 0;
-  padding: var(--s-3) var(--s-5) var(--s-5);
+  /* The composer floats over the bottom of the thread; the padding is the space it floats over,
+     so the last answer is never the thing underneath it. */
+  padding: var(--s-3) var(--s-5) 104px;
 }
 
 .turn {
