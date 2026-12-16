@@ -29,7 +29,9 @@ public class DispatcherHandler extends SimpleChannelInboundHandler<FullHttpReque
         Router.Match match = router.match(req.method(), path);
 
         if (match == null) {
-            sendError(ctx, HttpResponseStatus.NOT_FOUND, "Route not found: " + req.method() + " " + path,
+            // The path the caller asked for is not echoed back: an error body is not the place
+            // to reflect whatever was in the URL.
+            sendError(ctx, HttpResponseStatus.NOT_FOUND, "Route not found",
                     HttpUtil.isKeepAlive(req));
             return;
         }
