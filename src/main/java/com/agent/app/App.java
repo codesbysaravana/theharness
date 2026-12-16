@@ -151,8 +151,11 @@ public class App {
 
     /**
      * A harness that dies mid-run leaves stale in-progress records and containers behind. At startup,
-     * mark any in-progress/running run whose heartbeat is stale as INTERRUPTED and only preserve
-     * containers for runs with a fresh heartbeat.
+     * mark any in-progress/running run whose heartbeat is stale as INTERRUPTED, and remove every
+     * sandbox container the earlier process left. Nothing is running in this process yet, so no
+     * container can be in use, and one kept for a run that is never resumed would sit outside the
+     * MAX_SANDBOX_CONTAINERS count for good. A run that is resumed gets a new container on the same
+     * workspace; only files it wrote outside /workspace are lost.
      */
     private static void reapOrphanedSandboxes(RunStore runStore, SandboxExecutor sandboxExecutor) {
         reapOrphanedSandboxes(
@@ -169,7 +172,6 @@ public class App {
             long staleTimeoutMs,
             java.util.function.ToIntFunction<Set<String>> orphanSweeper
     ) {
-        Set<String> liveRunIds = new HashSet<>();
         for (RunRecord record : runStore.listAll()) {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
                 long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
@@ -180,12 +182,10 @@ public class App {
                         record.error = "Run interrupted after stale heartbeat";
                     }
                     runStore.save(record);
-                } else {
-                    liveRunIds.add(record.runId);
                 }
             }
         }
-        int reaped = orphanSweeper.applyAsInt(liveRunIds);
+        int reaped = orphanSweeper.applyAsInt(Set.of());
         if (reaped > 0) {
             System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
         }

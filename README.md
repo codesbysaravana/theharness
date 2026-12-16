@@ -214,7 +214,7 @@ docker build -t theharness-sandbox:latest sandbox/
 
 **Adoption, not duplication.** The container has a deterministic name, `theharness-<runId>`, and carries `app=theharness` and `run_id=<runId>` labels. When the harness comes back with no container id in the run record, it looks the name up and adopts the container that is already running instead of starting a second one. Two sandboxes for one run would mean two filesystems and one of them leaking.
 
-**Reaping.** A container is removed when its run reaches `COMPLETED` or `FAILED`, and any container labelled `app=theharness` whose run is no longer in progress is swept at startup. A container whose run is still unfinished is left alone, because the resumed run is going to adopt it.
+**Reaping.** A container is removed when its run reaches `COMPLETED` or `FAILED`, and any container labelled `app=theharness` whose run is no longer in progress is swept at startup. At startup every labelled container is removed, including those of runs that were still unfinished: nothing is running in the new process, and a container kept for a run nobody resumes would sit outside the `MAX_SANDBOX_CONTAINERS` count indefinitely. A resumed run gets a new container on the same workspace, so files it wrote outside `/workspace` are gone. Adoption by name still applies within one process (a container that survived while the run was cached).
 
 **What the sandbox is not.** It is not a security boundary against a malicious image or a kernel bug. There is no seccomp profile, no read-only root filesystem, and the Docker socket is deliberately not mounted anywhere inside it. Treat it as a place to run code you asked for, not as a jail for code you did not.
 
