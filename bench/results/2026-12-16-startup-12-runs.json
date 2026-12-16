@@ -1,0 +1,116 @@
+{
+  "mode": "startup",
+  "runs_requested": 12,
+  "runs_measured": 12,
+  "failures": [],
+  "rows": [
+    {
+      "run_id": "d758d876-4a0f-4a22-9da5-06202034884f",
+      "startup_ms": 2629,
+      "time_to_first_tool_call_ms": 2369,
+      "sandbox_only_ms": 260,
+      "total_ms": 4707
+    },
+    {
+      "run_id": "fd1a4316-93e6-4798-89dd-e9a3b51a756a",
+      "startup_ms": 2193,
+      "time_to_first_tool_call_ms": 1917,
+      "sandbox_only_ms": 276,
+      "total_ms": 4134
+    },
+    {
+      "run_id": "ad669dfc-01fe-4ad8-b562-523129f08a72",
+      "startup_ms": 2319,
+      "time_to_first_tool_call_ms": 2018,
+      "sandbox_only_ms": 301,
+      "total_ms": 4397
+    },
+    {
+      "run_id": "2080ee7f-449e-48a5-8f90-770cd0a997f5",
+      "startup_ms": 30375,
+      "time_to_first_tool_call_ms": 30118,
+      "sandbox_only_ms": 257,
+      "total_ms": 35343
+    },
+    {
+      "run_id": "d2ce7c3f-26c6-40d8-b770-62933926f310",
+      "startup_ms": 2328,
+      "time_to_first_tool_call_ms": 2076,
+      "sandbox_only_ms": 252,
+      "total_ms": 4380
+    },
+    {
+      "run_id": "49066460-234d-4a49-b465-d6b9f3bfd14e",
+      "startup_ms": 2231,
+      "time_to_first_tool_call_ms": 1975,
+      "sandbox_only_ms": 256,
+      "total_ms": 4223
+    },
+    {
+      "run_id": "00856210-30e8-4306-9656-2199222a4e01",
+      "startup_ms": 2200,
+      "time_to_first_tool_call_ms": 1930,
+      "sandbox_only_ms": 270,
+      "total_ms": 4140
+    },
+    {
+      "run_id": "cd59d329-9a4b-456f-91e7-d0eb84d275df",
+      "startup_ms": 2256,
+      "time_to_first_tool_call_ms": 2002,
+      "sandbox_only_ms": 254,
+      "total_ms": 4495
+    },
+    {
+      "run_id": "99f778a0-c008-4360-a848-9cb14b279fc7",
+      "startup_ms": 2403,
+      "time_to_first_tool_call_ms": 2143,
+      "sandbox_only_ms": 260,
+      "total_ms": 4519
+    },
+    {
+      "run_id": "5d971223-29fc-44c5-8836-c96c1b010f72",
+      "startup_ms": 2298,
+      "time_to_first_tool_call_ms": 2037,
+      "sandbox_only_ms": 261,
+      "total_ms": 4257
+    },
+    {
+      "run_id": "14ca1f9b-ef32-451c-856e-a634819fd906",
+      "startup_ms": 2200,
+      "time_to_first_tool_call_ms": 1956,
+      "sandbox_only_ms": 244,
+      "total_ms": 4296
+    },
+    {
+      "run_id": "92b67df6-f40f-4c60-ab21-61476e033a5c",
+      "startup_ms": 2185,
+      "time_to_first_tool_call_ms": 1934,
+      "sandbox_only_ms": 251,
+      "total_ms": 4216
+    }
+  ],
+  "startup_ms": {
+    "median": 2277.0,
+    "p95": 30375,
+    "worst": 30375,
+    "best": 2185
+  },
+  "sandbox_only_ms": {
+    "median": 258.5,
+    "p95": 301,
+    "worst": 301,
+    "best": 244
+  },
+  "time_to_first_tool_call_ms": {
+    "median": 2010.0,
+    "p95": 30118,
+    "worst": 30118,
+    "best": 1917
+  },
+  "total_ms": {
+    "median": 4338.0,
+    "p95": 35343,
+    "worst": 35343,
+    "best": 4134
+  }
+}
