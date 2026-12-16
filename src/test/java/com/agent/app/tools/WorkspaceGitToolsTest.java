@@ -1,6 +1,7 @@
 package com.agent.app.tools;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -217,6 +218,157 @@ class WorkspaceGitToolsTest {
         assertTrue(out.startsWith("Error: git commit failed (exit 1)"), out);
         assertTrue(out.contains("empty ident name not allowed"), out);
         assertTrue(tool.isFailure(out), "the run record shows this as a failed tool call");
+    }
+
+
+    @Test
+    void diffsTrackedAndUntrackedChangesTogether() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-diff");
+        git(ws, "init", "-q", "-b", "main");
+        Files.writeString(ws.resolve("a.txt"), "one\n");
+        git(ws, "add", "a.txt");
+        git(ws, "commit", "-q", "-m", "first");
+        Files.writeString(ws.resolve("a.txt"), "two\n");
+        Files.writeString(ws.resolve("new.txt"), "fresh\n");
+
+        String out = diffTool(workspaces).handler().apply(new Tool.Context("run-diff", ws), mapper.createObjectNode());
+
+        assertTrue(out.contains("--- a/a.txt"), out);
+        assertTrue(out.contains("+++ b/a.txt"), out);
+        assertTrue(out.contains("-one"), out);
+        assertTrue(out.contains("+two"), out);
+        assertTrue(out.contains("diff --git a/new.txt b/new.txt"), out);
+        assertTrue(out.contains("new file mode 100644"), out);
+        assertTrue(out.contains("+fresh"), out);
+    }
+
+    @Test
+    void saysSoWhenNothingChanged() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-clean");
+        git(ws, "init", "-q", "-b", "main");
+        Files.writeString(ws.resolve("a.txt"), "one\n");
+        git(ws, "add", "a.txt");
+        git(ws, "commit", "-q", "-m", "first");
+
+        String out = diffTool(workspaces).handler().apply(new Tool.Context("run-clean", ws), mapper.createObjectNode());
+
+        assertEquals("No changes: the workspace repository matches HEAD (nothing modified, staged or untracked).", out);
+    }
+
+    @Test
+    void scopesToTheDirectoryItIsGiven() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-scope");
+        git(ws, "init", "-q", "-b", "main");
+        Files.createDirectories(ws.resolve("sub"));
+        Files.createDirectories(ws.resolve("other"));
+        Files.writeString(ws.resolve("sub/a.txt"), "one\n");
+        Files.writeString(ws.resolve("other/b.txt"), "one\n");
+        git(ws, "add", "sub/a.txt", "other/b.txt");
+        git(ws, "commit", "-q", "-m", "both");
+        Files.writeString(ws.resolve("sub/a.txt"), "two\n");
+        Files.writeString(ws.resolve("other/b.txt"), "two\n");
+        Files.writeString(ws.resolve("sub/new.txt"), "fresh\n");
+
+        String out = diffTool(workspaces).handler().apply(
+                new Tool.Context("run-scope", ws), mapper.createObjectNode().put("path", "sub"));
+
+        assertTrue(out.contains("sub/a.txt"), out);
+        assertTrue(out.contains("sub/new.txt"), out);
+        assertTrue(out.contains("+fresh"), out);
+        assertFalse(out.contains("other/b.txt"), "a path outside the one asked for is not reported: " + out);
+    }
+
+    @Test
+    void aRepositoryWithNoCommitsReportsEveryFileAsNew() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-unborn");
+        git(ws, "init", "-q", "-b", "main");
+        Files.writeString(ws.resolve("loose.txt"), "not added\n");
+        Files.writeString(ws.resolve("staged.txt"), "added\n");
+        git(ws, "add", "staged.txt");
+
+        String out = diffTool(workspaces).handler().apply(new Tool.Context("run-unborn", ws), mapper.createObjectNode());
+
+        assertTrue(out.contains("diff --git a/loose.txt b/loose.txt"), out);
+        assertTrue(out.contains("diff --git a/staged.txt b/staged.txt"), out);
+        assertTrue(out.contains("+not added"), out);
+        assertTrue(out.contains("+added"), out);
+    }
+
+    @Test
+    void anUntrackedBinaryFileIsMarkedAndNotDumped() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-bin");
+        git(ws, "init", "-q", "-b", "main");
+        Files.writeString(ws.resolve("a.txt"), "one\n");
+        git(ws, "add", "a.txt");
+        git(ws, "commit", "-q", "-m", "first");
+        Files.write(ws.resolve("blob.bin"), new byte[]{1, 2, 3, 0, 4, 5});
+
+        String out = diffTool(workspaces).handler().apply(new Tool.Context("run-bin", ws), mapper.createObjectNode());
+
+        assertTrue(out.contains("Binary files /dev/null and b/blob.bin differ"), out);
+    }
+
+    @Test
+    void refusesAPathOutsideTheWorkspaceAndAPlainDirectory() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-diffsafe");
+        git(ws, "init", "-q", "-b", "main");
+        Tool tool = diffTool(workspaces);
+        Tool.Context ctx = new Tool.Context("run-diffsafe", ws);
+
+        String escape = tool.handler().apply(ctx, mapper.createObjectNode().put("path", "../outside"));
+        assertTrue(escape.startsWith("Error:"), escape);
+        assertTrue(escape.contains("escapes workspace"), escape);
+
+        Path plain = tempDir.resolve("plain-diff");
+        Files.createDirectories(plain);
+        String noRepo = tool.handler().apply(new Tool.Context("run-diffsafe", plain), mapper.createObjectNode());
+        assertTrue(noRepo.startsWith("Error: no git repository at ."), noRepo);
+    }
+
+    @Test
+    void capsALongDiffAndSaysItWasCut() throws Exception {
+        String huge = "+x\n".repeat(WorkspaceGitTools.MAX_DIFF_CHARS);
+        WorkspaceGitTools.GitRunner runner = (command, environment, timeout) -> {
+            String joined = String.join(" ", command);
+            if (joined.contains("--show-toplevel")) {
+                return new ExecutionResult(0, tempDir.resolve("repo") + "\n", false);
+            }
+            if (joined.contains("--verify")) {
+                return new ExecutionResult(0, "abc123\n", false);
+            }
+            if (joined.contains("diff")) {
+                return new ExecutionResult(0, huge, false);
+            }
+            return new ExecutionResult(0, "", false);
+        };
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir);
+        Path workspace = tempDir.resolve("repo");
+        Files.createDirectories(workspace);
+        Tool tool = WorkspaceGitTools.createAll(workspaces, runner).get(1);
+
+        String out = tool.handler().apply(new Tool.Context("run-huge", workspace), mapper.createObjectNode());
+
+        assertEquals(WorkspaceGitTools.MAX_DIFF_CHARS, out.indexOf("\n...[truncated at " + WorkspaceGitTools.MAX_DIFF_CHARS),
+                "the diff is cut exactly at the cap");
+        assertTrue(out.endsWith("pass path to get_diff to report on one directory]"), out.substring(out.length() - 90));
+    }
+
+    private Tool diffTool(WorkspaceManager workspaces) {
+        ToolRegistry registry = new ToolRegistry();
+        WorkspaceGitTools.registerAll(registry, workspaces);
+        return registry.get(WorkspaceGitTools.DIFF_TOOL);
     }
 
     private Tool commitTool(WorkspaceManager workspaces) {

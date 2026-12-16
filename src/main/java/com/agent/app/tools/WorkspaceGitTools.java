@@ -7,9 +7,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -40,6 +42,8 @@ public final class WorkspaceGitTools {
 
     static final Duration GIT_TIMEOUT = Duration.ofSeconds(60);
     static final int MAX_GIT_OUTPUT_CHARS = 8_000;
+    static final int MAX_DIFF_CHARS = 60_000;
+    static final long MAX_UNTRACKED_FILE_BYTES = 200_000L;
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -60,7 +64,8 @@ public final class WorkspaceGitTools {
         Objects.requireNonNull(workspaces, "workspaces must not be null");
         Objects.requireNonNull(runner, "runner must not be null");
         return List.of(
-                commitTool(workspaces, runner)
+                commitTool(workspaces, runner),
+                diffTool(workspaces, runner)
         );
     }
 
@@ -185,6 +190,154 @@ public final class WorkspaceGitTools {
         String subject = message.lines().findFirst().orElse(message).trim();
         return "Committed " + sha + " on " + branch + " (" + stagedFiles.size() + " file"
                 + (stagedFiles.size() == 1 ? "" : "s") + "): " + subject + ". Nothing was pushed.";
+    }
+
+    private static Tool diffTool(WorkspaceManager workspaces, GitRunner runner) {
+        ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("path")
+                .put("type", "string")
+                .put("description", "A directory inside the workspace to report on. Defaults to the workspace root.");
+        schema.putArray("required");
+        schema.put("additionalProperties", false);
+
+        return new Tool(
+                DIFF_TOOL,
+                "Returns the unified diff of everything in the workspace's git repository that differs from HEAD, "
+                        + "including files git does not track yet, so a run can show what it actually did. Read it "
+                        + "before git_commit: a commit moves HEAD and the diff goes empty. Cut at "
+                        + MAX_DIFF_CHARS + " characters with a marker when it is longer.",
+                schema,
+                (ctx, args) -> handleDiff(workspaces, runner, ctx, args)
+        );
+    }
+
+    static String handleDiff(WorkspaceManager workspaces, GitRunner runner, Tool.Context ctx, JsonNode args) {
+        Path repo;
+        Path start;
+        try {
+            repo = repositoryRoot(workspaces, runner, ctx, args);
+            String rawPath = args.path("path").asText(".").trim();
+            start = WorkspaceScanTools.resolveTarget(workspaces, ctx, rawPath.isEmpty() ? "." : rawPath);
+        } catch (RuntimeException e) {
+            return "Error: " + e.getMessage();
+        }
+        String scope = start.equals(repo)
+                ? null
+                : repo.relativize(start).toString().replace('\\', '/');
+
+        ExecutionResult head = run(runner, List.of("git", "-C", repo.toString(), "rev-parse", "--verify", "--quiet", "HEAD"));
+        boolean hasCommit = head != null && !head.timedOut() && head.exitCode() == 0;
+
+        StringBuilder diff = new StringBuilder();
+        if (hasCommit) {
+            List<String> command = new ArrayList<>(List.of(
+                    "git", "-C", repo.toString(), "-c", "core.quotepath=false",
+                    "diff", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD"));
+            if (scope != null) {
+                command.add("--");
+                command.add(scope);
+            }
+            ExecutionResult tracked = run(runner, command);
+            String problem = problemWith("git diff", tracked);
+            if (problem != null) {
+                return problem;
+            }
+            if (!tracked.output().isBlank()) {
+                diff.append(tracked.output().stripTrailing()).append('\n');
+            }
+        }
+
+        // Files git does not track yet. In a repository with no commit at all, the index is the only
+        // baseline there is, so the staged files are new files too.
+        List<String> command = new ArrayList<>(List.of("git", "-C", repo.toString(), "ls-files", "-z"));
+        if (hasCommit) {
+            command.add("--others");
+        } else {
+            command.add("--cached");
+            command.add("--others");
+        }
+        command.add("--exclude-standard");
+        if (scope != null) {
+            command.add("--");
+            command.add(scope);
+        }
+        ExecutionResult listed = run(runner, command);
+        String listProblem = problemWith("git ls-files", listed);
+        if (listProblem != null) {
+            return listProblem;
+        }
+
+        List<String> skipped = new ArrayList<>();
+        for (String relative : listed.output().split("\0")) {
+            String path = relative.trim();
+            if (path.isEmpty()) {
+                continue;
+            }
+            Path file = repo.resolve(path);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            try {
+                if (Files.size(file) > MAX_UNTRACKED_FILE_BYTES) {
+                    skipped.add(path);
+                    continue;
+                }
+                diff.append(newFileDiff(path, file));
+            } catch (IOException e) {
+                skipped.add(path);
+            }
+        }
+
+        if (diff.length() == 0) {
+            return "No changes: " + (scope == null ? "the workspace repository" : scope)
+                    + " matches HEAD (nothing modified, staged or untracked).";
+        }
+        String text = diff.toString();
+        if (text.length() > MAX_DIFF_CHARS) {
+            return text.substring(0, MAX_DIFF_CHARS) + "\n...[truncated at " + MAX_DIFF_CHARS
+                    + " characters; pass path to get_diff to report on one directory]";
+        }
+        if (!skipped.isEmpty()) {
+            return text + "...[skipped " + skipped.size() + " file(s) over " + MAX_UNTRACKED_FILE_BYTES
+                    + " bytes: " + String.join(", ", skipped) + "]";
+        }
+        return text.stripTrailing();
+    }
+
+    /**
+     * One untracked file as a unified diff against nothing, in the shape git writes it, so a reader can
+     * paste the whole result into {@code git apply} if it wants to.
+     */
+    static String newFileDiff(String relative, Path file) throws IOException {
+        StringBuilder out = new StringBuilder();
+        out.append("diff --git a/").append(relative).append(" b/").append(relative).append('\n');
+        out.append("new file mode 100644\n");
+        if (WorkspaceFileTools.looksBinary(file)) {
+            out.append("Binary files /dev/null and b/").append(relative).append(" differ\n");
+            return out.toString();
+        }
+        String text;
+        try {
+            text = Files.readString(file, StandardCharsets.UTF_8);
+        } catch (CharacterCodingException notText) {
+            out.append("Binary files /dev/null and b/").append(relative).append(" differ\n");
+            return out.toString();
+        }
+        List<String> lines = text.lines().toList();
+        out.append("--- /dev/null\n");
+        out.append("+++ b/").append(relative).append('\n');
+        if (!lines.isEmpty()) {
+            out.append("@@ -0,0 +1,").append(lines.size()).append(" @@\n");
+            for (String line : lines) {
+                out.append('+').append(line).append('\n');
+            }
+            if (!text.endsWith("\n")) {
+                out.append("\\ No newline at end of file\n");
+            }
+        }
+        return out.toString();
     }
 
     /**

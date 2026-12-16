@@ -193,6 +193,8 @@ docker build -t theharness-sandbox:latest sandbox/
 
 **Committing what a run did.** `git_commit` stages the paths it is handed, or takes whatever is already staged, and commits inside the repository the workspace holds. The author and committer are set on the command line to Saravana Priyan <c.saravanapriyan@gmail.com>, so a commit a run makes is never attributed to an agent, and the host's own git configuration is kept out of the command: no signing key, no credential helper, no hooks. It refuses when nothing is staged. It does not push, because a push needs credentials the harness does not hold.
 
+**Showing what a run did.** `get_diff` returns the unified diff of everything in the workspace repository that differs from HEAD, untracked files included as new-file diffs in the shape git writes, cut at 60k characters with a marker when it is longer. It goes empty once a run commits, so it is read before `git_commit`, not after.
+
 **The workspace outlives the container.** `workspaces/conversations/<conversationId>` on the host is bind-mounted at `/workspace`. The directory is created before the container starts and reused by every run in that conversation, including across a harness restart. Everything outside `/workspace` dies with the container, which is stated in the tool description the model reads.
 
 **Adoption, not duplication.** The container has a deterministic name, `theharness-<runId>`, and carries `app=theharness` and `run_id=<runId>` labels. When the harness comes back with no container id in the run record, it looks the name up and adopts the container that is already running instead of starting a second one. Two sandboxes for one run would mean two filesystems and one of them leaking.
@@ -261,7 +263,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 
 ## Testing
 
-`mvn test`, 94 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 145 tests, JUnit 5, no network and no Docker needed:
 
 | Suite | What it covers |
 | :--- | :--- |
@@ -269,7 +271,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 | `DockerSandboxExecutorTest` | Container lifecycle against a fake docker binary: creation, reuse, eviction, cancel mid-command, and the orphan sweep |
 | `WorkspaceFileToolsTest` | `read_file`, `write_file` and `edit_file` inside the workspace, and their refusal to leave it |
 | `WorkspaceScanToolsTest` | `list_files` and `search_text`: what they list and match, what they skip, literal versus regex, case sensitivity, the depth, entry and result caps and their markers, glob filters, and their refusal to leave the workspace |
-| `WorkspaceGitToolsTest` | `git_commit`: the author and committer it forces, what it stages and what it leaves alone, its refusal when nothing is staged or when the repository sits outside the workspace, and that it never pushes |
+| `WorkspaceGitToolsTest` | `git_commit` and `get_diff`: the author and committer they force, what a commit stages and leaves alone, its refusal when nothing is staged or the repository sits outside the workspace, the diff of tracked and untracked files together, its scoping and its cap, and that neither pushes |
 | `LLMServiceTest` | Virtual-thread dispatch, tool-call chaining through `previous_response_id`, the `RUNNING`-call guard, a real `FileRunStore` across a simulated restart, and the sandbox being reaped when a run completes |
 | `LLMServiceConversationTest` | A second turn in a conversation running in the workspace the first turn built, the conversation id surviving a save, and starting in a conversation that does not exist writing no run |
 | `LLMServiceHistoryTest` | What the first call of a turn carries: earlier turns as text, never a tool result, nothing from a turn that failed, and the digest once the budget is passed |
@@ -281,7 +283,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 | `OpenaiHandlerTest` | Request validation, error mapping, and the SSE stream end to end over an embedded channel |
 | `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
 
-What the suite does not do: start a real container. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
+What the suite does not do: start a real container. The git tools are the exception to the fakes: they run real `git` in a temp directory, and skip themselves when git is not on the PATH. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
 
 ## Known issues
 
