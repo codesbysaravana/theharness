@@ -245,6 +245,44 @@ class SessionValidationTest {
         }
     }
 
+    @Test
+    void malformedAndWrongTypedBodiesAreBadRequestsWithoutServerDetail() {
+        AuthService neverReached = new AuthService(null, null, null, null);
+        String[] bodies = {"{\"email\":", "{\"email\":12345,\"password\":{}}"};
+        for (String body : bodies) {
+            FullHttpResponse res = dispatch(neverReached, HttpMethod.POST, "/login", null, body);
+            try {
+                assertEquals(HttpResponseStatus.BAD_REQUEST, res.status());
+                String text = res.content().toString(CharsetUtil.UTF_8);
+                assertFalse(text.contains("Exception"), text);
+                assertFalse(text.contains("java."), text);
+                assertFalse(text.contains("$."), text);
+            } finally {
+                res.release();
+            }
+        }
+    }
+
+    @Test
+    void unexpectedFailuresComeBackAsAPlainFiveHundred() {
+        AuthService exploding = new AuthService(null, null, null, null) {
+            @Override
+            public CompletableFuture<AuthResponse> login(LoginRequest req) {
+                throw new IllegalStateException("java.lang.NullPointerException at Parser.parse");
+            }
+        };
+        FullHttpResponse res = dispatch(exploding, HttpMethod.POST, "/login", null,
+                "{\"email\":\"a@b.com\",\"password\":\"pw\"}");
+        try {
+            assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, res.status());
+            String text = res.content().toString(CharsetUtil.UTF_8);
+            assertFalse(text.contains("NullPointerException"), text);
+            assertEquals("{\"error\": \"Internal server error\"}", text);
+        } finally {
+            res.release();
+        }
+    }
+
     private FullHttpResponse dispatchWithCookie(
             AuthService authService,
             HttpMethod method,

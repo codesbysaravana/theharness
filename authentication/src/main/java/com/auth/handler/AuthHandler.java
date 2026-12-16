@@ -68,7 +68,15 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
 
             } else if (path.equals("/signup") && method.equals(HttpMethod.POST)) {
                 String body = req.content().toString(CharsetUtil.UTF_8);
-                LoginRequest signupReq = JsonUtil.fromJson(body, LoginRequest.class);
+                LoginRequest signupReq;
+                try {
+                    signupReq = JsonUtil.fromJson(body, LoginRequest.class);
+                } catch (RuntimeException unreadable) {
+                    // The parser's own message names Java classes and offsets. The client gets
+                    // one line, the detail stays on the server.
+                    sendResponse(ctx, HttpResponseStatus.BAD_REQUEST, "{\"error\": \"Malformed request body\"}");
+                    return;
+                }
                 if (signupReq == null || signupReq.getEmail() == null || signupReq.getPassword() == null) {
                     sendResponse(ctx, HttpResponseStatus.BAD_REQUEST, "{\"error\": \"Email and password are required\"}");
                     return;
@@ -91,7 +99,13 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
 
             } else if (path.equals("/login") && method.equals(HttpMethod.POST)) {
                 String body = req.content().toString(CharsetUtil.UTF_8);
-                LoginRequest loginReq = JsonUtil.fromJson(body, LoginRequest.class);
+                LoginRequest loginReq;
+                try {
+                    loginReq = JsonUtil.fromJson(body, LoginRequest.class);
+                } catch (RuntimeException unreadable) {
+                    sendResponse(ctx, HttpResponseStatus.BAD_REQUEST, "{\"error\": \"Malformed request body\"}");
+                    return;
+                }
                 if (loginReq == null || loginReq.getEmail() == null || loginReq.getPassword() == null) {
                     sendResponse(ctx, HttpResponseStatus.BAD_REQUEST, "{\"error\": \"Email and password are required\"}");
                     return;
@@ -208,9 +222,11 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
         } else if (cause instanceof SQLException) {
             sendResponse(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, "{\"error\": \"Database error occurred\"}");
         } else {
+            // Anything unexpected is logged here and answered with nothing but a 500. Putting
+            // the exception class or the parser message in the response tells an attacker how
+            // the server is built and where it broke.
             cause.printStackTrace();
-            String msg = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
-            sendResponse(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, "{\"error\": \"" + msg.replace("\"", "'").replace("\n", " ") + "\"}");
+            sendResponse(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, "{\"error\": \"Internal server error\"}");
         }
     }
 
