@@ -1,0 +1,107 @@
+{
+  "mode": "curve",
+  "duration_s_per_level": 45,
+  "prompt": "mixed",
+  "levels": [
+    {
+      "concurrency": 4,
+      "elapsed_s": 49.2,
+      "completed": 28,
+      "http_codes": {
+        "200": 28
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 34.2,
+      "latency_ms": {
+        "p50": 6633,
+        "p95": 12872,
+        "max": 12922
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 66.9,
+        "load1": 4.15,
+        "min_mem_avail_mb": 6278,
+        "containers": 6,
+        "jvm_threads": 46,
+        "jvm_rss_mb": 152
+      }
+    },
+    {
+      "concurrency": 8,
+      "elapsed_s": 58.6,
+      "completed": 39,
+      "http_codes": {
+        "200": 39
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 39.9,
+      "latency_ms": {
+        "p50": 9853,
+        "p95": 18197,
+        "max": 18280
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 82.4,
+        "load1": 5.09,
+        "min_mem_avail_mb": 6228,
+        "containers": 6,
+        "jvm_threads": 50,
+        "jvm_rss_mb": 160
+      }
+    },
+    {
+      "concurrency": 16,
+      "elapsed_s": 64.8,
+      "completed": 51,
+      "http_codes": {
+        "200": 51
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 47.3,
+      "latency_ms": {
+        "p50": 14204,
+        "p95": 42285,
+        "max": 61757
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 80.4,
+        "load1": 4.01,
+        "min_mem_avail_mb": 6199,
+        "containers": 6,
+        "jvm_threads": 52,
+        "jvm_rss_mb": 164
+      }
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 78.7,
+      "completed": 68,
+      "http_codes": {
+        "200": 68
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 51.8,
+      "latency_ms": {
+        "p50": 29889,
+        "p95": 64591,
+        "max": 65679
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 86.7,
+        "load1": 4.88,
+        "min_mem_avail_mb": 6218,
+        "containers": 6,
+        "jvm_threads": 57,
+        "jvm_rss_mb": 168
+      }
+    }
+  ]
+}
