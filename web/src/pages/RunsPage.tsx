@@ -4,7 +4,7 @@ import OverviewBand from '../components/OverviewBand';
 import SplitWords from '../components/SplitWords';
 import StatusMark from '../components/reactbits/StatusMark';
 import { useAuth } from '../lib/auth';
-import { listRuns, startRun, type RunSummary } from '../lib/harness';
+import { listRuns, startConversation, type RunSummary } from '../lib/harness';
 import { STATUS_LABEL, STATUS_MARK, fmtAgo, fmtDuration, fmtTokens, shortId } from '../lib/format';
 import { useDocumentTitle, useNow } from '../lib/hooks';
 
@@ -57,9 +57,11 @@ export default function RunsPage() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const result = await startRun(trimmed);
+      // A prompt from here opens a conversation and lands in it, so the next message has somewhere
+      // to go instead of starting from nothing again.
+      const { conversationId } = await startConversation(trimmed);
       setPrompt('');
-      navigate(`/runs/${result.runId}`);
+      navigate(`/conversations/${conversationId}`);
     } catch (cause) {
       setSubmitError(cause instanceof Error ? cause.message : 'Failed to start run.');
       setSubmitting(false);
@@ -128,7 +130,7 @@ export default function RunsPage() {
             className="new-run__input"
             value={prompt}
             onChange={(event) => setPrompt(event.target.value)}
-            placeholder="Ask the harness something. The trace starts the moment it accepts."
+            placeholder="Ask the harness something. It opens a conversation you can keep typing into."
             aria-label="New run prompt"
             disabled={submitting}
           />
