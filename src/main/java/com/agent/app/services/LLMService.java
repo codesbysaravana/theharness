@@ -103,6 +103,7 @@ public class LLMService {
 
             Prefer read_file, write_file and edit_file over shell commands when reading or editing files.
             Use list_files to find out what a repository holds before reading its files one at a time.
+            Use search_text to find where something is defined or used instead of reading every file.
             """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final int MAX_HTTP_RETRIES = 3;

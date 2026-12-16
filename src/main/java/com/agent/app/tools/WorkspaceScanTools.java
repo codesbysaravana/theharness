@@ -6,7 +6,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.FileVisitOption;
 import java.nio.file.FileVisitResult;
@@ -21,6 +23,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Read-only views of the run workspace that run on the harness host, so the model can find its way
@@ -40,6 +44,11 @@ public final class WorkspaceScanTools {
     static final int HARD_MAX_ENTRIES = 2_000;
     static final int DEFAULT_MAX_DEPTH = 8;
     static final int HARD_MAX_DEPTH = 32;
+    static final int DEFAULT_MAX_RESULTS = 100;
+    static final int HARD_MAX_RESULTS = 500;
+    static final int MAX_LINE_CHARS = 400;
+    static final int MAX_SEARCH_OUTPUT_CHARS = 60_000;
+    static final long MAX_SEARCH_FILE_BYTES = 2_000_000L;
 
     /**
      * Directories the walk never enters: version control, installed packages, and the build output
@@ -61,7 +70,8 @@ public final class WorkspaceScanTools {
     public static List<Tool> createAll(WorkspaceManager workspaces) {
         Objects.requireNonNull(workspaces, "workspaces must not be null");
         return List.of(
-                listFilesTool(workspaces)
+                listFilesTool(workspaces),
+                searchTextTool(workspaces)
         );
     }
 
@@ -102,6 +112,194 @@ public final class WorkspaceScanTools {
                 schema,
                 (ctx, args) -> handleList(workspaces, ctx, args)
         );
+    }
+
+    private static Tool searchTextTool(WorkspaceManager workspaces) {
+        ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("query")
+                .put("type", "string")
+                .put("description", "Text to look for. A literal substring unless regex is true.");
+        props.putObject("regex")
+                .put("type", "boolean")
+                .put("description", "false (default) treats query as a literal string; true treats it as a Java "
+                        + "regular expression.");
+        props.putObject("case_sensitive")
+                .put("type", "boolean")
+                .put("description", "true (default) matches case-sensitively; false ignores case.");
+        props.putObject("path")
+                .put("type", "string")
+                .put("description", "Directory to search, relative to /workspace. Defaults to the workspace root.");
+        props.putObject("glob")
+                .put("type", "string")
+                .put("description", "Optional filter on the files searched: a glob such as *.java or src/**/*.java, "
+                        + "or a bare suffix such as .py.");
+        props.putObject("max_results")
+                .put("type", "integer")
+                .put("description", "How many matching lines to return before stopping. Default "
+                        + DEFAULT_MAX_RESULTS + ", capped at " + HARD_MAX_RESULTS + ".");
+        schema.putArray("required").add("query");
+        schema.put("additionalProperties", false);
+
+        return new Tool(
+                SEARCH_TOOL,
+                "Searches file contents across the run workspace without starting a container and returns one "
+                        + "matching line per result as path:line: text. The query is a literal substring by default; "
+                        + "set regex=true to use a Java regular expression. Matching is case-sensitive unless "
+                        + "case_sensitive is false. Skips binary files, files over " + (MAX_SEARCH_FILE_BYTES / 1_000_000)
+                        + " MB, version control and build output (" + String.join(", ", sortedSkips()) + "), and "
+                        + "stops at max_results with a marker that says it did.",
+                schema,
+                (ctx, args) -> handleSearch(workspaces, ctx, args)
+        );
+    }
+
+    static String handleSearch(WorkspaceManager workspaces, Tool.Context ctx, JsonNode args) {
+        String query = args.path("query").asText("");
+        if (query.isEmpty()) {
+            return "Error: 'query' must not be empty";
+        }
+        boolean regex = args.path("regex").asBoolean(false);
+        boolean caseSensitive = !args.hasNonNull("case_sensitive") || args.path("case_sensitive").asBoolean(true);
+        Pattern pattern;
+        try {
+            pattern = Pattern.compile(
+                    regex ? query : Pattern.quote(query),
+                    caseSensitive ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        } catch (PatternSyntaxException e) {
+            return "Error: invalid regex: " + e.getDescription();
+        }
+
+        String rawPath = args.path("path").asText(".").trim();
+        if (rawPath.isEmpty()) {
+            rawPath = ".";
+        }
+        Path start;
+        try {
+            start = resolveTarget(workspaces, ctx, rawPath);
+        } catch (RuntimeException e) {
+            return "Error: " + e.getMessage();
+        }
+        if (!Files.exists(start)) {
+            return "Error: directory not found in the workspace: " + rawPath;
+        }
+        if (!Files.isDirectory(start)) {
+            return "Error: not a directory: " + rawPath;
+        }
+
+        String glob = args.path("glob").asText("").trim();
+        Predicate<String> filter;
+        try {
+            filter = compileGlob(glob);
+        } catch (RuntimeException e) {
+            return "Error: invalid glob '" + glob + "': " + e.getMessage();
+        }
+        int maxResults = intArg(args, "max_results", DEFAULT_MAX_RESULTS, 1, HARD_MAX_RESULTS);
+
+        List<String> matches = new ArrayList<>();
+        int[] unreadable = {0};
+        boolean[] truncated = {false};
+        int[] chars = {0};
+        try {
+            Files.walkFileTree(start, EnumSet.noneOf(FileVisitOption.class), HARD_MAX_DEPTH, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (!dir.equals(start) && SKIPPED_DIRECTORIES.contains(dir.getFileName().toString())) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    if (!attrs.isRegularFile()) {
+                        return FileVisitResult.CONTINUE;
+                    }
+                    String relative = relative(start, file);
+                    if (filter != null && !filter.test(relative)) {
+                        return FileVisitResult.CONTINUE;
+                    }
+                    if (attrs.size() > MAX_SEARCH_FILE_BYTES) {
+                        return FileVisitResult.CONTINUE;
+                    }
+                    try {
+                        if (WorkspaceFileTools.looksBinary(file)) {
+                            return FileVisitResult.CONTINUE;
+                        }
+                    } catch (IOException e) {
+                        unreadable[0]++;
+                        return FileVisitResult.CONTINUE;
+                    }
+                    try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                        String line;
+                        int lineNumber = 0;
+                        while ((line = reader.readLine()) != null) {
+                            lineNumber++;
+                            if (!pattern.matcher(line).find()) {
+                                continue;
+                            }
+                            String match = relative + ":" + lineNumber + ": " + clip(line);
+                            matches.add(match);
+                            chars[0] += match.length() + 1;
+                            if (matches.size() > maxResults || chars[0] > MAX_SEARCH_OUTPUT_CHARS) {
+                                truncated[0] = true;
+                                return FileVisitResult.TERMINATE;
+                            }
+                        }
+                    } catch (IOException e) {
+                        unreadable[0]++;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    unreadable[0]++;
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            return "Error: could not search " + rawPath + ": " + e.getMessage();
+        }
+
+        String where = filter == null ? rawPath : rawPath + " (glob '" + glob + "')";
+        if (matches.isEmpty()) {
+            String note = unreadable[0] == 0 ? "" : " (" + unreadable[0] + " file(s) could not be read)";
+            return "No matches for '" + query + "' under " + where + note;
+        }
+
+        StringBuilder out = new StringBuilder();
+        int written = 0;
+        for (String match : matches) {
+            if (written == maxResults) {
+                truncated[0] = true;
+                break;
+            }
+            out.append(match).append('\n');
+            written++;
+        }
+        if (truncated[0]) {
+            out.append("...[truncated at ").append(written)
+                    .append(" matches; narrow path or glob, or make the query more specific]");
+        }
+        return trimTrailingNewline(out);
+    }
+
+    /** One entry per line, with no newline after the last one, so the result reads as a list. */
+    static String trimTrailingNewline(StringBuilder out) {
+        if (out.length() > 0 && out.charAt(out.length() - 1) == '\n') {
+            out.setLength(out.length() - 1);
+        }
+        return out.toString();
+    }
+
+    /** Cuts one very long line so a single minified file cannot fill the whole result. */
+    static String clip(String line) {
+        if (line.length() <= MAX_LINE_CHARS) {
+            return line;
+        }
+        return line.substring(0, MAX_LINE_CHARS) + "...[line truncated]";
     }
 
     static String handleList(WorkspaceManager workspaces, Tool.Context ctx, JsonNode args) {
@@ -204,7 +402,7 @@ public final class WorkspaceScanTools {
             out.append("...[truncated at ").append(written)
                     .append(" entries; narrow path, glob or max_depth to see the rest]");
         }
-        return out.toString();
+        return trimTrailingNewline(out);
     }
 
     /** Resolves {@code rawPath} inside the run workspace, exactly like the file tools do. */

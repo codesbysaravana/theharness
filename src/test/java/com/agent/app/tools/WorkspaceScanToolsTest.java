@@ -170,6 +170,133 @@ class WorkspaceScanToolsTest {
         assertEquals(0, parameters.path("required").size(), "every argument has a default");
     }
 
+
+    @Test
+    void searchFindsALiteralAndReportsTheFileAndLine() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-search");
+        Files.createDirectories(ws.resolve("src"));
+        Files.writeString(ws.resolve("src/Main.java"), "class Main {\n    // TODO: wire the loop\n}\n");
+        Files.writeString(ws.resolve("README.md"), "# nothing to see\n");
+
+        String out = searchTool(workspaces).handler().apply(
+                new Tool.Context("run-search", ws), mapper.createObjectNode().put("query", "TODO"));
+
+        assertEquals("src/Main.java:2:     // TODO: wire the loop", out, "one line, path:line: text");
+    }
+
+    @Test
+    void searchIsLiteralUnlessRegexIsAskedFor() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-regex");
+        Files.writeString(ws.resolve("a.txt"), "value = 1\nvalue2 = 2\n");
+        Tool tool = searchTool(workspaces);
+        Tool.Context ctx = new Tool.Context("run-regex", ws);
+
+        String literal = tool.handler().apply(ctx, mapper.createObjectNode().put("query", "value.2"));
+        assertTrue(literal.startsWith("No matches for 'value.2'"), "a dot is a dot: " + literal);
+
+        String regex = tool.handler().apply(ctx,
+                mapper.createObjectNode().put("query", "value\\d? = 2").put("regex", true));
+        assertEquals("a.txt:2: value2 = 2", regex, regex);
+    }
+
+    @Test
+    void searchIsCaseSensitiveUnlessToldOtherwise() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-case");
+        Files.writeString(ws.resolve("a.txt"), "Todo here\n");
+        Tool tool = searchTool(workspaces);
+        Tool.Context ctx = new Tool.Context("run-case", ws);
+
+        assertTrue(tool.handler().apply(ctx, mapper.createObjectNode().put("query", "TODO"))
+                .startsWith("No matches"), "case-sensitive by default");
+
+        String insensitive = tool.handler().apply(ctx,
+                mapper.createObjectNode().put("query", "TODO").put("case_sensitive", false));
+        assertEquals("a.txt:1: Todo here", insensitive, insensitive);
+    }
+
+    @Test
+    void searchSkipsBinaryFilesBuildOutputAndHonoursAGlob() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-skip");
+        Files.writeString(ws.resolve("a.java"), "needle\n");
+        Files.writeString(ws.resolve("b.txt"), "needle\n");
+        Files.createDirectories(ws.resolve("node_modules/pkg"));
+        Files.writeString(ws.resolve("node_modules/pkg/index.js"), "needle\n");
+        Files.createDirectories(ws.resolve("target"));
+        Files.writeString(ws.resolve("target/out.txt"), "needle\n");
+        Files.write(ws.resolve("blob.bin"), new byte[]{'n', 'e', 'e', 'd', 'l', 'e', 0, 1});
+        Tool tool = searchTool(workspaces);
+        Tool.Context ctx = new Tool.Context("run-skip", ws);
+
+        String all = tool.handler().apply(ctx, mapper.createObjectNode().put("query", "needle"));
+        assertEquals(List.of("a.java:1: needle", "b.txt:1: needle"), all.lines().toList(), all);
+
+        String filtered = tool.handler().apply(ctx,
+                mapper.createObjectNode().put("query", "needle").put("glob", "*.java"));
+        assertEquals("a.java:1: needle", filtered);
+    }
+
+    @Test
+    void searchCapsTheResultsAndSaysItWasCut() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-capsearch");
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            body.append("needle ").append(i).append('\n');
+        }
+        Files.writeString(ws.resolve("many.txt"), body.toString());
+
+        String out = searchTool(workspaces).handler().apply(
+                new Tool.Context("run-capsearch", ws),
+                mapper.createObjectNode().put("query", "needle").put("max_results", 5));
+
+        List<String> lines = out.lines().toList();
+        assertEquals(6, lines.size(), out);
+        assertEquals("many.txt:5: needle 4", lines.get(4));
+        assertTrue(lines.get(5).startsWith("...[truncated at 5 matches"), out);
+    }
+
+    @Test
+    void searchRefusesAPathOutsideTheWorkspaceAndReportsABadRegex() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-searchsafe");
+        Files.writeString(ws.resolve("a.txt"), "text\n");
+        Tool tool = searchTool(workspaces);
+        Tool.Context ctx = new Tool.Context("run-searchsafe", ws);
+
+        String escape = tool.handler().apply(ctx,
+                mapper.createObjectNode().put("query", "text").put("path", "../outside"));
+        assertTrue(escape.startsWith("Error:"), escape);
+        assertTrue(escape.contains("escapes workspace"), escape);
+
+        String badRegex = tool.handler().apply(ctx,
+                mapper.createObjectNode().put("query", "a(").put("regex", true));
+        assertTrue(badRegex.startsWith("Error: invalid regex:"), badRegex);
+
+        String empty = tool.handler().apply(ctx, mapper.createObjectNode().put("query", ""));
+        assertTrue(empty.contains("'query' must not be empty"), empty);
+    }
+
+    @Test
+    void searchToolSaysPlainlyThatItIsLiteralByDefault() {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        ToolRegistry registry = new ToolRegistry();
+        WorkspaceScanTools.registerAll(registry, workspaces);
+
+        Tool tool = registry.get(WorkspaceScanTools.SEARCH_TOOL);
+        assertTrue(tool.description().contains("literal substring by default"), tool.description());
+        assertEquals("string", tool.parameters().path("properties").path("query").path("type").asText());
+    }
+
+    private Tool searchTool(WorkspaceManager workspaces) {
+        ToolRegistry registry = new ToolRegistry();
+        WorkspaceScanTools.registerAll(registry, workspaces);
+        return registry.get(WorkspaceScanTools.SEARCH_TOOL);
+    }
+
     private Tool listTool(WorkspaceManager workspaces) {
         ToolRegistry registry = new ToolRegistry();
         WorkspaceScanTools.registerAll(registry, workspaces);
