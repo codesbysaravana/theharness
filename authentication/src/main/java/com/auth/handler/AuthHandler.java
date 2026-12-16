@@ -12,6 +12,7 @@ import com.auth.dto.RefreshRequest;
 import com.auth.dto.SessionValidationResponse;
 import com.auth.dto.UserProfileResponse;
 import com.auth.service.AuthService;
+import com.auth.service.PasswordPolicy;
 import com.auth.util.JsonUtil;
 import com.google.gson.JsonObject;
 
@@ -70,6 +71,14 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
                 LoginRequest signupReq = JsonUtil.fromJson(body, LoginRequest.class);
                 if (signupReq == null || signupReq.getEmail() == null || signupReq.getPassword() == null) {
                     sendResponse(ctx, HttpResponseStatus.BAD_REQUEST, "{\"error\": \"Email and password are required\"}");
+                    return;
+                }
+                try {
+                    PasswordPolicy.check(signupReq.getPassword());
+                } catch (IllegalArgumentException weak) {
+                    // A password the policy refuses is the client's mistake, not a server error.
+                    sendResponse(ctx, HttpResponseStatus.BAD_REQUEST,
+                            JsonUtil.toJson(java.util.Map.of("error", weak.getMessage())));
                     return;
                 }
                 authService.signup(signupReq).whenComplete((authResponse, error) -> {

@@ -96,6 +96,11 @@ public class AuthService {
         if (req == null || req.getEmail() == null || req.getPassword() == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Email and password are required"));
         }
+        try {
+            PasswordPolicy.check(req.getPassword());
+        } catch (IllegalArgumentException weak) {
+            return CompletableFuture.failedFuture(weak);
+        }
         // Step 1: Offload email check, Argon2 hashing, and DB insert to BLOCKING_EXECUTOR
         return CompletableFuture.supplyAsync(() -> {
             try {
