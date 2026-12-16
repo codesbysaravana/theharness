@@ -83,7 +83,7 @@ export default function Shell() {
 
       <header className="topbar" data-scrolled={scrolled}>
         <span className="topbar__progress" style={{ transform: `scaleX(${progress})` }} aria-hidden="true" />
-        <Link to="/runs" className="brand">
+        <Link to="/conversations" className="brand">
           <img
             src="/brand/mark.svg"
             alt=""
@@ -95,6 +95,7 @@ export default function Shell() {
         </Link>
 
         <nav className="nav">
+          <NavLink to="/conversations">Conversations</NavLink>
           <NavLink to="/runs">Runs</NavLink>
         </nav>
 

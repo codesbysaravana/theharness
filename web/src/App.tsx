@@ -2,6 +2,8 @@ import { lazy, Suspense } from 'react';
 import { ReactLenis } from 'lenis/react';
 import { Route, Routes } from 'react-router-dom';
 import Shell from './components/Shell';
+import ConversationPage from './pages/ConversationPage';
+import ConversationsPage from './pages/ConversationsPage';
 import RunPage from './pages/RunPage';
 import RunsPage from './pages/RunsPage';
 import NotFoundPage from './pages/NotFoundPage';
@@ -27,6 +29,8 @@ export default function App() {
           }
         />
         <Route element={<Shell />}>
+          <Route path="conversations" element={<ConversationsPage />} />
+          <Route path="conversations/:conversationId" element={<ConversationPage />} />
           <Route path="runs" element={<RunsPage />} />
           <Route path="runs/:runId" element={<RunPage />} />
           <Route path="*" element={<NotFoundPage />} />

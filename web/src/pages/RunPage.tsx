@@ -149,6 +149,11 @@ export default function RunPage() {
             <span className="pill pill--mono">{fmtDuration(elapsed)}</span>
             <span className="pill pill--mono">{run.model}</span>
             {run.containerId ? <span className="pill pill--mono">sandbox {shortId(run.containerId)}</span> : null}
+            {run.conversationId ? (
+              <Link className="pill pill--mono pill--link" to={`/conversations/${run.conversationId}`}>
+                conversation {shortId(run.conversationId)} →
+              </Link>
+            ) : null}
             <span className="pill pill--mono run-meta__id">run {shortId(run.runId)}</span>
           </div>
         </div>

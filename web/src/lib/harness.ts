@@ -33,6 +33,7 @@ export interface Run {
   runId: string;
   userId?: string;
   containerId?: string;
+  conversationId?: string;
   title: string;
   prompt: string;
   status: RunStatus;
@@ -50,6 +51,7 @@ export interface RunSummary {
   runId: string;
   userId?: string;
   containerId?: string;
+  conversationId?: string;
   title: string;
   prompt: string;
   status: RunStatus;
@@ -75,6 +77,7 @@ const costOf = (tokensIn = 0, tokensOut = 0) =>
 interface BackendRunSummary {
   run_id: string;
   user_id?: string;
+  conversation_id?: string;
   status: RunStatus;
   step: number;
   container_id?: string;
@@ -190,6 +193,7 @@ function mapRunDetail(data: BackendRunDetail): Run {
     runId: data.run_id,
     userId: data.user_id,
     containerId: data.container_id,
+    conversationId: data.conversation_id,
     title: titleFromPrompt(data.prompt, data.run_id),
     prompt: data.prompt ?? '',
     status: data.status,
@@ -219,6 +223,7 @@ export async function listRuns(limit = 100): Promise<RunSummary[]> {
       runId: r.run_id,
       userId: r.user_id,
       containerId: r.container_id,
+      conversationId: r.conversation_id,
       title: titleFromPrompt(r.prompt, r.run_id),
       prompt: r.prompt ?? '',
       status: r.status,
@@ -246,11 +251,14 @@ export async function getRun(runId: string): Promise<Run | null> {
   return mapRunDetail(data);
 }
 
-export async function startRun(prompt: string): Promise<{ runId: string; status: RunStatus }> {
+export async function startRun(
+  prompt: string,
+  conversationId?: string
+): Promise<{ runId: string; status: RunStatus }> {
   const res = await authorizedFetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt, async: true })
+    body: JSON.stringify(conversationId ? { prompt, conversation_id: conversationId, async: true } : { prompt, async: true })
   });
   const data = (await res.json()) as { run_id?: string; status?: RunStatus; error?: string };
   if (!res.ok || !data.run_id) {
@@ -359,4 +367,149 @@ function handleSseBlock(block: string, onUpdate: (run: Run | null) => void) {
   } catch {
     // Ignore malformed partial frame
   }
+}
+
+/* --- conversations -------------------------------------------------------
+   A conversation is the thread; a run is one turn inside it. The console lists
+   conversations, opens one, and types the next turn into it with the same
+   conversation_id, which is what makes the harness carry the earlier turns.
+   ------------------------------------------------------------------------- */
+
+export interface ConversationSummary {
+  conversationId: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  turnCount: number;
+  lastStatus?: RunStatus;
+  lastRunId?: string;
+  lastPrompt?: string;
+}
+
+export interface ConversationTurn {
+  turnId: string;
+  runId: string;
+  prompt: string;
+  status: RunStatus;
+  response?: string;
+  error?: string;
+  createdAt: number;
+  endedAt?: number;
+}
+
+export interface Conversation extends ConversationSummary {
+  turns: ConversationTurn[];
+}
+
+interface BackendConversationSummary {
+  conversation_id: string;
+  title?: string;
+  created_at?: number;
+  updated_at?: number;
+  turn_count?: number;
+  last_status?: RunStatus;
+  last_run_id?: string;
+  last_prompt?: string;
+}
+
+interface BackendTurn {
+  turn_id: string;
+  run_id: string;
+  prompt?: string;
+  status: RunStatus;
+  response?: string;
+  error?: string;
+  created_at?: number;
+  ended_at?: number;
+}
+
+interface BackendConversationDetail extends BackendConversationSummary {
+  turns?: BackendTurn[];
+}
+
+function mapConversationSummary(data: BackendConversationSummary): ConversationSummary {
+  return {
+    conversationId: data.conversation_id,
+    title: (data.title ?? '').trim(),
+    createdAt: data.created_at ?? Date.now(),
+    updatedAt: data.updated_at ?? data.created_at ?? Date.now(),
+    turnCount: data.turn_count ?? 0,
+    lastStatus: data.last_status,
+    lastRunId: data.last_run_id,
+    lastPrompt: data.last_prompt
+  };
+}
+
+function mapTurn(data: BackendTurn): ConversationTurn {
+  return {
+    turnId: data.turn_id,
+    runId: data.run_id,
+    prompt: data.prompt ?? '',
+    status: data.status,
+    response: data.response,
+    error: data.error,
+    createdAt: data.created_at ?? Date.now(),
+    endedAt: data.ended_at
+  };
+}
+
+export async function listConversations(): Promise<ConversationSummary[]> {
+  const res = await authorizedFetch('/api/conversations');
+  if (!res.ok) {
+    throw new Error(`Failed to load conversations (${res.status}).`);
+  }
+  const data = (await res.json()) as { conversations?: BackendConversationSummary[] };
+  const rows = Array.isArray(data.conversations) ? data.conversations : [];
+  return rows.map(mapConversationSummary);
+}
+
+export async function getConversation(conversationId: string): Promise<Conversation | null> {
+  const res = await authorizedFetch(`/api/conversations/${encodeURIComponent(conversationId)}`);
+  if (res.status === 404 || res.status === 403 || res.status === 401) {
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error(`Failed to load conversation (${res.status}).`);
+  }
+  const data = (await res.json()) as BackendConversationDetail;
+  const summary = mapConversationSummary(data);
+  return { ...summary, turns: (data.turns ?? []).map(mapTurn) };
+}
+
+/** Opens an empty conversation, so the first turn already has an id to land in. */
+export async function createConversation(title: string): Promise<ConversationSummary> {
+  const res = await authorizedFetch('/api/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title })
+  });
+  const data = (await res.json().catch(() => ({}))) as BackendConversationSummary & { error?: string };
+  if (!res.ok || !data.conversation_id) {
+    throw new Error(data.error || `Could not start a conversation (${res.status}).`);
+  }
+  return mapConversationSummary(data);
+}
+
+/** Starts a conversation with its first turn already in flight, and returns both ids. */
+export async function startConversation(prompt: string): Promise<{ conversationId: string; runId: string }> {
+  const conversation = await createConversation(prompt);
+  try {
+    const run = await startRun(prompt, conversation.conversationId);
+    return { conversationId: conversation.conversationId, runId: run.runId };
+  } catch (cause) {
+    throw cause;
+  }
+}
+
+/** Adds a turn to an existing conversation and returns the run that will answer it. */
+export async function continueConversation(
+  conversationId: string,
+  prompt: string
+): Promise<{ runId: string }> {
+  const run = await startRun(prompt, conversationId);
+  return { runId: run.runId };
+}
+
+export function isTurnLive(status: RunStatus | undefined): boolean {
+  return status === 'IN_PROGRESS' || status === 'RUNNING';
 }
