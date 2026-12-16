@@ -60,6 +60,19 @@ A run made before conversations existed is migrated at startup: it gets a conver
 
 `run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. One host directory per conversation is bind-mounted at `/workspace`, so files the agent writes outlive the container, and the next turn of the conversation comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
 
+### Startup
+
+Startup is the gap between the run being admitted and its sandbox being ready for the first command.
+
+- **Admitted** is the moment `POST /chat` takes a permit and writes the run record, before any model call. That is `admittedAt` on the run.
+- **Sandbox ready** is the moment a container for that run is confirmed running and about to take its first `docker exec`. That is `sandboxReadyAt`.
+
+A container is made on the first `run_command`, not at admission, so a run that never calls a tool has no startup figure at all, and what it does have is model latency rather than environment setup. Admission is stamped once, when the run first starts; a resumed run keeps the original admission.
+
+`GET /runs/{id}` reports the four timestamps and the gaps between them: `admitted_at`, `sandbox_ready_at`, `startup_ms`, `time_to_first_model_call_ms`, `time_to_first_tool_call_ms`, `total_ms`. Every trace event also carries `ts`, epoch millis from the harness clock, so a run's timeline can be read off its own record without a log line.
+
+Keep the two numbers apart: `startup_ms` is the environment, and `time_to_first_model_call_ms` is the model. Quoting one as the other is how a startup claim stops being true.
+
 ### Streaming
 
 `GET /runs/{id}/events` is a server-sent event stream: one `snapshot` when the client connects, an `update` on every checkpoint, and `done` when the run reaches a terminal state. Subscribers are held in-process by `RunEventBus`, so a harness restart drops open streams. The console does not reconnect when that happens: it falls back to one fetch of the run, and you reopen the stream by reloading the run view.
@@ -134,7 +147,7 @@ All routes except `/health` require `Authorization: Bearer <jwt>` and answer `40
 | `POST` | `/chat` | Start a run. `{"prompt": "..."}`, optional `"async": true` to return `202` with the run id immediately, optional `"conversation_id": "..."` to add the run to an existing conversation as a new turn |
 | `POST` | `/resume` | Continue a run from its checkpoint. `{"run_id": "...", "retry_running": false, "async": false}` |
 | `GET` | `/runs` | Every run the caller owns, newest first |
-| `GET` | `/runs/{id}` | One run: status, steps, tool calls, trace events |
+| `GET` | `/runs/{id}` | One run: status, steps, tool calls, trace events, and its timeline (`admitted_at`, `first_model_call_at`, `first_tool_call_at`, `sandbox_ready_at`, `startup_ms`, `total_ms`), see [Startup](#startup) |
 | `GET` | `/runs/{id}/events` | SSE stream: `snapshot`, `update`, `done` |
 
 ```bash

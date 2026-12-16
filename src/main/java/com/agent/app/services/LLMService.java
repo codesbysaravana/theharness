@@ -599,6 +599,7 @@ public class LLMService {
             reloaded.endedAt = clock.millis();
             releaseSandbox(reloaded);
             emitEvent(reloaded, new TraceEvent(
+                    clock.millis(),
                     "ev-err-" + System.nanoTime(),
                     "error",
                     0,
@@ -664,6 +665,8 @@ public class LLMService {
             Turn turn = conversations.startTurn(conversation.conversationId, runId, prompt);
 
             RunRecord record = new RunRecord(runId, prompt);
+            record.admittedAt = clock.millis();
+            record.startedAt = record.admittedAt;
             record.userId = userId;
             record.conversationId = conversation.conversationId;
             record.turnId = turn.turnId();
@@ -751,6 +754,7 @@ public class LLMService {
 
                 int stepNumber = record.step + 1;
                 emitEvent(record, new TraceEvent(
+                        clock.millis(),
                         "ev-step-" + stepNumber + "-" + System.nanoTime(),
                         "step",
                         0,
@@ -781,6 +785,9 @@ public class LLMService {
                 }
 
                 long reqStart = clock.millis();
+                if (record.firstModelCallAt == 0L) {
+                    record.firstModelCallAt = reqStart;
+                }
                 JsonNode root = sendResponsesRequest(body);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
@@ -798,6 +805,7 @@ public class LLMService {
                     record.totalTokens += tokensOut;
                 }
                 emitEvent(record, new TraceEvent(
+                        clock.millis(),
                         "ev-req-" + stepNumber + "-" + System.nanoTime(),
                         "request",
                         1,
@@ -818,6 +826,7 @@ public class LLMService {
                     record.finalResponse = extractOutputText(root);
                     record.currentToolCalls = new ArrayList<>();
                     emitEvent(record, new TraceEvent(
+                            clock.millis(),
                             "ev-msg-" + stepNumber + "-" + System.nanoTime(),
                             "message",
                             2,
@@ -861,6 +870,7 @@ public class LLMService {
             record.endedAt = clock.millis();
             releaseSandbox(record);
             emitEvent(record, new TraceEvent(
+                    clock.millis(),
                     "ev-err-" + System.nanoTime(),
                     "error",
                     0,
@@ -892,6 +902,7 @@ public class LLMService {
     private RunResult failCancelled(RunRecord record) {
         releaseSandbox(record);
         emitEvent(record, new TraceEvent(
+                clock.millis(),
                 "ev-err-" + System.nanoTime(),
                 "error",
                 0,
@@ -1037,6 +1048,9 @@ public class LLMService {
                 emitEvent(record, buildToolTraceEvent(running, null));
 
                 long toolStart = clock.millis();
+                if (record.firstToolCallAt == 0L) {
+                    record.firstToolCallAt = toolStart;
+                }
                 ToolOutcome outcome = runTool(record, call.name(), call.arguments(), active);
                 long toolLatencyMs = Math.max(0L, clock.millis() - toolStart);
                 result = outcome.output();
@@ -1085,7 +1099,12 @@ public class LLMService {
                     workspace,
                     stdoutBatcher::append,
                     hook -> active.cancelHook.set(hook),
-                    active.cancelled::get
+                    active.cancelled::get,
+                    containerRef -> {
+                        if (record.sandboxReadyAt == 0L) {
+                            record.sandboxReadyAt = clock.millis();
+                        }
+                    }
             );
             String output = tool.handler().apply(context, args);
             return new ToolOutcome(output == null ? "" : output, tool.isFailure(output));
@@ -1214,6 +1233,7 @@ public class LLMService {
             pending.setLength(0);
             lastFlushMs = now;
             emitEvent(record, new TraceEvent(
+                    clock.millis(),
                     "ev-stdout-" + System.nanoTime(),
                     "stdout",
                     3,
@@ -1289,6 +1309,7 @@ public class LLMService {
 
     private TraceEvent buildToolTraceEvent(ToolCall call, Long latencyMs) {
         return new TraceEvent(
+                clock.millis(),
                 "ev-tool-" + call.callId(),
                 "tool",
                 2,
@@ -1340,6 +1361,10 @@ public class LLMService {
         copy.finalResponse = source.finalResponse;
         copy.error = source.error;
         copy.startedAt = source.startedAt;
+        copy.admittedAt = source.admittedAt;
+        copy.sandboxReadyAt = source.sandboxReadyAt;
+        copy.firstModelCallAt = source.firstModelCallAt;
+        copy.firstToolCallAt = source.firstToolCallAt;
         copy.lastHeartbeatAt = source.lastHeartbeatAt;
         copy.endedAt = source.endedAt;
         copy.totalTokens = source.totalTokens;

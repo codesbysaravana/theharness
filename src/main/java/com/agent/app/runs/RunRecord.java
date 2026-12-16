@@ -20,7 +20,13 @@ public class RunRecord {
             String output
     ) {}
 
+    /**
+     * One line of a run's timeline. {@code ts} is epoch millis from the harness clock at the moment the
+     * event was made, so a run record on its own can say when each step happened. The event ids only
+     * ever carried {@link System#nanoTime()}, which is not a wall clock.
+     */
     public record TraceEvent(
+            long ts,
             String id,
             String kind,
             int depth,
@@ -33,7 +39,29 @@ public class RunRecord {
             Double costUsd,
             ToolCallStatus status,
             String error
-    ) {}
+    ) {
+        /** For a caller that does not hold a clock: the event happened now. */
+        public TraceEvent(
+                String id,
+                String kind,
+                int depth,
+                String label,
+                String meta,
+                List<List<String>> detail,
+                Long latencyMs,
+                Integer tokensIn,
+                Integer tokensOut,
+                Double costUsd,
+                ToolCallStatus status,
+                String error
+        ) {
+            this(
+                    System.currentTimeMillis(),
+                    id, kind, depth, label, meta, detail,
+                    latencyMs, tokensIn, tokensOut, costUsd, status, error
+            );
+        }
+    }
 
     public String runId;
     public String userId;
@@ -51,6 +79,20 @@ public class RunRecord {
     public String finalResponse;
     public String error;
     public long startedAt;
+    /**
+     * When the harness accepted the run, before any model call. The gap between this and
+     * {@link #sandboxReadyAt} is the run's startup, the window the README defines.
+     */
+    public long admittedAt;
+    /**
+     * When a sandbox container for this run was first confirmed running and ready for a command.
+     * 0 on a run that never called {@code run_command}, because no container was ever made.
+     */
+    public long sandboxReadyAt;
+    /** When the first model call of the run was sent. 0 before that happens. */
+    public long firstModelCallAt;
+    /** When the first tool call of the run started. 0 on a run that never called a tool. */
+    public long firstToolCallAt;
     public long lastHeartbeatAt;
     public Long endedAt;
     public int totalTokens;

@@ -90,6 +90,8 @@ interface BackendRunSummary {
 
 interface BackendTraceEvent {
   id: string;
+  /** Epoch millis from the harness clock when the event was made. */
+  ts?: number;
   kind: TraceKind;
   depth: number;
   label: string;

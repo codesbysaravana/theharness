@@ -51,6 +51,23 @@ public interface SandboxExecutor extends AutoCloseable {
         return execute(runId, workspace, command, timeout);
     }
 
+    /**
+     * The same command as {@link #execute(String, Path, String, Duration, Consumer, CancelControl)}, and
+     * also hands back the container once it is confirmed running and ready for the command. An executor
+     * that cannot tell keeps the default, which never calls the listener.
+     */
+    default ExecutionResult execute(
+            String runId,
+            Path workspace,
+            String command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl,
+            Consumer<String> onSandboxReady
+    ) throws IOException, InterruptedException {
+        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl);
+    }
+
     void release(String runId);
 
     int sweepOrphans(Set<String> liveRunIds);
