@@ -87,6 +87,30 @@ public class Config {
         return getPositiveInt("MAX_CONCURRENT_RUNS", 32);
     }
 
+    /**
+     * How many runs may wait for a free run slot once MAX_CONCURRENT_RUNS are active. Past this the
+     * request is refused with a 429 as before; below it the request waits its turn, first come first
+     * served, instead of being told to retry. 0 turns the queue off.
+     */
+    public static int getMaxQueuedRuns() {
+        String raw = get("MAX_QUEUED_RUNS");
+        if (raw == null || raw.isBlank()) {
+            return 64;
+        }
+        try {
+            return Math.max(0, Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("MAX_QUEUED_RUNS must be a non-negative integer, got: " + raw);
+        }
+    }
+
+    /** The longest a queued run waits for a slot before it is refused with a 429. */
+    public static java.time.Duration getRunQueueWait() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("RUN_QUEUE_WAIT_SECONDS", get("RUN_QUEUE_WAIT_SECONDS"), 30L)
+        );
+    }
+
     public static final String MODEL_PROVIDER_OPENAI = "openai";
     public static final String MODEL_PROVIDER_STUB = "stub";
 
