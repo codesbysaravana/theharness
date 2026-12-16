@@ -162,6 +162,33 @@ public class Config {
         return getPositiveInt("MAX_TOOL_STEPS", 12);
     }
 
+    /**
+     * The most sandbox containers that may be alive at once. A container is made on a run's first
+     * run_command and kept until the run ends or sits idle for SANDBOX_IDLE_TTL_SECONDS, so this
+     * counts runs that have used a tool, not runs that are in flight.
+     *
+     * <p>The default is 8: on a 2 vCPU, 7.8 GiB t3.large it held 32 concurrent tool-heavy runs at the
+     * same 67 runs a minute as no cap at all, with a load average of 10 instead of 27 (BENCHMARKS.md,
+     * step 6). The price is waiting: past 8 live containers the next run_command queues for a slot
+     * for up to SANDBOX_WAIT_SECONDS, shows it as sandbox_wait_ms on the run, and fails after that.
+     *
+     * <p>What 8 does not protect against: each container may use SANDBOX_MEMORY (1 GiB), so 8 of them
+     * all reaching their limit is 8 GiB on a box that has about 4.8 GiB to spare. The per-container
+     * limit kills one runaway, not eight at once. No run in the measured mix got near it (the heaviest
+     * step used 385 MiB). Where that matters, set this to 4 (4 GiB fits, and it cost about a fifth of
+     * the throughput at 32 runs) or lower SANDBOX_MEMORY and raise this to match.
+     */
+    public static int getMaxSandboxContainers() {
+        return getPositiveInt("MAX_SANDBOX_CONTAINERS", 8);
+    }
+
+    /** How long a run waits for a container slot before its tool call fails. */
+    public static java.time.Duration getSandboxPermitWait() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("SANDBOX_WAIT_SECONDS", get("SANDBOX_WAIT_SECONDS"), 60L)
+        );
+    }
+
     public static java.time.Duration getSandboxIdleTtl() {
         return java.time.Duration.ofSeconds(
                 parsePositiveLong("SANDBOX_IDLE_TTL_SECONDS", get("SANDBOX_IDLE_TTL_SECONDS"), 45L)

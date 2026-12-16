@@ -68,6 +68,24 @@ public interface SandboxExecutor extends AutoCloseable {
         return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl);
     }
 
+    /**
+     * The same command as the seven-argument form, and also reports how long the run waited for a
+     * container slot before it could start, when the executor limits live containers. Never called
+     * when the run did not wait.
+     */
+    default ExecutionResult execute(
+            String runId,
+            Path workspace,
+            String command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl,
+            Consumer<String> onSandboxReady,
+            java.util.function.LongConsumer onSlotWait
+    ) throws IOException, InterruptedException {
+        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, onSandboxReady);
+    }
+
     void release(String runId);
 
     int sweepOrphans(Set<String> liveRunIds);

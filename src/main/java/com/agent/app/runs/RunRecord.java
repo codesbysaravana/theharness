@@ -89,6 +89,11 @@ public class RunRecord {
      * 0 on a run that never called {@code run_command}, because no container was ever made.
      */
     public long sandboxReadyAt;
+    /**
+     * Milliseconds this run spent waiting for a free sandbox container slot, summed over its tool
+     * calls. 0 when it never waited, which is the usual case below the container limit.
+     */
+    public long sandboxWaitMs;
     /** When the first model call of the run was sent. 0 before that happens. */
     public long firstModelCallAt;
     /** When the first tool call of the run started. 0 on a run that never called a tool. */

@@ -1,0 +1,82 @@
+{
+  "mode": "curve",
+  "duration_s_per_level": 45,
+  "prompt": "mixed",
+  "levels": [
+    {
+      "concurrency": 8,
+      "elapsed_s": 81.2,
+      "completed": 47,
+      "http_codes": {
+        "200": 47
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 34.7,
+      "latency_ms": {
+        "p50": 8061,
+        "p95": 14829,
+        "max": 53450
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 59.3,
+        "load1": 6.82,
+        "min_mem_avail_mb": 5893,
+        "containers": 8,
+        "jvm_threads": 54,
+        "jvm_rss_mb": 154
+      }
+    },
+    {
+      "concurrency": 16,
+      "elapsed_s": 62.3,
+      "completed": 60,
+      "http_codes": {
+        "200": 60
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 57.8,
+      "latency_ms": {
+        "p50": 12927,
+        "p95": 25120,
+        "max": 32746
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 86.8,
+        "load1": 10.25,
+        "min_mem_avail_mb": 5849,
+        "containers": 8,
+        "jvm_threads": 59,
+        "jvm_rss_mb": 160
+      }
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 74.1,
+      "completed": 83,
+      "http_codes": {
+        "200": 83
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 67.2,
+      "latency_ms": {
+        "p50": 16106,
+        "p95": 61621,
+        "max": 67409
+      },
+      "peak": {
+        "cpu_pct": 100.0,
+        "cpu_pct_mean": 93.9,
+        "load1": 10.52,
+        "min_mem_avail_mb": 5721,
+        "containers": 8,
+        "jvm_threads": 61,
+        "jvm_rss_mb": 163
+      }
+    }
+  ]
+}

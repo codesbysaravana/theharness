@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -65,6 +66,8 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         String containerRef;
         long lastUsedAt;
         int inFlight;
+        /** True while this slot counts against the live-container limit. */
+        boolean holdsPermit;
     }
 
     private final SandboxSpec spec;
@@ -73,6 +76,9 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     private final Clock clock;
     private final ConcurrentHashMap<String, ContainerSlot> slots = new ConcurrentHashMap<>();
     private final ScheduledExecutorService reaperScheduler;
+    private final int maxContainers;
+    private final Duration permitWait;
+    private final Semaphore containerPermits;
 
     public DockerSandboxExecutor() {
         this(
@@ -120,6 +126,25 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             Clock clock,
             boolean startBackgroundReaper
     ) {
+        this(spec, executor, idleTtl, clock, startBackgroundReaper,
+                Config.getMaxSandboxContainers(), Config.getSandboxPermitWait());
+    }
+
+    DockerSandboxExecutor(
+            SandboxSpec spec,
+            CommandExecutor executor,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper,
+            int maxContainers,
+            Duration permitWait
+    ) {
+        if (maxContainers < 1) {
+            throw new IllegalArgumentException("maxContainers must be at least 1");
+        }
+        this.maxContainers = maxContainers;
+        this.permitWait = Objects.requireNonNull(permitWait, "permitWait must not be null");
+        this.containerPermits = new Semaphore(maxContainers, true);
         this.spec = Objects.requireNonNull(spec, "spec must not be null");
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
         this.idleTtl = Objects.requireNonNull(idleTtl, "idleTtl must not be null");
@@ -178,6 +203,20 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             CancelControl cancelControl,
             Consumer<String> onSandboxReady
     ) throws IOException, InterruptedException {
+        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, onSandboxReady, ms -> {});
+    }
+
+    @Override
+    public ExecutionResult execute(
+            String runId,
+            Path workspace,
+            String command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl,
+            Consumer<String> onSandboxReady,
+            java.util.function.LongConsumer onSlotWait
+    ) throws IOException, InterruptedException {
         Objects.requireNonNull(workspace, "workspace must not be null");
         Objects.requireNonNull(command, "command must not be null");
         Objects.requireNonNull(timeout, "timeout must not be null");
@@ -214,7 +253,32 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                     return new ExecutionResult(-1, "", false, true);
                 }
 
-                String containerRef = ensureContainer(validRunId, workspace, slot.containerRef);
+                if (!slot.holdsPermit) {
+                    long waitStart = System.nanoTime();
+                    boolean gotSlot = acquirePermit(cancel);
+                    long waitedMs = (System.nanoTime() - waitStart) / 1_000_000L;
+                    if (waitedMs > 0L && onSlotWait != null) {
+                        onSlotWait.accept(waitedMs);
+                    }
+                    if (!gotSlot) {
+                        if (cancel.isCancelled()) {
+                            return new ExecutionResult(-1, "", false, true);
+                        }
+                        return new ExecutionResult(-1,
+                                "Error: no sandbox slot free after " + permitWait.toSeconds() + "s, "
+                                        + maxContainers + " containers are live (MAX_SANDBOX_CONTAINERS). Try again shortly.",
+                                false);
+                    }
+                    slot.holdsPermit = true;
+                }
+
+                String containerRef;
+                try {
+                    containerRef = ensureContainer(validRunId, workspace, slot.containerRef);
+                } catch (IOException | InterruptedException | RuntimeException e) {
+                    releasePermit(slot);
+                    throw e;
+                }
                 slot.containerRef = containerRef;
                 readySink.accept(containerRef);
                 return execInContainer(containerRef, command, timeout, chunkSink, cancel);
@@ -239,12 +303,51 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         if (removed != null && removed.containerRef != null && !removed.containerRef.isBlank()) {
             removeContainer(removed.containerRef);
         }
+        if (removed != null) {
+            releasePermit(removed);
+        }
+    }
+
+    /** Containers this executor is holding a slot for right now. */
+    public int liveContainers() {
+        return maxContainers - containerPermits.availablePermits();
+    }
+
+    public int maxContainers() {
+        return maxContainers;
+    }
+
+    /** Waits for a free container slot, polling so a cancelled run stops waiting. */
+    private boolean acquirePermit(CancelControl cancel) throws InterruptedException {
+        long deadline = System.nanoTime() + permitWait.toNanos();
+        while (true) {
+            if (cancel.isCancelled()) {
+                return false;
+            }
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                return containerPermits.tryAcquire();
+            }
+            if (containerPermits.tryAcquire(Math.min(left, TimeUnit.MILLISECONDS.toNanos(250)), TimeUnit.NANOSECONDS)) {
+                return true;
+            }
+        }
+    }
+
+    private void releasePermit(ContainerSlot slot) {
+        synchronized (slot) {
+            if (slot.holdsPermit) {
+                slot.holdsPermit = false;
+                containerPermits.release();
+            }
+        }
     }
 
     public int evictIdle() {
         long now = clock.millis();
         long ttlMs = idleTtl.toMillis();
         List<String> refsToRemove = new ArrayList<>();
+        List<ContainerSlot> evictedSlots = new ArrayList<>();
 
         for (String runId : List.copyOf(slots.keySet())) {
             slots.computeIfPresent(runId, (k, slot) -> {
@@ -252,6 +355,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                     if (slot.containerRef != null && !slot.containerRef.isBlank()) {
                         refsToRemove.add(slot.containerRef);
                     }
+                    evictedSlots.add(slot);
                     return null;
                 }
                 return slot;
@@ -264,6 +368,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                 evicted++;
             }
         }
+        evictedSlots.forEach(this::releasePermit);
         return evicted;
     }
 

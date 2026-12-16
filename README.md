@@ -71,6 +71,8 @@ A container is made on the first `run_command`, not at admission, so a run that 
 
 `GET /runs/{id}` reports the four timestamps and the gaps between them: `admitted_at`, `sandbox_ready_at`, `startup_ms`, `time_to_first_model_call_ms`, `time_to_first_tool_call_ms`, `total_ms`. Every trace event also carries `ts`, epoch millis from the harness clock, so a run's timeline can be read off its own record without a log line.
 
+`sandbox_wait_ms` appears on a run that had to wait for a container slot (see `MAX_SANDBOX_CONTAINERS`), summed over its tool calls. A run that never waited does not carry it. A run that waited has a `startup_ms` that includes the wait.
+
 Keep the two numbers apart: `startup_ms` is the environment, and `time_to_first_model_call_ms` is the model. Quoting one as the other is how a startup claim stops being true.
 
 ### Streaming
@@ -212,7 +214,7 @@ docker build -t theharness-sandbox:latest sandbox/
 
 **Adoption, not duplication.** The container has a deterministic name, `theharness-<runId>`, and carries `app=theharness` and `run_id=<runId>` labels. When the harness comes back with no container id in the run record, it looks the name up and adopts the container that is already running instead of starting a second one. Two sandboxes for one run would mean two filesystems and one of them leaking.
 
-**Reaping.** A container is removed when its run reaches `COMPLETED` or `FAILED`, and any container labelled `app=theharness` whose run is no longer in progress is swept at startup. A container whose run is still unfinished is left alone, because the resumed run is going to adopt it.
+**Reaping.** A container is removed when its run reaches `COMPLETED` or `FAILED`, and any container labelled `app=theharness` whose run is no longer in progress is swept at startup. At startup every labelled container is removed, including those of runs that were still unfinished: nothing is running in the new process, and a container kept for a run nobody resumes would sit outside the `MAX_SANDBOX_CONTAINERS` count indefinitely. A resumed run gets a new container on the same workspace, so files it wrote outside `/workspace` are gone. Adoption by name still applies within one process (a container that survived while the run was cached).
 
 **What the sandbox is not.** It is not a security boundary against a malicious image or a kernel bug. There is no seccomp profile, no read-only root filesystem, and the Docker socket is deliberately not mounted anywhere inside it. Treat it as a place to run code you asked for, not as a jail for code you did not.
 
@@ -263,6 +265,8 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_WORKSPACE_DIR` | `workspaces` | Host directory that holds one workspace per conversation, under `conversations/` |
 | `SANDBOX_COMMAND_TIMEOUT_SECONDS` | `60` | How long one `run_command` may run before it is killed |
 | `SANDBOX_IDLE_TTL_SECONDS` | `45` | How long a container sits unused before it is evicted |
+| `MAX_SANDBOX_CONTAINERS` | `8` | Most sandbox containers alive at once. A run counts from its first `run_command` until it ends or idles out. When the limit is reached the next `run_command` waits for a slot and the wait shows on the run as `sandbox_wait_ms`. 8 matched an uncapped run's throughput on a 2 vCPU box; it does not cover eight containers all hitting `SANDBOX_MEMORY` at once, see the comment on `Config.getMaxSandboxContainers` |
+| `SANDBOX_WAIT_SECONDS` | `60` | How long a `run_command` waits for a container slot before it fails with `no sandbox slot free` |
 | `CONVERSATIONS_DIR` | `conversations` | Where conversation records are written |
 | `CONVERSATION_HISTORY_TOKEN_BUDGET` | `6000` | How much earlier conversation a new turn carries before the older turns are cut down to a digest |
 | `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs (`429` with `Retry-After` when full) |
@@ -281,7 +285,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 
 ## Testing
 
-`mvn test`, 160 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 162 tests, JUnit 5, no network and no Docker needed:
 
 | Suite | What it covers |
 | :--- | :--- |
