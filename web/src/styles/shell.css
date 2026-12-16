@@ -311,3 +311,35 @@
 .footer__sep {
   color: var(--text-4);
 }
+
+/* --- narrow screens -------------------------------------------------------
+   The topbar is the only thing that sets a minimum page width. At phone width
+   the email and the wordmark give way, so the console reflows instead of
+   pushing the whole page sideways.
+   ------------------------------------------------------------------------- */
+
+@media (max-width: 760px) {
+  .admin {
+    display: none;
+  }
+
+  .nav a {
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+
+  .topbar {
+    gap: 10px;
+  }
+}
+
+@media (max-width: 520px) {
+  .brand span {
+    display: none;
+  }
+
+  .signout {
+    padding: 0 11px;
+    font-size: 12px;
+  }
+}
