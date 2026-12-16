@@ -90,6 +90,96 @@ class DockerSandboxExecutorTest {
     }
 
     @Test
+    void neverHoldsMoreContainersThanTheCapAndFreesASlotWhenOneIsReleased() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir);
+        AtomicInteger created = new AtomicInteger();
+        AtomicInteger removed = new AtomicInteger();
+
+        DockerSandboxExecutor executor = new DockerSandboxExecutor(
+                spec(),
+                (cmd, timeout, onChunk, onKill, isCancelled) -> {
+                    if ("inspect".equals(cmd.get(1))) {
+                        return new ExecutionResult(1, "Error: No such object", false);
+                    }
+                    if ("run".equals(cmd.get(1))) {
+                        return new ExecutionResult(0, "cid-" + created.incrementAndGet() + "\n", false);
+                    }
+                    if ("rm".equals(cmd.get(1))) {
+                        removed.incrementAndGet();
+                    }
+                    return new ExecutionResult(0, "ok", false);
+                },
+                Duration.ofSeconds(30),
+                new MutableClock(1_000L),
+                false,
+                2,
+                Duration.ofMillis(400)
+        );
+
+        assertEquals(0, executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(0, executor.execute("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(2, executor.liveContainers());
+
+        // The cap is full: a third run waits, then its tool call fails with a clear reason and no container is made.
+        ExecutionResult refused = executor.execute("run-c", workspaces.ensureWorkspace("run-c"), "true", Duration.ofSeconds(5));
+        assertEquals(-1, refused.exitCode());
+        assertTrue(refused.output().contains("no sandbox slot free"), refused.output());
+        assertEquals(2, created.get());
+        assertEquals(2, executor.liveContainers());
+
+        // A second command on a run that already has a container is not counted twice.
+        assertEquals(0, executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(2, executor.liveContainers());
+
+        // Releasing a run frees its slot for the waiting run.
+        executor.release("run-a");
+        assertEquals(1, executor.liveContainers());
+        assertEquals(0, executor.execute("run-c", workspaces.ensureWorkspace("run-c"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(3, created.get());
+        assertEquals(2, executor.liveContainers());
+    }
+
+    @Test
+    void aRunWaitingForASlotGetsItTheMomentAnotherRunReleases() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir);
+        AtomicInteger created = new AtomicInteger();
+        DockerSandboxExecutor executor = new DockerSandboxExecutor(
+                spec(),
+                (cmd, timeout, onChunk, onKill, isCancelled) -> {
+                    if ("inspect".equals(cmd.get(1))) {
+                        return new ExecutionResult(1, "Error: No such object", false);
+                    }
+                    if ("run".equals(cmd.get(1))) {
+                        return new ExecutionResult(0, "cid-" + created.incrementAndGet() + "\n", false);
+                    }
+                    return new ExecutionResult(0, "ok", false);
+                },
+                Duration.ofSeconds(30),
+                new MutableClock(1_000L),
+                false,
+                1,
+                Duration.ofSeconds(10)
+        );
+        executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5));
+
+        AtomicReference<ExecutionResult> waiter = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try {
+                waiter.set(executor.execute("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5)));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        t.start();
+        Thread.sleep(300);
+        assertEquals(null, waiter.get(), "still waiting while the only slot is taken");
+        executor.release("run-a");
+        t.join(5_000);
+        assertEquals(0, waiter.get().exitCode());
+        assertEquals(1, executor.liveContainers());
+    }
+
+    @Test
     void doesNotEvictWhileCommandIsInFlight() throws Exception {
         MutableClock clock = new MutableClock(1_000L);
         WorkspaceManager workspaces = new WorkspaceManager(tempDir);

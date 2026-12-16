@@ -162,6 +162,29 @@ public class Config {
         return getPositiveInt("MAX_TOOL_STEPS", 12);
     }
 
+    /**
+     * The most sandbox containers that may be alive at once. A container is made on a run's first
+     * run_command and kept until the run ends or sits idle for SANDBOX_IDLE_TTL_SECONDS, so this
+     * counts runs that have used a tool, not runs that are in flight.
+     *
+     * <p>The default is sized so the worst case fits: each container may use SANDBOX_MEMORY (1 GiB).
+     * On the t3.large the harness runs on (7.8 GiB, about 1.1 GiB in use with the whole stack up, and a
+     * JVM whose heap defaults to a quarter of the RAM, 1.9 GiB), that leaves about 4.8 GiB, so 4
+     * containers at 1 GiB cannot push the host into the OOM killer. Measured, a typical tool step
+     * uses 4 to 71 MiB and a heavy one 385 MiB (BENCHMARKS.md), so lowering SANDBOX_MEMORY lets the same
+     * box carry more: divide the memory you can spare by SANDBOX_MEMORY.
+     */
+    public static int getMaxSandboxContainers() {
+        return getPositiveInt("MAX_SANDBOX_CONTAINERS", 4);
+    }
+
+    /** How long a run waits for a container slot before its tool call fails. */
+    public static java.time.Duration getSandboxPermitWait() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("SANDBOX_WAIT_SECONDS", get("SANDBOX_WAIT_SECONDS"), 60L)
+        );
+    }
+
     public static java.time.Duration getSandboxIdleTtl() {
         return java.time.Duration.ofSeconds(
                 parsePositiveLong("SANDBOX_IDLE_TTL_SECONDS", get("SANDBOX_IDLE_TTL_SECONDS"), 45L)

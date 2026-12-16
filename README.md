@@ -263,6 +263,8 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_WORKSPACE_DIR` | `workspaces` | Host directory that holds one workspace per conversation, under `conversations/` |
 | `SANDBOX_COMMAND_TIMEOUT_SECONDS` | `60` | How long one `run_command` may run before it is killed |
 | `SANDBOX_IDLE_TTL_SECONDS` | `45` | How long a container sits unused before it is evicted |
+| `MAX_SANDBOX_CONTAINERS` | `4` | Most sandbox containers alive at once. A run counts from its first `run_command` until it ends or idles out. When the limit is reached the next `run_command` waits for a slot. Default is sized for a 7.8 GiB box at `SANDBOX_MEMORY=1g`, so the worst case fits; see the comment on `Config.getMaxSandboxContainers` |
+| `SANDBOX_WAIT_SECONDS` | `60` | How long a `run_command` waits for a container slot before it fails with `no sandbox slot free` |
 | `CONVERSATIONS_DIR` | `conversations` | Where conversation records are written |
 | `CONVERSATION_HISTORY_TOKEN_BUDGET` | `6000` | How much earlier conversation a new turn carries before the older turns are cut down to a digest |
 | `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs (`429` with `Retry-After` when full) |
@@ -281,7 +283,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 
 ## Testing
 
-`mvn test`, 160 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 162 tests, JUnit 5, no network and no Docker needed:
 
 | Suite | What it covers |
 | :--- | :--- |
