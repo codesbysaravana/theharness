@@ -147,7 +147,7 @@ All routes except `/health` require `Authorization: Bearer <jwt>` and answer `40
 
 | Method | Path | What it does |
 | :--- | :--- | :--- |
-| `GET` | `/health` | Liveness. `{"status":"ok"}` |
+| `GET` | `/health` | Liveness: `status`, plus `active_runs`, `max_concurrent_runs`, `queued_runs` (the queue depth right now) and `max_queued_runs` |
 | `POST` | `/chat` | Start a run. `{"prompt": "..."}`, optional `"async": true` to return `202` with the run id immediately, optional `"conversation_id": "..."` to add the run to an existing conversation as a new turn |
 | `POST` | `/resume` | Continue a run from its checkpoint. `{"run_id": "...", "retry_running": false, "async": false}` |
 | `GET` | `/runs` | Every run the caller owns, newest first |
@@ -175,7 +175,7 @@ curl -s -N http://localhost:8082/runs/<run-id>/events \
 | `403` | The run belongs to a different user |
 | `404` | The run or the conversation does not exist |
 | `409` | `resume` hit a tool call left `RUNNING` and `retry_running` is false; or the run is already locked by another request |
-| `429` | `MAX_CONCURRENT_RUNS` runs are already active; the response carries `Retry-After` |
+| `429` | `MAX_CONCURRENT_RUNS` runs are active and either the queue (`MAX_QUEUED_RUNS`) is full or the run waited `RUN_QUEUE_WAIT_SECONDS` without a slot; the response carries `Retry-After` |
 | `500` | OpenAI error, `Exceeded max tool call steps (N)`, or an unhandled fault |
 | `503` | The authentication service is unreachable |
 
@@ -271,7 +271,9 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_WAIT_SECONDS` | `60` | How long a `run_command` waits for a container slot before it fails with `no sandbox slot free` |
 | `CONVERSATIONS_DIR` | `conversations` | Where conversation records are written |
 | `CONVERSATION_HISTORY_TOKEN_BUDGET` | `6000` | How much earlier conversation a new turn carries before the older turns are cut down to a digest |
-| `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs (`429` with `Retry-After` when full) |
+| `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs |
+| `MAX_QUEUED_RUNS` | `64` | Runs allowed to wait for a slot once `MAX_CONCURRENT_RUNS` are active, served in arrival order. Past this the request gets a `429` with `Retry-After`. `0` turns the queue off |
+| `RUN_QUEUE_WAIT_SECONDS` | `30` | The longest a queued run waits before it gets a `429` |
 | `MAX_TOOL_STEPS` | `12` | Tool calls one run may make before it fails |
 | `RUN_WALL_CLOCK_SECONDS` | `300` | Wall-clock limit for one run |
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |

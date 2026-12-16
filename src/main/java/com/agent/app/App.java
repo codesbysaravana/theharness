@@ -91,7 +91,11 @@ public class App {
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
-            byte[] bytes = "{\"status\":\"ok\"}".getBytes(CharsetUtil.UTF_8);
+            String healthJson = "{\"status\":\"ok\",\"active_runs\":" + llmService.activeRuns()
+                    + ",\"max_concurrent_runs\":" + llmService.maxConcurrentRuns()
+                    + ",\"queued_runs\":" + llmService.queueDepth()
+                    + ",\"max_queued_runs\":" + llmService.maxQueuedRuns() + "}";
+            byte[] bytes = healthJson.getBytes(CharsetUtil.UTF_8);
             FullHttpResponse res = new DefaultFullHttpResponse(
                     HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(bytes));
             res.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON);
