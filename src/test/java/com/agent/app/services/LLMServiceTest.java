@@ -630,7 +630,15 @@ class LLMServiceTest {
         RunResult result = resumedService.resume("run-box");
 
         assertEquals("all set", result.response());
-        Path expectedWorkspace = workspacesRoot.toAbsolutePath().normalize().resolve("run-box");
+        RunRecord resumed = storeAfterRestart.load("run-box").orElseThrow();
+        assertEquals(
+                storeBeforeCrash.load("run-box").orElseThrow().conversationId,
+                resumed.conversationId,
+                "the resumed run must still know which conversation it belongs to"
+        );
+        Path expectedWorkspace = workspacesRoot.toAbsolutePath().normalize()
+                .resolve("conversations")
+                .resolve(resumed.conversationId);
         assertEquals(List.of(expectedWorkspace, expectedWorkspace), seenWorkspaces);
     }
 

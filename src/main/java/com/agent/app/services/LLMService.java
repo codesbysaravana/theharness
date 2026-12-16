@@ -1,6 +1,11 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.conversations.ConversationRecord;
+import com.agent.app.conversations.ConversationService;
+import com.agent.app.conversations.ConversationStore;
+import com.agent.app.conversations.InMemoryConversationStore;
+import com.agent.app.conversations.Turn;
 import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCall;
@@ -98,6 +103,7 @@ public class LLMService {
     private final RunStore runStore;
     private final RunEventBus eventBus;
     private final WorkspaceManager workspaceManager;
+    private final ConversationService conversations;
     private final SandboxExecutor sandboxExecutor;
     private final int maxToolSteps;
     private final Duration runWallClock;
@@ -126,6 +132,16 @@ public class LLMService {
             WorkspaceManager workspaceManager,
             SandboxExecutor sandboxExecutor
     ) {
+        this(toolRegistry, runStore, workspaceManager, sandboxExecutor, new InMemoryConversationStore());
+    }
+
+    public LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore
+    ) {
         this(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build(),
@@ -140,7 +156,8 @@ public class LLMService {
                 Config.getRunWallClock(),
                 Clock.systemUTC(),
                 Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble());
+                () -> ThreadLocalRandom.current().nextDouble(),
+                conversationStore);
     }
 
     LLMService(HttpClient httpClient, String apiKey) {
@@ -182,12 +199,35 @@ public class LLMService {
                 eventBus,
                 workspaceManager,
                 sandboxExecutor,
+                new InMemoryConversationStore()
+        );
+    }
+
+    protected LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore
+    ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                sandboxExecutor,
                 Config.getMaxConcurrentRuns(),
                 Config.getMaxToolSteps(),
                 Config.getRunWallClock(),
                 Clock.systemUTC(),
                 Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble()
+                () -> ThreadLocalRandom.current().nextDouble(),
+                conversationStore
         );
     }
 
@@ -260,6 +300,40 @@ public class LLMService {
             BackoffSleeper sleeper,
             DoubleSupplier jitterSource
     ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                sandboxExecutor,
+                maxConcurrentRuns,
+                maxToolSteps,
+                runWallClock,
+                clock,
+                sleeper,
+                jitterSource,
+                new InMemoryConversationStore()
+        );
+    }
+
+    LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            int maxConcurrentRuns,
+            int maxToolSteps,
+            Duration runWallClock,
+            Clock clock,
+            BackoffSleeper sleeper,
+            DoubleSupplier jitterSource,
+            ConversationStore conversationStore
+    ) {
         if (maxConcurrentRuns < 1) {
             throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
         }
@@ -280,6 +354,10 @@ public class LLMService {
         this.maxToolSteps = maxToolSteps;
         this.runWallClock = runWallClock;
         this.clock = clock != null ? clock : Clock.systemUTC();
+        this.conversations = new ConversationService(
+                conversationStore != null ? conversationStore : new InMemoryConversationStore(),
+                this.clock
+        );
         this.runSemaphore = new Semaphore(maxConcurrentRuns);
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
@@ -312,14 +390,25 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
-        return supplyWithPermit(() -> runStart(runId, prompt, null));
+        return supplyWithPermit(() -> runStart(runId, prompt, null, null));
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
         if (userId == null) {
             return startAsync(runId, prompt);
         }
-        return supplyWithPermit(() -> runStart(runId, prompt, userId));
+        return supplyWithPermit(() -> runStart(runId, prompt, userId, null));
+    }
+
+    /**
+     * Starts a run as a new turn of an existing conversation. A blank conversation id means "start a
+     * new conversation for this prompt", which is what every other start overload does.
+     */
+    public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId, String conversationId) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return startAsync(runId, prompt, userId);
+        }
+        return supplyWithPermit(() -> runStart(runId, prompt, userId, conversationId));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId) {
@@ -475,6 +564,7 @@ public class LLMService {
                     reloaded.error
             ));
             saveState(reloaded);
+            recordTurnOutcome(reloaded);
             return reloaded;
         }
     }
@@ -504,15 +594,19 @@ public class LLMService {
     }
 
     public RunResult start(String runId, String prompt, String userId) throws Exception {
+        return start(runId, prompt, userId, null);
+    }
+
+    public RunResult start(String runId, String prompt, String userId, String conversationId) throws Exception {
         acquireRunPermit();
         try {
-            return runStart(runId, prompt, userId);
+            return runStart(runId, prompt, userId, conversationId);
         } finally {
             runSemaphore.release();
         }
     }
 
-    private RunResult runStart(String runId, String prompt, String userId) throws Exception {
+    private RunResult runStart(String runId, String prompt, String userId, String conversationId) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
@@ -521,8 +615,15 @@ public class LLMService {
         }
 
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+            ConversationRecord conversation = (conversationId == null || conversationId.isBlank())
+                    ? conversations.create(userId, prompt)
+                    : conversations.require(conversationId, userId);
+            Turn turn = conversations.startTurn(conversation.conversationId, runId, prompt);
+
             RunRecord record = new RunRecord(runId, prompt);
             record.userId = userId;
+            record.conversationId = conversation.conversationId;
+            record.turnId = turn.turnId();
             saveState(record);
             return continueRun(record, false);
         }
@@ -690,6 +791,7 @@ public class LLMService {
                     record.endedAt = clock.millis();
                     releaseSandbox(record);
                     saveState(record);
+                    recordTurnOutcome(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
 
@@ -729,6 +831,7 @@ public class LLMService {
                     e.getMessage()
             ));
             saveState(record);
+            recordTurnOutcome(record);
             throw e;
         } finally {
             activeDeadlineMs.remove();
@@ -762,6 +865,7 @@ public class LLMService {
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
         saveState(record);
+        recordTurnOutcome(record);
         throw new CancellationException("Run cancelled by user");
     }
 
@@ -927,7 +1031,7 @@ public class LLMService {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
                     : mapper.readTree(rawArgs);
-            Path workspace = workspaceManager.ensureWorkspace(record.runId);
+            Path workspace = workspaceFor(record);
             Tool.Context context = new Tool.Context(
                     record.runId,
                     workspace,
@@ -941,6 +1045,38 @@ public class LLMService {
         } finally {
             active.cancelHook.set(null);
             stdoutBatcher.flush();
+        }
+    }
+
+    /**
+     * The workspace belongs to the conversation, so the second turn of a conversation starts where the
+     * first one left off. A record from before conversations existed still resolves by run id.
+     */
+    private Path workspaceFor(RunRecord record) {
+        if (record.conversationId != null && !record.conversationId.isBlank()) {
+            return workspaceManager.ensureConversationWorkspace(record.conversationId);
+        }
+        return workspaceManager.ensureWorkspace(record.runId);
+    }
+
+    /**
+     * Copies the outcome of a run onto its turn. The run record stays the authority for the execution;
+     * a conversation store that cannot be written must not fail a run that already finished.
+     */
+    private void recordTurnOutcome(RunRecord record) {
+        if (record.conversationId == null || record.turnId == null) {
+            return;
+        }
+        try {
+            conversations.finishTurn(
+                    record.conversationId,
+                    record.turnId,
+                    record.status,
+                    record.finalResponse,
+                    record.error
+            );
+        } catch (RuntimeException e) {
+            System.err.println("Could not record the outcome of run " + record.runId + ": " + e.getMessage());
         }
     }
 
@@ -1086,6 +1222,8 @@ public class LLMService {
         RunRecord copy = new RunRecord();
         copy.runId = source.runId;
         copy.userId = source.userId;
+        copy.conversationId = source.conversationId;
+        copy.turnId = source.turnId;
         copy.status = source.status;
         copy.step = source.step;
         copy.lastResponseId = source.lastResponseId;

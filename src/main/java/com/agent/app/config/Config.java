@@ -112,6 +112,11 @@ public class Config {
         return parsed;
     }
 
+    public static Path getConversationStoreDir() {
+        String value = get("CONVERSATIONS_DIR");
+        return Path.of(value == null || value.isBlank() ? "conversations" : value.trim());
+    }
+
     public static Path getSandboxWorkspaceDir() {
         String value = get("SANDBOX_WORKSPACE_DIR");
         return Path.of(value == null || value.isBlank() ? "workspaces" : value.trim());

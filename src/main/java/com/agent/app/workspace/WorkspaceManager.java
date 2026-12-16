@@ -17,14 +17,20 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * Owns durable run workspace directories on the host volume ({@code workspaces/<runId>}).
+ * Owns durable workspace directories on the host volume.
+ *
+ * A workspace belongs to a conversation ({@code conversations/<conversationId>}), so the second turn
+ * of a conversation finds the files the first turn made. Directories made before conversations
+ * existed are {@code <runId>} and are moved by {@code ConversationMigration}.
  *
  * Workspaces survive container eviction and harness restarts; every path read or written by host
- * tools is confined to the run's workspace root after symlink resolution.
+ * tools is confined to the conversation's workspace root after symlink resolution.
  */
 public final class WorkspaceManager {
 
     public static final String CONTAINER_WORKSPACE_MOUNT = "/workspace";
+    /** Directory under the workspace root that holds one directory per conversation. */
+    public static final String CONVERSATIONS_DIR = "conversations";
     private static final Pattern SAFE_RUN_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}");
 
     private final Path workspaceRoot;
@@ -59,8 +65,31 @@ public final class WorkspaceManager {
         return dir;
     }
 
+    /** The directory that holds one workspace per conversation. */
+    public Path conversationRoot() {
+        return workspaceRoot.resolve(CONVERSATIONS_DIR);
+    }
+
+    public Path workspaceForConversation(String conversationId) {
+        String validId = validateRunId(conversationId);
+        Path dir = conversationRoot().resolve(validId).normalize();
+        if (!dir.startsWith(workspaceRoot)) {
+            throw new IllegalArgumentException("conversationId escapes the workspace root: " + conversationId);
+        }
+        return dir;
+    }
+
     public Path ensureWorkspace(String runId) {
         Path dir = workspaceFor(runId);
+        return prepareDirectory(dir, runId);
+    }
+
+    public Path ensureConversationWorkspace(String conversationId) {
+        Path dir = workspaceForConversation(conversationId);
+        return prepareDirectory(dir, conversationId);
+    }
+
+    private Path prepareDirectory(Path dir, String ownerId) {
         try {
             Files.createDirectories(workspaceRoot);
             Files.createDirectories(dir);
@@ -74,12 +103,21 @@ public final class WorkspaceManager {
             Path realRoot = workspaceRoot.toRealPath();
             Path realDir = dir.toRealPath();
             if (!realDir.startsWith(realRoot)) {
-                throw new IllegalArgumentException("Workspace symlink escapes root: " + runId);
+                throw new IllegalArgumentException("Workspace symlink escapes root: " + ownerId);
             }
             return realDir;
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to prepare workspace for " + runId, e);
+            throw new UncheckedIOException("Failed to prepare workspace for " + ownerId, e);
         }
+    }
+
+    /**
+     * Resolves {@code rawPath} strictly inside a conversation's workspace. Accepts workspace-relative
+     * paths or {@code /workspace/...} paths; rejects other absolute paths, traversal, and symlinks
+     * pointing outside the workspace.
+     */
+    public Path resolveConversationPath(String conversationId, String rawPath) {
+        return resolveInDirectory(ensureConversationWorkspace(conversationId), rawPath);
     }
 
     /**
@@ -129,22 +167,36 @@ public final class WorkspaceManager {
     }
 
     /**
-     * Deletes expired workspace directories for runs that are no longer active. Run history in
-     * {@code runs/} is kept untouched.
+     * Deletes expired workspace directories that no active conversation or run is using. Run history
+     * in {@code runs/} is kept untouched, and the {@code conversations} directory itself is never a
+     * candidate.
      */
-    public int pruneExpired(Set<String> activeRunIds, long nowMillis, Duration retention) {
+    public int pruneExpired(Set<String> activeIds, long nowMillis, Duration retention) {
         Objects.requireNonNull(retention, "retention must not be null");
         if (!Files.isDirectory(workspaceRoot)) {
             return 0;
         }
-        Set<String> active = activeRunIds == null ? Set.of() : activeRunIds;
+        Set<String> active = activeIds == null ? Set.of() : activeIds;
         long cutoffMillis = nowMillis - retention.toMillis();
         int pruned = 0;
 
-        try (Stream<Path> dirs = Files.list(workspaceRoot)) {
+        pruned += pruneDirectoriesUnder(workspaceRoot, active, cutoffMillis, CONVERSATIONS_DIR);
+        Path conversations = conversationRoot();
+        if (Files.isDirectory(conversations)) {
+            pruned += pruneDirectoriesUnder(conversations, active, cutoffMillis, null);
+        }
+        return pruned;
+    }
+
+    private static int pruneDirectoriesUnder(Path parent, Set<String> active, long cutoffMillis, String skipName) {
+        int pruned = 0;
+        try (Stream<Path> dirs = Files.list(parent)) {
             for (Path dir : dirs.filter(Files::isDirectory).toList()) {
-                String runId = dir.getFileName().toString();
-                if (active.contains(runId)) {
+                String name = dir.getFileName().toString();
+                if (skipName != null && skipName.equals(name)) {
+                    continue;
+                }
+                if (active.contains(name)) {
                     continue;
                 }
                 if (latestModifiedMillis(dir) <= cutoffMillis) {
@@ -153,7 +205,7 @@ public final class WorkspaceManager {
                 }
             }
         } catch (IOException e) {
-            System.err.println("Could not prune expired workspaces: " + e.getMessage());
+            System.err.println("Could not prune expired workspaces under " + parent + ": " + e.getMessage());
         }
         return pruned;
     }

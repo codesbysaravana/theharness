@@ -1,6 +1,7 @@
 package com.agent.app.handlers;
 
 import com.agent.app.auth.AuthFilter;
+import com.agent.app.conversations.ConversationRecord;
 import com.agent.app.auth.AuthVerifier.AuthPrincipal;
 import com.agent.app.router.RouteHandler;
 import com.agent.app.router.Router;
@@ -82,9 +83,22 @@ public class OpenaiHandler implements RouteHandler {
         } else {
             runId = UUID.randomUUID().toString();
         }
+        String requestedConversationId = json.path("conversation_id").asText("");
+        String conversationId = null;
+        if (!requestedConversationId.isBlank()) {
+            try {
+                conversationId = ConversationRecord.validateConversationId(requestedConversationId.trim());
+            } catch (IllegalArgumentException e) {
+                sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(runId, e.getMessage()), keepAlive);
+                return;
+            }
+        }
+
         String userId = callerUserId(ctx);
         boolean async = json.path("async").asBoolean(false);
-        CompletableFuture<RunResult> future = llmService.startAsync(runId, prompt, userId);
+        CompletableFuture<RunResult> future = conversationId == null
+                ? llmService.startAsync(runId, prompt, userId)
+                : llmService.startAsync(runId, prompt, userId, conversationId);
 
         if (async) {
             if (future.isCompletedExceptionally()) {
@@ -519,6 +533,12 @@ public class OpenaiHandler implements RouteHandler {
         node.put("run_id", run.runId);
         if (run.userId != null) {
             node.put("user_id", run.userId);
+        }
+        if (run.conversationId != null) {
+            node.put("conversation_id", run.conversationId);
+        }
+        if (run.turnId != null) {
+            node.put("turn_id", run.turnId);
         }
         node.put("status", run.status != null ? run.status.name() : null);
         node.put("step", run.step);

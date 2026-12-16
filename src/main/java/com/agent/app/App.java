@@ -8,6 +8,9 @@ import java.util.Set;
 import com.agent.app.auth.AuthFilter;
 import com.agent.app.auth.AuthVerifier;
 import com.agent.app.config.Config;
+import com.agent.app.conversations.ConversationMigration;
+import com.agent.app.conversations.ConversationStore;
+import com.agent.app.conversations.FileConversationStore;
 import com.agent.app.handlers.OpenaiHandler;
 
 import com.agent.app.router.DispatcherHandler;
@@ -71,9 +74,11 @@ public class App {
         tools.register(DockerCommandTool.create(sandboxExecutor, workspaces));
 
         RunStore runStore = new FileRunStore();
+        ConversationStore conversationStore = new FileConversationStore(Config.getConversationStoreDir());
         reapOrphanedSandboxes(runStore, sandboxExecutor);
+        migrateLegacyRuns(runStore, conversationStore, workspaces);
         pruneExpiredWorkspaces(runStore, workspaces);
-        LLMService llmService = new LLMService(tools, runStore, workspaces, sandboxExecutor);
+        LLMService llmService = new LLMService(tools, runStore, workspaces, sandboxExecutor, conversationStore);
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
@@ -174,14 +179,34 @@ public class App {
         return reaped;
     }
 
+    /**
+     * Runs written before conversations existed get a conversation of their own and have their
+     * workspace directory moved under it, so the rest of the harness only has to know about one shape.
+     */
+    private static void migrateLegacyRuns(
+            RunStore runStore,
+            ConversationStore conversationStore,
+            WorkspaceManager workspaces
+    ) {
+        ConversationMigration.Result migrated =
+                ConversationMigration.migrate(runStore, conversationStore, workspaces);
+        if (migrated.changedAnything()) {
+            System.out.println("Migrated " + migrated.conversationsCreated()
+                    + " run(s) onto conversations, moved " + migrated.workspacesMoved() + " workspace(s)");
+        }
+    }
+
     private static void pruneExpiredWorkspaces(RunStore runStore, WorkspaceManager workspaces) {
-        Set<String> activeRunIds = new HashSet<>();
+        Set<String> activeIds = new HashSet<>();
         for (RunRecord record : runStore.listAll()) {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
-                activeRunIds.add(record.runId);
+                if (record.conversationId != null && !record.conversationId.isBlank()) {
+                    activeIds.add(record.conversationId);
+                }
+                activeIds.add(record.runId);
             }
         }
-        int pruned = workspaces.pruneExpired(activeRunIds, System.currentTimeMillis(), Config.getWorkspaceRetention());
+        int pruned = workspaces.pruneExpired(activeIds, System.currentTimeMillis(), Config.getWorkspaceRetention());
         if (pruned > 0) {
             System.out.println("Pruned " + pruned + " expired workspace directory(ies)");
         }
