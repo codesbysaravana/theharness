@@ -231,6 +231,51 @@ class LLMServiceTest {
     }
 
     @Test
+    void everyRequestInARunCarriesTheStandingInstructions() throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("add", "Adds two numbers", null, args -> "5"));
+
+        List<ObjectNode> capturedRequests = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", registry) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                capturedRequests.add(body);
+                if (capturedRequests.size() == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "add", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        service.generate("What is in this repository?");
+
+        assertEquals(2, capturedRequests.size(), "one seeded request and one chained request");
+        for (ObjectNode body : capturedRequests) {
+            assertEquals(LLMService.INSTRUCTIONS, body.path("instructions").asText(),
+                    "every request carries the instructions; previous_response_id does not carry them forward");
+        }
+        assertEquals("resp_1", capturedRequests.get(1).path("previous_response_id").asText());
+        assertTrue(LLMService.INSTRUCTIONS.contains("has to come from a tool result in this run"),
+                "a claim about a repository, site or file needs a tool result behind it");
+        assertTrue(LLMService.INSTRUCTIONS.contains("Never fill that gap"),
+                "a failed or empty tool is reported, not replaced with what is usually true");
+    }
+
+    @Test
     void startWritesRunningRecordBeforeToolExecutes() throws Exception {
         Map<String, RunRecord> persisted = new HashMap<>();
         RunStore store = testStore(persisted);

@@ -75,6 +75,31 @@ public class LLMService {
 
     public static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
     private static final URI RESPONSES_URI = URI.create("https://api.openai.com/v1/responses");
+
+    /**
+     * The only standing guidance the model gets. Without it a run has no rule that says a fact has to
+     * come from a tool, so a question about a repository it never read gets answered from memory in the
+     * shape of a confident summary. Top-level instructions are not carried across
+     * {@code previous_response_id}, so every request in a run sends them again.
+     */
+    static final String INSTRUCTIONS = """
+            You are a coding agent working inside one sandboxed Linux container with a persistent /workspace.
+            You act only through the tools you are given.
+
+            Ground every claim in a tool result from this run. Anything you say about a repository, a website,
+            a file, a command's output or an API has to come from a tool result in this run. You cannot see the
+            user's machine, the internet or any repository unless a tool showed it to you.
+
+            When a tool fails, exits non-zero, comes back empty, or you cannot reach what the user asked about,
+            say exactly what failed and what you could not check, then stop. Never fill that gap with what is
+            typical, likely or usually the case, and never present a guess as a fact about the code.
+
+            If the sandbox cannot reach the network, use fetch_url to read a public page and git_clone to bring
+            a public repository into /workspace; both run on the harness host. Then read it with read_file or
+            run_command.
+
+            Prefer read_file, write_file and edit_file over shell commands when reading or editing files.
+            """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final int MAX_HTTP_RETRIES = 3;
     private static final long INITIAL_BACKOFF_MS = 500L;
@@ -735,6 +760,7 @@ public class LLMService {
 
                 ObjectNode body = mapper.createObjectNode();
                 body.put("model", "gpt-4o-mini");
+                body.put("instructions", INSTRUCTIONS);
                 if (!toolRegistry.isEmpty()) {
                     body.set("tools", toolRegistry.toToolsJson(mapper));
                 }
