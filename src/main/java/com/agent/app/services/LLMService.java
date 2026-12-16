@@ -927,7 +927,7 @@ public class LLMService {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
                     : mapper.readTree(rawArgs);
-            Path workspace = workspaceManager.workspaceFor(record.runId);
+            Path workspace = workspaceManager.ensureWorkspace(record.runId);
             Tool.Context context = new Tool.Context(
                     record.runId,
                     workspace,
