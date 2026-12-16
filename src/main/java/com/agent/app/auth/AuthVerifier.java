@@ -18,7 +18,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
@@ -39,10 +38,7 @@ public class AuthVerifier {
         }
     }
 
-    private record CachedValidation(AuthPrincipal principal, Instant validUntil) {}
-
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
-    private static final Duration DEFAULT_CACHE_TTL = Duration.ofSeconds(30);
     private static final Map<String, String> JWT_TO_JCA_ALG = Map.of(
             "HS256", "HmacSHA256",
             "HS384", "HmacSHA384",
@@ -53,20 +49,17 @@ public class AuthVerifier {
     private final URI validateUri;
     private final HttpClient httpClient;
     private final ObjectMapper mapper;
-    private final Duration cacheTtl;
-    private final ConcurrentHashMap<String, CachedValidation> sessionCache = new ConcurrentHashMap<>();
 
     public AuthVerifier(String jwtSecret, String authServiceBaseUrl) {
         this(
                 jwtSecret,
                 URI.create(Objects.requireNonNull(authServiceBaseUrl, "authServiceBaseUrl must not be null")
                         .replaceAll("/+$", "") + "/validate"),
-                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build(),
-                DEFAULT_CACHE_TTL
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
         );
     }
 
-    AuthVerifier(String jwtSecret, URI validateUri, HttpClient httpClient, Duration cacheTtl) {
+    AuthVerifier(String jwtSecret, URI validateUri, HttpClient httpClient) {
         if (jwtSecret == null || jwtSecret.isBlank()) {
             throw new IllegalStateException("JWT_SECRET is not set");
         }
@@ -77,7 +70,6 @@ public class AuthVerifier {
         this.jwtSecretBytes = bytes;
         this.validateUri = Objects.requireNonNull(validateUri, "validateUri must not be null");
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
-        this.cacheTtl = Objects.requireNonNull(cacheTtl, "cacheTtl must not be null");
         this.mapper = new ObjectMapper();
     }
 
@@ -104,21 +96,10 @@ public class AuthVerifier {
 
         AuthPrincipal localPrincipal = verifyJwtLocally(token);
 
-        if (!cacheTtl.isZero() && !cacheTtl.isNegative()) {
-            CachedValidation cached = sessionCache.get(localPrincipal.sid());
-            if (cached != null && Instant.now().isBefore(cached.validUntil())) {
-                return cached.principal();
-            }
-            if (cached != null) {
-                sessionCache.remove(localPrincipal.sid(), cached);
-            }
-        }
-
-        AuthPrincipal validated = callValidateEndpoint(token, localPrincipal);
-        if (!cacheTtl.isZero() && !cacheTtl.isNegative()) {
-            sessionCache.put(validated.sid(), new CachedValidation(validated, Instant.now().plus(cacheTtl)));
-        }
-        return validated;
+        // Every request asks the auth service whether the session is still alive. A signature check
+        // alone cannot see a logout, so a revoked token would keep working for as long as the JWT
+        // has left to run. That check is the only thing that ends a session before it expires.
+        return callValidateEndpoint(token, localPrincipal);
     }
 
     private AuthPrincipal verifyJwtLocally(String token) {
@@ -187,7 +168,6 @@ public class AuthVerifier {
         }
 
         if (response.statusCode() == 401) {
-            sessionCache.remove(localPrincipal.sid());
             String reason = extractReason(response.body(), "Session expired or revoked");
             throw new AuthException(401, reason);
         }
@@ -198,7 +178,6 @@ public class AuthVerifier {
         try {
             JsonNode body = mapper.readTree(response.body());
             if (!body.path("valid").asBoolean(false)) {
-                sessionCache.remove(localPrincipal.sid());
                 throw new AuthException(401, extractReason(response.body(), "Session expired or revoked"));
             }
             String userId = body.path("userId").asText(localPrincipal.userId());
