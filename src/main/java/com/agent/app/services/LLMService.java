@@ -1,6 +1,7 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.conversations.ConversationCompactor;
 import com.agent.app.conversations.ConversationRecord;
 import com.agent.app.conversations.ConversationService;
 import com.agent.app.conversations.ConversationStore;
@@ -104,6 +105,7 @@ public class LLMService {
     private final RunEventBus eventBus;
     private final WorkspaceManager workspaceManager;
     private final ConversationService conversations;
+    private final ConversationCompactor compactor;
     private final SandboxExecutor sandboxExecutor;
     private final int maxToolSteps;
     private final Duration runWallClock;
@@ -358,6 +360,7 @@ public class LLMService {
                 conversationStore != null ? conversationStore : new InMemoryConversationStore(),
                 this.clock
         );
+        this.compactor = new ConversationCompactor(Config.getConversationHistoryTokenBudget());
         this.runSemaphore = new Semaphore(maxConcurrentRuns);
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
@@ -729,7 +732,7 @@ public class LLMService {
                 }
                 String reqMeta = "gpt-4o-mini";
                 if (record.lastResponseId == null) {
-                    body.put("input", record.prompt);
+                    setSeedInput(body, record);
                 } else {
                     body.put("previous_response_id", record.lastResponseId);
                     body.set("input", pendingOutputs);
@@ -1078,6 +1081,56 @@ public class LLMService {
         } catch (RuntimeException e) {
             System.err.println("Could not record the outcome of run " + record.runId + ": " + e.getMessage());
         }
+    }
+
+    /**
+     * The first model call of a turn carries the conversation so far: what the user asked and what the
+     * assistant answered, and nothing else. Tool calls and their output belong to the run that made
+     * them; replaying them would grow every later turn's context with results it cannot act on.
+     *
+     * A conversation that will not load, or a turn with nothing behind it, falls back to the prompt on
+     * its own rather than failing the run over history.
+     */
+    private void setSeedInput(ObjectNode body, RunRecord record) {
+        if (record.conversationId == null || record.turnId == null) {
+            body.put("input", record.prompt);
+            return;
+        }
+        List<Turn> prior;
+        try {
+            prior = conversations.priorTurns(record.conversationId, record.turnId);
+        } catch (RuntimeException e) {
+            System.err.println("Could not read the history of conversation " + record.conversationId
+                    + ": " + e.getMessage());
+            body.put("input", record.prompt);
+            return;
+        }
+        if (prior.isEmpty()) {
+            body.put("input", record.prompt);
+            return;
+        }
+
+        ConversationCompactor.Compaction compaction = compactor.compact(prior);
+        ArrayNode items = mapper.createArrayNode();
+        if (compaction.summary() != null) {
+            items.add(messageItem("system", compaction.summary()));
+        }
+        for (Turn turn : compaction.verbatimTurns()) {
+            items.add(messageItem("user", turn.prompt()));
+            items.add(messageItem("assistant", turn.response()));
+        }
+        items.add(messageItem("user", record.prompt));
+        body.set("input", items);
+    }
+
+    private ObjectNode messageItem(String role, String text) {
+        ObjectNode item = mapper.createObjectNode();
+        item.put("type", "message");
+        item.put("role", role);
+        ObjectNode part = item.putArray("content").addObject();
+        part.put("type", "assistant".equals(role) ? "output_text" : "input_text");
+        part.put("text", text == null ? "" : text);
+        return item;
     }
 
     private final class StdoutBatcher {

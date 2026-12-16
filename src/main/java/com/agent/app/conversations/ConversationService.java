@@ -3,6 +3,7 @@ package com.agent.app.conversations;
 import com.agent.app.runs.RunStatus;
 
 import java.time.Clock;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -72,6 +73,31 @@ public final class ConversationService {
             }
         }
         return Optional.empty();
+    }
+
+    /**
+     * The turns that came before {@code turnId}, oldest first, keeping only the ones that produced an
+     * answer. A turn whose run failed has nothing to hand on, and an unfinished one is the turn being
+     * run right now.
+     */
+    public List<Turn> priorTurns(String conversationId, String turnId) {
+        if (conversationId == null) {
+            return List.of();
+        }
+        ConversationRecord record = store.load(conversationId).orElse(null);
+        if (record == null || record.turns == null) {
+            return List.of();
+        }
+        List<Turn> prior = new java.util.ArrayList<>();
+        for (Turn turn : record.turns) {
+            if (turnId != null && turn.turnId().equals(turnId)) {
+                break;
+            }
+            if (turn.status() == RunStatus.COMPLETED && turn.response() != null && !turn.response().isBlank()) {
+                prior.add(turn);
+            }
+        }
+        return prior;
     }
 
     public Turn startTurn(String conversationId, String runId, String prompt) {
