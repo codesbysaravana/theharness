@@ -48,6 +48,19 @@ public class Config {
         return getOrDefault("SANDBOX_NETWORK", "none");
     }
 
+    /**
+     * Hosts {@code fetch_url} and {@code git_clone} may read from, comma separated, with
+     * {@code *.example.com} matching subdomains. Unset means the built-in public GitHub set; anything set
+     * replaces that list entirely, so a deployment names exactly what a run may read.
+     */
+    public static java.util.List<String> getFetchAllowedHosts() {
+        java.util.List<String> configured =
+                com.agent.app.tools.HostFetchTools.parseHosts(get("FETCH_ALLOWED_HOSTS"));
+        return configured.isEmpty()
+                ? com.agent.app.tools.HostFetchTools.DEFAULT_HOSTS
+                : java.util.List.copyOf(configured);
+    }
+
     public static String getSandboxMemory() {
         return getOrDefault("SANDBOX_MEMORY", "1g");
     }

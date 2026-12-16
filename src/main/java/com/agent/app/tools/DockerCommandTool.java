@@ -109,8 +109,17 @@ public final class DockerCommandTool {
                     } catch (Exception e) {
                         return "Error executing docker command: " + e.getMessage();
                     }
-                }
+                },
+                DockerCommandTool::isFailure
         );
+    }
+
+    /**
+     * Anything that is not a clean exit is a failure: a non-zero code, a timeout, a cancel, or a command
+     * the tool refused to run. The header {@link #formatResult} writes is the whole test.
+     */
+    static boolean isFailure(String output) {
+        return output == null || !output.startsWith("exit_code: 0");
     }
 
     private static String describe(SandboxSpec spec) {

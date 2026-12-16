@@ -74,7 +74,35 @@ public class LLMService {
     }
 
     public static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
+
+    /** How a failed tool call is handed back to the model, so it cannot read the result as success. */
+    static final String FAILED_TOOL_OUTPUT_PREFIX = "TOOL FAILED\n";
     private static final URI RESPONSES_URI = URI.create("https://api.openai.com/v1/responses");
+
+    /**
+     * The only standing guidance the model gets. Without it a run has no rule that says a fact has to
+     * come from a tool, so a question about a repository it never read gets answered from memory in the
+     * shape of a confident summary. Top-level instructions are not carried across
+     * {@code previous_response_id}, so every request in a run sends them again.
+     */
+    static final String INSTRUCTIONS = """
+            You are a coding agent working inside one sandboxed Linux container with a persistent /workspace.
+            You act only through the tools you are given.
+
+            Ground every claim in a tool result from this run. Anything you say about a repository, a website,
+            a file, a command's output or an API has to come from a tool result in this run. You cannot see the
+            user's machine, the internet or any repository unless a tool showed it to you.
+
+            When a tool fails, exits non-zero, comes back empty, or you cannot reach what the user asked about,
+            say exactly what failed and what you could not check, then stop. Never fill that gap with what is
+            typical, likely or usually the case, and never present a guess as a fact about the code.
+
+            If the sandbox cannot reach the network, use fetch_url to read a public page and git_clone to bring
+            a public repository into /workspace; both run on the harness host. Then read it with read_file or
+            run_command.
+
+            Prefer read_file, write_file and edit_file over shell commands when reading or editing files.
+            """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final int MAX_HTTP_RETRIES = 3;
     private static final long INITIAL_BACKOFF_MS = 500L;
@@ -735,6 +763,7 @@ public class LLMService {
 
                 ObjectNode body = mapper.createObjectNode();
                 body.put("model", "gpt-4o-mini");
+                body.put("instructions", INSTRUCTIONS);
                 if (!toolRegistry.isEmpty()) {
                     body.set("tools", toolRegistry.toToolsJson(mapper));
                 }
@@ -979,9 +1008,11 @@ public class LLMService {
             checkWallClock(deadlineMs);
             ToolCall call = record.currentToolCalls.get(i);
             String result;
+            boolean failed;
 
             if (call.status() == ToolCallStatus.COMPLETED || call.status() == ToolCallStatus.FAILED) {
                 result = call.output();
+                failed = call.status() == ToolCallStatus.FAILED;
             } else {
                 if (call.status() == ToolCallStatus.RUNNING && !retryRunning) {
                     throw new IllegalStateException(
@@ -1002,10 +1033,12 @@ public class LLMService {
                 emitEvent(record, buildToolTraceEvent(running, null));
 
                 long toolStart = clock.millis();
-                result = runTool(record, call.name(), call.arguments(), active);
+                ToolOutcome outcome = runTool(record, call.name(), call.arguments(), active);
                 long toolLatencyMs = Math.max(0L, clock.millis() - toolStart);
+                result = outcome.output();
+                failed = outcome.failed() || active.cancelled.get();
 
-                ToolCallStatus finalToolStatus = active.cancelled.get()
+                ToolCallStatus finalToolStatus = failed
                         ? ToolCallStatus.FAILED
                         : ToolCallStatus.COMPLETED;
                 ToolCall finished = new ToolCall(
@@ -1026,16 +1059,16 @@ public class LLMService {
             ObjectNode outputItem = mapper.createObjectNode();
             outputItem.put("type", "function_call_output");
             outputItem.put("call_id", call.callId());
-            outputItem.put("output", result);
+            outputItem.put("output", failed ? FAILED_TOOL_OUTPUT_PREFIX + result : result);
             outputs.add(outputItem);
         }
         return outputs;
     }
 
-    private String runTool(RunRecord record, String name, String rawArgs, ActiveRun active) {
+    private ToolOutcome runTool(RunRecord record, String name, String rawArgs, ActiveRun active) {
         Tool tool = toolRegistry.get(name);
         if (tool == null) {
-            return "Unknown tool: " + name;
+            return new ToolOutcome("Unknown tool: " + name, true);
         }
         StdoutBatcher stdoutBatcher = new StdoutBatcher(record);
         try {
@@ -1050,9 +1083,10 @@ public class LLMService {
                     hook -> active.cancelHook.set(hook),
                     active.cancelled::get
             );
-            return tool.handler().apply(context, args);
+            String output = tool.handler().apply(context, args);
+            return new ToolOutcome(output == null ? "" : output, tool.isFailure(output));
         } catch (Exception e) {
-            return "Tool error: " + e.getMessage();
+            return new ToolOutcome("Tool error: " + e.getMessage(), true);
         } finally {
             active.cancelHook.set(null);
             stdoutBatcher.flush();
@@ -1140,6 +1174,9 @@ public class LLMService {
         part.put("text", text == null ? "" : text);
         return item;
     }
+
+    /** What one tool call produced, and whether the tool says that was a failure. */
+    private record ToolOutcome(String output, boolean failed) {}
 
     private final class StdoutBatcher {
         private final RunRecord record;

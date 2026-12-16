@@ -1,12 +1,14 @@
 package com.agent.app.tools;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.agent.app.tools.SandboxExecutor.ExecutionResult;
 import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,6 +55,36 @@ class DockerCommandToolTest {
         assertEquals("echo hello", seenCommand.get());
         assertTrue(Files.isDirectory(seenWorkspace.get()));
         assertTrue(seenWorkspace.get().endsWith("run-42"));
+    }
+
+    @Test
+    void aCleanExitIsNotAFailureAndAnythingElseIs(@TempDir Path workspaceRoot) {
+        WorkspaceManager workspaces = new WorkspaceManager(workspaceRoot);
+        ObjectNode args = mapper.createObjectNode().put("command", "git clone https://github.com/owner/name");
+
+        Tool clean = DockerCommandTool.create(spec(workspaceRoot), exitWith(0, "done"), workspaces, Duration.ofSeconds(30));
+        Tool failing = DockerCommandTool.create(spec(workspaceRoot), exitWith(128, "fatal: could not resolve host: github.com"), workspaces, Duration.ofSeconds(30));
+
+        String cleanOutput = clean.handler().apply(new Tool.Context("run-clean"), args);
+        String failedOutput = failing.handler().apply(new Tool.Context("run-failed"), args);
+
+        assertFalse(clean.isFailure(cleanOutput), cleanOutput);
+        assertTrue(failing.isFailure(failedOutput), failedOutput);
+        assertTrue(failing.isFailure("Command timed out after 60s"), "a timeout is a failure");
+        assertTrue(failing.isFailure("Command cancelled"), "a cancel is a failure");
+        assertTrue(failing.isFailure("Error: 'command' must not be blank"), "a refused command is a failure");
+    }
+
+    private static SandboxExecutor exitWith(int exitCode, String output) {
+        return new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+                return new ExecutionResult(exitCode, output, false);
+            }
+
+            @Override public void release(String runId) {}
+            @Override public int sweepOrphans(Set<String> liveRunIds) { return 0; }
+        };
     }
 
     @Test

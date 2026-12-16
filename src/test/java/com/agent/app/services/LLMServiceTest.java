@@ -1,6 +1,7 @@
 package com.agent.app.services;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -231,6 +232,51 @@ class LLMServiceTest {
     }
 
     @Test
+    void everyRequestInARunCarriesTheStandingInstructions() throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("add", "Adds two numbers", null, args -> "5"));
+
+        List<ObjectNode> capturedRequests = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", registry) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                capturedRequests.add(body);
+                if (capturedRequests.size() == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "add", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        service.generate("What is in this repository?");
+
+        assertEquals(2, capturedRequests.size(), "one seeded request and one chained request");
+        for (ObjectNode body : capturedRequests) {
+            assertEquals(LLMService.INSTRUCTIONS, body.path("instructions").asText(),
+                    "every request carries the instructions; previous_response_id does not carry them forward");
+        }
+        assertEquals("resp_1", capturedRequests.get(1).path("previous_response_id").asText());
+        assertTrue(LLMService.INSTRUCTIONS.contains("has to come from a tool result in this run"),
+                "a claim about a repository, site or file needs a tool result behind it");
+        assertTrue(LLMService.INSTRUCTIONS.contains("Never fill that gap"),
+                "a failed or empty tool is reported, not replaced with what is usually true");
+    }
+
+    @Test
     void startWritesRunningRecordBeforeToolExecutes() throws Exception {
         Map<String, RunRecord> persisted = new HashMap<>();
         RunStore store = testStore(persisted);
@@ -280,6 +326,66 @@ class LLMServiceTest {
         assertEquals(ToolCallStatus.RUNNING, observedStatusDuringExecution.get());
         assertEquals("done", result.response());
         assertEquals(RunStatus.COMPLETED, persisted.get(result.runId()).status);
+    }
+
+    @Test
+    void aFailedToolCallIsRecordedAsFailedAndReachesTheModelAsAFailure() throws Exception {
+        Map<String, RunRecord> persisted = new HashMap<>();
+        RunStore store = testStore(persisted);
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool(
+                "git_clone",
+                "Clones a repository",
+                null,
+                args -> "Error: github.com is not on the allowlist. Allowed hosts: example.com"
+        ));
+
+        List<ObjectNode> capturedRequests = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", registry, store) {
+            int calls = 0;
+
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                capturedRequests.add(body);
+                calls++;
+                if (calls == 1) {
+                    return mapper.readTree("""
+                            {
+                              "id": "resp_1",
+                              "output": [
+                                { "type": "function_call", "call_id": "call_1", "name": "git_clone", "arguments": "{}" }
+                              ]
+                            }
+                            """);
+                }
+                return mapper.readTree("""
+                        {
+                          "id": "resp_2",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "I could not clone it." } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        RunResult result = service.start("What is in this repository?");
+
+        String sentBack = capturedRequests.get(1).path("input").get(0).path("output").asText();
+        assertTrue(sentBack.startsWith(LLMService.FAILED_TOOL_OUTPUT_PREFIX), sentBack);
+        assertTrue(sentBack.contains("is not on the allowlist"), sentBack);
+
+        RunRecord record = service.getRun(result.runId(), null);
+        RunRecord.TraceEvent toolEvent = null;
+        for (RunRecord.TraceEvent event : record.events) {
+            if ("tool".equals(event.kind())) {
+                toolEvent = event;
+            }
+        }
+        assertNotNull(toolEvent, "the run record carries the tool call");
+        assertEquals(ToolCallStatus.FAILED, toolEvent.status(), "a failed tool is not recorded as completed");
+        assertEquals(RunStatus.COMPLETED, record.status, "the run finished; it was the tool that failed");
     }
 
     @Test
