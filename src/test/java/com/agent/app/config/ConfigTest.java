@@ -49,4 +49,34 @@ class ConfigTest {
         assertThrows(IllegalStateException.class, () -> Config.parsePositiveLong("RUN_STALE_TIMEOUT_MS", "0", 60_000L));
         assertThrows(IllegalStateException.class, () -> Config.parsePositiveLong("RUN_STALE_TIMEOUT_MS", "abc", 60_000L));
     }
+
+    @Test
+    void modelProviderDefaultsToOpenAiAndAcceptsTheStub() {
+        assertEquals(Config.MODEL_PROVIDER_OPENAI, Config.parseModelProvider(null));
+        assertEquals(Config.MODEL_PROVIDER_OPENAI, Config.parseModelProvider("   "));
+        assertEquals(Config.MODEL_PROVIDER_OPENAI, Config.parseModelProvider("OpenAI"));
+        assertEquals(Config.MODEL_PROVIDER_STUB, Config.parseModelProvider(" STUB "));
+        assertThrows(IllegalStateException.class, () -> Config.parseModelProvider("anthropic"));
+    }
+
+    @Test
+    void theStubRefusesToRunBesideARealKeyUnlessToldTwice() {
+        assertThrows(
+                IllegalStateException.class,
+                () -> Config.checkStubIsDeliberate(Config.MODEL_PROVIDER_STUB, "sk-real", false)
+        );
+        Config.checkStubIsDeliberate(Config.MODEL_PROVIDER_STUB, "sk-real", true);
+        Config.checkStubIsDeliberate(Config.MODEL_PROVIDER_STUB, null, false);
+        Config.checkStubIsDeliberate(Config.MODEL_PROVIDER_STUB, "  ", false);
+        Config.checkStubIsDeliberate(Config.MODEL_PROVIDER_OPENAI, "sk-real", false);
+    }
+
+    @Test
+    void stubFlagParsingIsStrict() {
+        assertTrue(Config.isTrue("true"));
+        assertTrue(Config.isTrue(" TRUE "));
+        assertTrue(Config.isTrue("1"));
+        assertEquals(false, Config.isTrue("yes"));
+        assertEquals(false, Config.isTrue(null));
+    }
 }

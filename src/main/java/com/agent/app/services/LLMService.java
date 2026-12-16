@@ -46,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -113,6 +114,21 @@ public class LLMService {
     private static final long MAX_RETRY_AFTER_MS = 10_000L;
     private static final Set<Integer> RETRYABLE_STATUS_CODES = Set.of(429, 500, 502, 503);
 
+    /** What the stub provider says, so nobody mistakes a stubbed run for a real one in a trace. */
+    static final String STUB_RESPONSE_TEXT = "stub model response";
+
+    /** The stub provider's fixed cost per call: one wait, one input count, one output count. */
+    record StubModelSettings(long delayMs, int inputTokens, int outputTokens) {
+        StubModelSettings {
+            if (delayMs < 0L) {
+                throw new IllegalArgumentException("delayMs must not be negative");
+            }
+            if (inputTokens < 1 || outputTokens < 1) {
+                throw new IllegalArgumentException("token counts must be at least 1");
+            }
+        }
+    }
+
     private static final class ActiveRun {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         final AtomicReference<Runnable> cancelHook = new AtomicReference<>();
@@ -143,6 +159,8 @@ public class LLMService {
     private final Duration runWallClock;
     private final Clock clock;
     private final Semaphore runSemaphore;
+    private final StubModelSettings stubModel;
+    private final AtomicLong stubCalls = new AtomicLong();
     private final BackoffSleeper sleeper;
     private final DoubleSupplier jitterSource;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
@@ -179,7 +197,7 @@ public class LLMService {
         this(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build(),
-                Config.getOpenAiApiKey(),
+                Config.isStubModelProvider() ? null : Config.getOpenAiApiKey(),
                 toolRegistry,
                 runStore,
                 new RunEventBus(),
@@ -191,7 +209,16 @@ public class LLMService {
                 Clock.systemUTC(),
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble(),
-                conversationStore);
+                conversationStore,
+                Config.isStubModelProvider() ? stubSettingsFromConfig() : null);
+    }
+
+    private static StubModelSettings stubSettingsFromConfig() {
+        return new StubModelSettings(
+                Config.getStubModelDelayMs(),
+                Config.getStubModelInputTokens(),
+                Config.getStubModelOutputTokens()
+        );
     }
 
     LLMService(HttpClient httpClient, String apiKey) {
@@ -368,6 +395,75 @@ public class LLMService {
             DoubleSupplier jitterSource,
             ConversationStore conversationStore
     ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                sandboxExecutor,
+                maxConcurrentRuns,
+                maxToolSteps,
+                runWallClock,
+                clock,
+                sleeper,
+                jitterSource,
+                conversationStore,
+                null
+        );
+    }
+
+    LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            int maxConcurrentRuns,
+            int maxToolSteps,
+            BackoffSleeper sleeper,
+            DoubleSupplier jitterSource,
+            StubModelSettings stubModel
+    ) {
+        this(
+                httpClient,
+                apiKey,
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                sandboxExecutor,
+                maxConcurrentRuns,
+                maxToolSteps,
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
+                sleeper,
+                jitterSource,
+                new InMemoryConversationStore(),
+                stubModel
+        );
+    }
+
+    LLMService(
+            HttpClient httpClient,
+            String apiKey,
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            int maxConcurrentRuns,
+            int maxToolSteps,
+            Duration runWallClock,
+            Clock clock,
+            BackoffSleeper sleeper,
+            DoubleSupplier jitterSource,
+            ConversationStore conversationStore,
+            StubModelSettings stubModel
+    ) {
         if (maxConcurrentRuns < 1) {
             throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
         }
@@ -394,6 +490,7 @@ public class LLMService {
         );
         this.compactor = new ConversationCompactor(Config.getConversationHistoryTokenBudget());
         this.runSemaphore = new Semaphore(maxConcurrentRuns);
+        this.stubModel = stubModel;
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
     }
@@ -925,6 +1022,10 @@ public class LLMService {
     }
 
     protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        if (stubModel != null) {
+            return stubResponse();
+        }
+
         Long deadline = activeDeadlineMs.get();
         long remainingMs = deadline != null ? Math.max(1L, deadline - clock.millis()) : 60_000L;
         HttpRequest request = HttpRequest.newBuilder()
@@ -963,6 +1064,35 @@ public class LLMService {
                 throw e;
             }
         }
+    }
+
+    /**
+     * The stub provider's answer: the shape the real Responses API returns, after a fixed wait, with
+     * a fixed token count, so a load test measures this service and nothing upstream of it.
+     */
+    private JsonNode stubResponse() throws InterruptedException {
+        try {
+            sleeper.sleep(stubModel.delayMs());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+
+        ObjectNode root = mapper.createObjectNode();
+        root.put("id", "resp_stub_" + stubCalls.incrementAndGet());
+        root.put("object", "response");
+        root.put("status", "completed");
+        ObjectNode message = root.putArray("output").addObject();
+        message.put("type", "message");
+        message.put("role", "assistant");
+        message.putArray("content").addObject()
+                .put("type", "output_text")
+                .put("text", STUB_RESPONSE_TEXT);
+        ObjectNode usage = root.putObject("usage");
+        usage.put("input_tokens", stubModel.inputTokens());
+        usage.put("output_tokens", stubModel.outputTokens());
+        usage.put("total_tokens", stubModel.inputTokens() + stubModel.outputTokens());
+        return root;
     }
 
     private long computeBackoffMs(int attempt, HttpResponse<String> response) {
