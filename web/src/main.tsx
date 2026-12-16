@@ -11,6 +11,7 @@ import './styles/motion.css';
 import './styles/shell.css';
 import './styles/runs.css';
 import './styles/run.css';
+import './styles/conversations.css';
 import './styles/signin.css';
 
 import App from './App';
