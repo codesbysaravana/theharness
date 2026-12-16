@@ -67,14 +67,30 @@ public record Tool(
              * Called with the container reference once the sandbox is confirmed running and ready for
              * this command, which is the moment a run's startup window closes.
              */
-            Consumer<String> onSandboxReady
+            Consumer<String> onSandboxReady,
+            /**
+             * Called with the milliseconds a run spent waiting for a free container slot, so the
+             * wait shows on the run instead of having to be inferred. Not called when it did not wait.
+             */
+            java.util.function.LongConsumer onSlotWait
     ) {
         public Context(String runId) {
-            this(runId, null, chunk -> {}, hook -> {}, () -> false, ref -> {});
+            this(runId, null, chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {});
         }
 
         public Context(String runId, Path workspace) {
-            this(runId, workspace, chunk -> {}, hook -> {}, () -> false, ref -> {});
+            this(runId, workspace, chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {});
+        }
+
+        public Context(
+                String runId,
+                Path workspace,
+                Consumer<String> onOutputChunk,
+                Consumer<Runnable> onCancelHook,
+                BooleanSupplier isCancelled,
+                Consumer<String> onSandboxReady
+        ) {
+            this(runId, workspace, onOutputChunk, onCancelHook, isCancelled, onSandboxReady, ms -> {});
         }
 
         /** For a tool that does not care when the sandbox became ready. */
@@ -85,7 +101,7 @@ public record Tool(
                 Consumer<Runnable> onCancelHook,
                 BooleanSupplier isCancelled
         ) {
-            this(runId, workspace, onOutputChunk, onCancelHook, isCancelled, ref -> {});
+            this(runId, workspace, onOutputChunk, onCancelHook, isCancelled, ref -> {}, ms -> {});
         }
     }
 }

@@ -203,6 +203,20 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             CancelControl cancelControl,
             Consumer<String> onSandboxReady
     ) throws IOException, InterruptedException {
+        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, onSandboxReady, ms -> {});
+    }
+
+    @Override
+    public ExecutionResult execute(
+            String runId,
+            Path workspace,
+            String command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl,
+            Consumer<String> onSandboxReady,
+            java.util.function.LongConsumer onSlotWait
+    ) throws IOException, InterruptedException {
         Objects.requireNonNull(workspace, "workspace must not be null");
         Objects.requireNonNull(command, "command must not be null");
         Objects.requireNonNull(timeout, "timeout must not be null");
@@ -240,7 +254,13 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                 }
 
                 if (!slot.holdsPermit) {
-                    if (!acquirePermit(cancel)) {
+                    long waitStart = System.nanoTime();
+                    boolean gotSlot = acquirePermit(cancel);
+                    long waitedMs = (System.nanoTime() - waitStart) / 1_000_000L;
+                    if (waitedMs > 0L && onSlotWait != null) {
+                        onSlotWait.accept(waitedMs);
+                    }
+                    if (!gotSlot) {
                         if (cancel.isCancelled()) {
                             return new ExecutionResult(-1, "", false, true);
                         }

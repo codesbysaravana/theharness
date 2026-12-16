@@ -163,9 +163,11 @@ class DockerSandboxExecutorTest {
         executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5));
 
         AtomicReference<ExecutionResult> waiter = new AtomicReference<>();
+        AtomicLong waitedMs = new AtomicLong();
         Thread t = new Thread(() -> {
             try {
-                waiter.set(executor.execute("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5)));
+                waiter.set(executor.execute("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5),
+                        chunk -> {}, SandboxExecutor.CancelControl.NONE, ref -> {}, waitedMs::addAndGet));
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -177,6 +179,7 @@ class DockerSandboxExecutorTest {
         t.join(5_000);
         assertEquals(0, waiter.get().exitCode());
         assertEquals(1, executor.liveContainers());
+        assertTrue(waitedMs.get() >= 250, "the wait is reported, got " + waitedMs.get() + " ms");
     }
 
     @Test

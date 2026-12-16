@@ -1234,7 +1234,8 @@ public class LLMService {
                         if (record.sandboxReadyAt == 0L) {
                             record.sandboxReadyAt = clock.millis();
                         }
-                    }
+                    },
+                    waitedMs -> record.sandboxWaitMs += waitedMs
             );
             String output = tool.handler().apply(context, args);
             return new ToolOutcome(output == null ? "" : output, tool.isFailure(output));
@@ -1493,6 +1494,7 @@ public class LLMService {
         copy.startedAt = source.startedAt;
         copy.admittedAt = source.admittedAt;
         copy.sandboxReadyAt = source.sandboxReadyAt;
+        copy.sandboxWaitMs = source.sandboxWaitMs;
         copy.firstModelCallAt = source.firstModelCallAt;
         copy.firstToolCallAt = source.firstToolCallAt;
         copy.lastHeartbeatAt = source.lastHeartbeatAt;
