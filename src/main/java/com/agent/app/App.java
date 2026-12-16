@@ -23,6 +23,7 @@ import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.DockerSandboxExecutor;
+import com.agent.app.tools.HostFetchTools;
 import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -72,6 +73,9 @@ public class App {
                 argsNode -> ZonedDateTime.now().toString()
         ));
         WorkspaceFileTools.registerAll(tools, workspaces);
+        for (Tool hostTool : HostFetchTools.createAll(workspaces)) {
+            tools.register(hostTool);
+        }
         tools.register(DockerCommandTool.create(sandboxExecutor, workspaces));
 
         RunStore runStore = new FileRunStore();

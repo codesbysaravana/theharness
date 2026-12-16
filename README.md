@@ -186,6 +186,8 @@ docker build -t theharness-sandbox:latest sandbox/
 
 **The network is a choice, not a default.** It is `none`, so a command cannot reach the internet: no data leaves, and nothing can be pulled in. That also means `npm install` and `pip install` fail, which is exactly the kind of build a run often needs. Set `SANDBOX_NETWORK=bridge` when you want that, and the tool description changes with it so the model knows which world it is in. The point is that neither direction happens by accident.
 
+**Getting content in without a network.** `fetch_url` and `git_clone` run on the harness host rather than in the container, so a run can read one public page or pull one public repository into `/workspace` while the sandbox stays on `--network none`. Both refuse any host that is not on `FETCH_ALLOWED_HOSTS`, and a redirect is checked the same way the first request is, so an allowed host cannot hand the fetch to one that is not allowed. Neither sends credentials, and git runs with the host's own git config kept out of it, so a private URL fails instead of reaching for a key that belongs to you. `git_clone` is shallow: depth 1, one branch, no tags, no submodules.
+
 **The workspace outlives the container.** `workspaces/conversations/<conversationId>` on the host is bind-mounted at `/workspace`. The directory is created before the container starts and reused by every run in that conversation, including across a harness restart. Everything outside `/workspace` dies with the container, which is stated in the tool description the model reads.
 
 **Adoption, not duplication.** The container has a deterministic name, `theharness-<runId>`, and carries `app=theharness` and `run_id=<runId>` labels. When the harness comes back with no container id in the run record, it looks the name up and adopts the container that is already running instead of starting a second one. Two sandboxes for one run would mean two filesystems and one of them leaking.
@@ -234,6 +236,7 @@ Read from the environment first, then from a `.env` at the repo root.
 | `AUTH_SERVICE_URL` | `http://localhost:8081` | Where `GET /validate` lives |
 | `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
 | `SANDBOX_NETWORK` | `none` | `none` or `bridge`; anything else is passed to Docker as a network name |
+| `FETCH_ALLOWED_HOSTS` | the public GitHub hosts | Comma-separated hosts `fetch_url` and `git_clone` may read from; `*.example.com` matches subdomains |
 | `SANDBOX_MEMORY` | `1g` | `--memory` and `--memory-swap` |
 | `SANDBOX_CPUS` | `1.0` | `--cpus` |
 | `SANDBOX_PIDS_LIMIT` | `256` | `--pids-limit` |
