@@ -60,8 +60,16 @@ public class Config {
         return getPositiveInt("SANDBOX_PIDS_LIMIT", 256);
     }
 
+    /**
+     * How many runs may be in flight at once. The box this runs on is a t3.xlarge: 4 vCPU and 16 GiB,
+     * a 2 GiB heap for the harness, about 3 GiB for the rest of the stack (nginx, auth, Postgres,
+     * Redis, Prometheus, Grafana), and every sandbox container capped at 1 CPU and 1 GiB. A run is
+     * model-bound (p50 2.8 s of wall clock at the old cap of 4, almost all of it waiting on the
+     * provider) and its container only exists while a tool step runs, so 32 runs fit here. Past
+     * that the box is the limit, not this number.
+     */
     public static int getMaxConcurrentRuns() {
-        return getPositiveInt("MAX_CONCURRENT_RUNS", 4);
+        return getPositiveInt("MAX_CONCURRENT_RUNS", 32);
     }
 
     public static int getMaxToolSteps() {

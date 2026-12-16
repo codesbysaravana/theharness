@@ -242,7 +242,7 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_IDLE_TTL_SECONDS` | `45` | How long a container sits unused before it is evicted |
 | `CONVERSATIONS_DIR` | `conversations` | Where conversation records are written |
 | `CONVERSATION_HISTORY_TOKEN_BUDGET` | `6000` | How much earlier conversation a new turn carries before the older turns are cut down to a digest |
-| `MAX_CONCURRENT_RUNS` | `4` | Max concurrent active runs (`429` with `Retry-After` when full) |
+| `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs (`429` with `Retry-After` when full) |
 | `MAX_TOOL_STEPS` | `12` | Tool calls one run may make before it fails |
 | `RUN_WALL_CLOCK_SECONDS` | `300` | Wall-clock limit for one run |
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
