@@ -549,6 +549,9 @@ public class OpenaiHandler implements RouteHandler {
         if (run.sandboxReadyAt > 0L) {
             node.put("sandbox_ready_at", run.sandboxReadyAt);
         }
+        if (run.queueWaitMs > 0L) {
+            node.put("queue_wait_ms", run.queueWaitMs);
+        }
         if (run.sandboxWaitMs > 0L) {
             node.put("sandbox_wait_ms", run.sandboxWaitMs);
         }

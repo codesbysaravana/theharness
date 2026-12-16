@@ -94,6 +94,12 @@ public class RunRecord {
      * calls. 0 when it never waited, which is the usual case below the container limit.
      */
     public long sandboxWaitMs;
+    /**
+     * Milliseconds this run waited in the run queue for a free slot before it was admitted. 0 when
+     * it started at once. It is not part of {@link #admittedAt} to {@link #sandboxReadyAt}: the clock
+     * for a run's startup starts when the run gets its slot.
+     */
+    public long queueWaitMs;
     /** When the first model call of the run was sent. 0 before that happens. */
     public long firstModelCallAt;
     /** When the first tool call of the run started. 0 on a run that never called a tool. */

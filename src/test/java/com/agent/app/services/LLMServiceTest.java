@@ -1,6 +1,7 @@
 package com.agent.app.services;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -827,6 +828,7 @@ class LLMServiceTest {
             }
         };
 
+        service.configureQueue(0, Duration.ofSeconds(1));
         CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
         assertTrue(entered.await(5, TimeUnit.SECONDS));
 
@@ -842,6 +844,91 @@ class LLMServiceTest {
 
         RunResult third = service.startAsync("run-3", "hi").get(5, TimeUnit.SECONDS);
         assertEquals("ok", third.response());
+    }
+
+    @Test
+    void aFullRunLimitQueuesTheNextRunsInOrderAndRefusesPastTheQueueLimit() throws Exception {
+        RunStore store = testStore(new HashMap<>());
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch allowFinish = new CountDownLatch(1);
+        List<String> order = java.util.Collections.synchronizedList(new ArrayList<>());
+
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                entered.countDown();
+                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+                return mapper.readTree("""
+                        { "id": "resp_1", "output": [
+                          { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
+                        """);
+            }
+        };
+        service.configureQueue(2, Duration.ofSeconds(10));
+
+        CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        assertEquals(1, service.activeRuns());
+        assertEquals(0, service.queueDepth());
+
+        CompletableFuture<RunResult> second = service.startAsync("run-2", "hi").whenComplete((r, e) -> order.add("run-2"));
+        CompletableFuture<RunResult> third = service.startAsync("run-3", "hi").whenComplete((r, e) -> order.add("run-3"));
+        assertEquals(2, service.queueDepth());
+        assertFalse(second.isDone());
+
+        CompletableFuture<RunResult> refused = service.startAsync("run-4", "hi");
+        CompletionException full = assertThrows(CompletionException.class, refused::join);
+        assertTrue(full.getCause() instanceof RunCapacityException);
+        assertTrue(full.getCause().getMessage().contains("queue is full"), full.getCause().getMessage());
+        assertEquals(2, service.queueDepth(), "a refused run does not take a queue place");
+        assertTrue(store.load("run-4").isEmpty());
+
+        allowFinish.countDown();
+        assertEquals("ok", first.get(5, TimeUnit.SECONDS).response());
+        assertEquals("ok", second.get(5, TimeUnit.SECONDS).response());
+        assertEquals("ok", third.get(5, TimeUnit.SECONDS).response());
+        assertEquals(0, service.queueDepth());
+        assertEquals(0, service.activeRuns());
+        assertEquals(List.of("run-2", "run-3"), order, "queued runs start in arrival order");
+        assertEquals(0L, store.load("run-1").orElseThrow().queueWaitMs, "a run that started at once did not wait");
+        assertTrue(store.load("run-2").orElseThrow().queueWaitMs >= 0L);
+        assertTrue(store.load("run-3").orElseThrow().queueWaitMs >= store.load("run-2").orElseThrow().queueWaitMs,
+                "the run behind waited at least as long as the one in front");
+    }
+
+    @Test
+    void aQueuedRunThatWaitsPastTheQueueWaitIsRefusedAndLeavesTheQueue() throws Exception {
+        RunStore store = testStore(new HashMap<>());
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch allowFinish = new CountDownLatch(1);
+
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                entered.countDown();
+                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+                return mapper.readTree("""
+                        { "id": "resp_1", "output": [
+                          { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
+                        """);
+            }
+        };
+        service.configureQueue(4, Duration.ofMillis(300));
+
+        CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        CompletableFuture<RunResult> waiter = service.startAsync("run-2", "hi");
+        assertEquals(1, service.queueDepth());
+
+        java.util.concurrent.ExecutionException timedOut = assertThrows(
+                java.util.concurrent.ExecutionException.class, () -> waiter.get(5, TimeUnit.SECONDS));
+        assertTrue(timedOut.getCause() instanceof RunCapacityException, String.valueOf(timedOut.getCause()));
+        assertTrue(timedOut.getCause().getMessage().contains("run queue"), timedOut.getCause().getMessage());
+        assertEquals(0, service.queueDepth());
+        assertTrue(store.load("run-2").isEmpty());
+
+        allowFinish.countDown();
+        assertEquals("ok", first.get(5, TimeUnit.SECONDS).response());
     }
 
     @Test
