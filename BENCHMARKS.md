@@ -146,3 +146,34 @@ No cap (`MAX_SANDBOX_CONTAINERS=1000`), a watchdog ready to remove containers if
 - The cap 4 costs throughput on this mix: 51.8 runs/min at 32, against 66.7 with no cap, and p95 64.6 s against 43.3 s. It buys protection against the worst case, which this mix did not produce (one prompt in four allocates 385 MiB, none reaches 1 GiB).
 - Cap 8 at 32 runs: 67.2 runs/min (no cap: 66.7), p50 16.1 s (26.0 s), p95 61.6 s (43.3 s), load average 10.5 (27.3), 8 containers. The median improved and the tail got longer: the runs that waited for a slot waited up to about a minute. No failures.
 - Each level had 28 to 68 completed runs, which is a small sample; treat differences of a few runs per minute as noise.
+
+
+## Step 7: The run queue
+
+- **Date:** 2026-12-17. Same t3.large. `MODEL_PROVIDER=stub` with a 3000 ms wait, so a run holds its slot for about 3 s and the box is not the limit; this measures admission, not the model or the sandbox. `MAX_CONCURRENT_RUNS` is 32. 30 s per level, closed loop, a refused client waits 1 s before it tries again.
+
+Queue off (`MAX_QUEUED_RUNS=0`, the behaviour before this change):
+
+| Concurrent clients | Completed | Runs/min | p50 ms | p95 ms | 200 | 429 | Peak CPU % |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 320 | 619.0 | 3039 | 3245 | 320 | 0 | 37.9 |
+| 48 | 320 | 623.8 | 3022 | 3139 | 320 | 480 | 33.0 |
+| 64 | 320 | 625.9 | 3015 | 3087 | 320 | 960 | 43.6 |
+| 96 | 320 | 624.3 | 3020 | 3044 | 320 | 1920 | 41.2 |
+| 128 | 320 | 621.7 | 3016 | 3053 | 320 | 2880 | 57.9 |
+
+Queue on (`MAX_QUEUED_RUNS=64`, `RUN_QUEUE_WAIT_SECONDS=30`):
+
+| Concurrent clients | Completed | Runs/min | p50 ms | p95 ms | 200 | 429 | Peak CPU % |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 320 | 619.6 | 3043 | 3211 | 320 | 0 | 41.3 |
+| 48 | 336 | 606.1 | 3184 | 6020 | 336 | 0 | 33.5 |
+| 64 | 352 | 632.3 | 6019 | 8946 | 352 | 0 | 27.8 |
+| 96 | 384 | 633.5 | 9018 | 9094 | 384 | 0 | 29.1 |
+| 128 | 384 | 632.9 | 9019 | 9106 | 384 | 960 | 54.5 |
+
+- Throughput is the same with and without the queue, about 620 to 635 runs a minute, because 32 slots at 3 s a run is 640 a minute. The queue does not add capacity. It changes what a client above 32 sees.
+- Without the queue every client above 32 is refused: 480 refusals at 48 clients, 960 at 64, 1920 at 96, 2880 at 128. With it, clients up to 96 (32 running and 64 waiting) have no refusal at all and a p50 of 3.0, 6.0 and 9.0 s: one more 3 s turn for each 32 clients ahead of them.
+- At 128 clients the queue is full (32 running, 64 waiting), so the clients over the limit are refused with `Run queue is full (64 waiting)`: 960 refusals in 30 s, against 2880 with no queue.
+- The queue is a wait, not extra capacity. With a real model a run holds its slot for seconds, and the same arithmetic applies.
+- `GET /health` returns `active_runs`, `max_concurrent_runs`, `queued_runs` and `max_queued_runs`. Read once a second under 96 clients it showed 32 active and 64 queued on all six reads. A run that waited carries `queue_wait_ms` on `GET /runs/{id}`.

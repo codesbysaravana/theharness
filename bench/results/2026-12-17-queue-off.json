@@ -1,0 +1,160 @@
+{
+  "mode": "curve",
+  "duration_s_per_level": 30,
+  "prompt": "plain",
+  "levels": [
+    {
+      "concurrency": 32,
+      "elapsed_s": 31.0,
+      "completed": 320,
+      "http_codes": {
+        "200": 320
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 619.0,
+      "latency_ms": {
+        "p50": 3039,
+        "p95": 3245,
+        "max": 3313
+      },
+      "peak": {
+        "cpu_pct": 37.9,
+        "cpu_pct_mean": 11.7,
+        "load1": 0.88,
+        "min_mem_avail_mb": 6774,
+        "containers": 0,
+        "jvm_threads": 51,
+        "jvm_rss_mb": 142
+      }
+    },
+    {
+      "concurrency": 48,
+      "elapsed_s": 30.8,
+      "completed": 320,
+      "http_codes": {
+        "200": 320,
+        "429": 480
+      },
+      "failures": 480,
+      "sample_errors": [
+        "{'run_id': '921fd1d2-65d2-464d-8012-03a574d685f8', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '7a6449d6-2500-4ae7-ba90-db5cee1d6a8a', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': 'c67a24eb-28aa-4b10-b138-19d946a84392', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '323a3bac-615a-48bc-bc30-82a48398eee8', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': 'bdf84b30-f9ef-4d21-b848-5f300d64cea2', 'error': 'Too many concurrent runs in progress; retry shortly'}"
+      ],
+      "throughput_runs_per_min": 623.8,
+      "latency_ms": {
+        "p50": 3022,
+        "p95": 3139,
+        "max": 3194
+      },
+      "peak": {
+        "cpu_pct": 33.0,
+        "cpu_pct_mean": 16.0,
+        "load1": 0.71,
+        "min_mem_avail_mb": 6764,
+        "containers": 0,
+        "jvm_threads": 54,
+        "jvm_rss_mb": 156
+      }
+    },
+    {
+      "concurrency": 64,
+      "elapsed_s": 30.7,
+      "completed": 320,
+      "http_codes": {
+        "200": 320,
+        "429": 960
+      },
+      "failures": 960,
+      "sample_errors": [
+        "{'run_id': '28c5dfa4-5410-4f2f-8b71-e4177a3118d4', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '2a94a81d-bd63-4f06-a249-4060f86486ce', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': 'd9eafcfa-e615-4782-9878-ad8f3173306b', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': 'eb55924d-dd00-40b3-9f5e-ac14e58f675e', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '11e8ad01-ae86-407f-a622-8d43ec2bb2f4', 'error': 'Too many concurrent runs in progress; retry shortly'}"
+      ],
+      "throughput_runs_per_min": 625.9,
+      "latency_ms": {
+        "p50": 3015,
+        "p95": 3087,
+        "max": 3153
+      },
+      "peak": {
+        "cpu_pct": 43.6,
+        "cpu_pct_mean": 18.7,
+        "load1": 0.44,
+        "min_mem_avail_mb": 6746,
+        "containers": 0,
+        "jvm_threads": 55,
+        "jvm_rss_mb": 169
+      }
+    },
+    {
+      "concurrency": 96,
+      "elapsed_s": 30.8,
+      "completed": 320,
+      "http_codes": {
+        "200": 320,
+        "429": 1920
+      },
+      "failures": 1920,
+      "sample_errors": [
+        "{'run_id': '6c54026d-1a74-435c-9a68-cf7283afb3c3', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '6f27fbf8-a0c5-4db4-914e-179beb0cd85b', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '04d325ff-cf3d-4e60-8694-820e5710bb12', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '96fea9e9-4555-4eec-9223-51e2e92c0605', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '6a2f3f05-d2f3-4eb9-90c9-6a97b4846d51', 'error': 'Too many concurrent runs in progress; retry shortly'}"
+      ],
+      "throughput_runs_per_min": 624.3,
+      "latency_ms": {
+        "p50": 3020,
+        "p95": 3044,
+        "max": 3080
+      },
+      "peak": {
+        "cpu_pct": 41.2,
+        "cpu_pct_mean": 25.4,
+        "load1": 0.4,
+        "min_mem_avail_mb": 6718,
+        "containers": 0,
+        "jvm_threads": 62,
+        "jvm_rss_mb": 174
+      }
+    },
+    {
+      "concurrency": 128,
+      "elapsed_s": 30.9,
+      "completed": 320,
+      "http_codes": {
+        "200": 320,
+        "429": 2880
+      },
+      "failures": 2880,
+      "sample_errors": [
+        "{'run_id': '8700ebed-f993-478e-b2df-8f5e67f3f8d4', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '9d65d716-de11-442b-9f74-e410402efee5', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': 'b4602a8a-70b9-4a73-ae09-484e527a62f3', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': '9593ffcf-7062-43ac-9e66-e94858b61c92', 'error': 'Too many concurrent runs in progress; retry shortly'}",
+        "{'run_id': 'a31c731b-4ec6-411b-b0b0-78cc0d5f949f', 'error': 'Too many concurrent runs in progress; retry shortly'}"
+      ],
+      "throughput_runs_per_min": 621.7,
+      "latency_ms": {
+        "p50": 3016,
+        "p95": 3053,
+        "max": 3106
+      },
+      "peak": {
+        "cpu_pct": 57.9,
+        "cpu_pct_mean": 31.3,
+        "load1": 0.67,
+        "min_mem_avail_mb": 6721,
+        "containers": 0,
+        "jvm_threads": 63,
+        "jvm_rss_mb": 180
+      }
+    }
+  ]
+}
