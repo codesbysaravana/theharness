@@ -286,6 +286,9 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
     private String encodeRefreshCookie(String value, long maxAgeSeconds) {
         DefaultCookie cookie = new DefaultCookie(REFRESH_COOKIE_NAME, value);
         cookie.setHttpOnly(true);
+        // Only ever send the refresh token back over TLS: over plain HTTP it would travel in
+        // the clear on every request, which is the same as printing it in the logs.
+        cookie.setSecure(true);
         cookie.setPath("/");
         cookie.setMaxAge(maxAgeSeconds);
         cookie.setSameSite(CookieHeaderNames.SameSite.Lax);
