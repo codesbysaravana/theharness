@@ -74,12 +74,14 @@ public class Config {
     }
 
     /**
-     * How many runs may be in flight at once. The box this runs on is a t3.xlarge: 4 vCPU and 16 GiB,
-     * a 2 GiB heap for the harness, about 3 GiB for the rest of the stack (nginx, auth, Postgres,
-     * Redis, Prometheus, Grafana), and every sandbox container capped at 1 CPU and 1 GiB. A run is
-     * model-bound (p50 2.8 s of wall clock at the old cap of 4, almost all of it waiting on the
-     * provider) and its container only exists while a tool step runs, so 32 runs fit here. Past
-     * that the box is the limit, not this number.
+     * How many runs may be in flight at once. The first version of this comment reasoned from a
+     * t3.xlarge (4 vCPU, 16 GiB), but the box this runs on is a t3.large: 2 vCPU and 8 GiB. That
+     * earlier figure assumed a different instance type than the one that exists. Measured on the
+     * t3.large with the stub model (BENCHMARKS.md, step 5), the harness itself takes 32 runs with no
+     * failures, peaking at 95 % CPU with the load script on the same box. That says nothing about
+     * sandbox capacity: every container may use 1 CPU and 1 GiB, so 32 runs inside a tool step can
+     * commit 32 GiB on an 8 GiB box. Treat 32 as an admission limit that has been shown for runs
+     * without containers only, and cap containers separately.
      */
     public static int getMaxConcurrentRuns() {
         return getPositiveInt("MAX_CONCURRENT_RUNS", 32);
