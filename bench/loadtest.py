@@ -10,6 +10,9 @@ Run it on the box that hosts the harness (it samples /proc on that machine):
   # Start the harness with MODEL_PROVIDER=stub (and STUB_MODEL_ALLOW_WITH_KEY=true if a key is set)
   python3 bench/loadtest.py curve --levels 4,8,16,32 --duration 30
 
+  # The same curve with tool steps, so sandbox containers are really made (needs a real model key)
+  python3 bench/loadtest.py curve --levels 4,8,16 --duration 45 --workload mixed
+
 Environment: HARNESS_URL (default http://127.0.0.1:8082), AUTH_URL (default http://127.0.0.1:8081),
 BENCH_EMAIL / BENCH_PASSWORD (signed up on first use, then logged in).
 Results are printed as JSON and, with --out FILE, written to FILE.
@@ -22,6 +25,13 @@ EMAIL = os.environ.get("BENCH_EMAIL", "bench@bench.invalid")
 PASSWORD = os.environ.get("BENCH_PASSWORD", "Bench-Pass-9137xq!")
 TOOL_PROMPT = "Use run_command to run: echo hello-from-sandbox. Then reply with its output only."
 PLAIN_PROMPT = "Say hello."
+# A spread of real tool steps, measured in BENCHMARKS.md: a trivial one, a 385 MiB one, a file scan and a CPU loop.
+MIXED_PROMPTS = [
+    "Use run_command to run: echo hi. Reply with its output only.",
+    'Use run_command to run exactly: python3 -c "x=[0]*50000000; print(len(x))" . Reply with the number only.',
+    "Use run_command to run exactly: rg -c foo / 2>/dev/null | wc -l . Reply with the number only.",
+    'Use run_command to run exactly: python3 -c "print(sum(i*i for i in range(20000000)))" . Reply with the number only.',
+]
 
 
 def call(method, url, body=None, token=None, timeout=300):
@@ -61,7 +71,13 @@ def pct(values, p):
     return s[int(k) - 1]
 
 
+_pick = [0]
+
+
 def one_run(token, prompt):
+    if prompt is MIXED_PROMPTS:
+        _pick[0] += 1
+        prompt = MIXED_PROMPTS[_pick[0] % len(MIXED_PROMPTS)]
     t0 = time.time()
     status, body = call("POST", HARNESS + "/chat", {"prompt": prompt}, token)
     return status, body, (time.time() - t0) * 1000
@@ -123,7 +139,11 @@ def sampler(stop, samples, pid):
                 k, v = line.split(":")
                 if k in ("MemTotal", "MemAvailable"):
                     mem[k] = int(v.split()[0])
-        s = {"cpu_pct": cpu, "load1": os.getloadavg()[0], "mem_avail_mb": mem["MemAvailable"] / 1024}
+        try:
+            containers = len(subprocess.run(["sudo", "docker", "ps", "-q", "--filter", "label=app=theharness"], capture_output=True, text=True, timeout=5).stdout.split())
+        except Exception:
+            containers = -1
+        s = {"containers": containers, "cpu_pct": cpu, "load1": os.getloadavg()[0], "mem_avail_mb": mem["MemAvailable"] / 1024}
         if pid:
             try:
                 with open(f"/proc/{pid}/status") as f:
@@ -177,6 +197,7 @@ def level(token, conc, duration, prompt):
             "cpu_pct_mean": round(statistics.mean(s["cpu_pct"] for s in samples), 1),
             "load1": round(max(s["load1"] for s in samples), 2),
             "min_mem_avail_mb": round(min(s["mem_avail_mb"] for s in samples)),
+            "containers": max(s["containers"] for s in samples),
             "jvm_threads": max((s.get("jvm_threads", 0) for s in samples), default=0),
             "jvm_rss_mb": round(max((s.get("jvm_rss_mb", 0) for s in samples), default=0)),
         }
@@ -185,9 +206,9 @@ def level(token, conc, duration, prompt):
 
 def curve(args):
     token = get_token()
-    prompt = TOOL_PROMPT if args.tools else PLAIN_PROMPT
+    prompt = MIXED_PROMPTS if args.workload == "mixed" else (TOOL_PROMPT if args.tools else PLAIN_PROMPT)
     one_run(token, PLAIN_PROMPT)  # warm-up, not counted
-    out = {"mode": "curve", "duration_s_per_level": args.duration, "prompt": "run_command" if args.tools else "plain", "levels": []}
+    out = {"mode": "curve", "duration_s_per_level": args.duration, "prompt": args.workload if args.workload else ("run_command" if args.tools else "plain"), "levels": []}
     for c in [int(x) for x in args.levels.split(",")]:
         r = level(token, c, args.duration, prompt)
         out["levels"].append(r)
@@ -201,7 +222,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("startup"); s.add_argument("--runs", type=int, default=12); s.add_argument("--out")
     c = sub.add_parser("curve"); c.add_argument("--levels", default="4,8,16,32"); c.add_argument("--duration", type=int, default=30)
-    c.add_argument("--pause", type=int, default=5); c.add_argument("--tools", action="store_true"); c.add_argument("--out")
+    c.add_argument("--pause", type=int, default=5); c.add_argument("--tools", action="store_true"); c.add_argument("--workload", choices=["mixed"], help="mixed: a spread of real tool steps, so containers are made"); c.add_argument("--out")
     a = ap.parse_args()
     res = startup(a) if a.cmd == "startup" else curve(a)
     text = json.dumps(res, indent=2)
