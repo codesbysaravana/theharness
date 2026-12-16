@@ -1,0 +1,103 @@
+{
+  "mode": "curve",
+  "duration_s_per_level": 30,
+  "prompt": "plain",
+  "levels": [
+    {
+      "concurrency": 4,
+      "elapsed_s": 30.2,
+      "completed": 439,
+      "http_codes": {
+        "200": 439
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 871.0,
+      "latency_ms": {
+        "p50": 271,
+        "p95": 298,
+        "max": 328
+      },
+      "peak": {
+        "cpu_pct": 40.4,
+        "cpu_pct_mean": 22.3,
+        "load1": 0.69,
+        "min_mem_avail_mb": 6833,
+        "jvm_threads": 42,
+        "jvm_rss_mb": 152
+      }
+    },
+    {
+      "concurrency": 8,
+      "elapsed_s": 30.2,
+      "completed": 900,
+      "http_codes": {
+        "200": 900
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 1786.5,
+      "latency_ms": {
+        "p50": 266,
+        "p95": 280,
+        "max": 309
+      },
+      "peak": {
+        "cpu_pct": 38.2,
+        "cpu_pct_mean": 24.8,
+        "load1": 0.46,
+        "min_mem_avail_mb": 6814,
+        "jvm_threads": 44,
+        "jvm_rss_mb": 166
+      }
+    },
+    {
+      "concurrency": 16,
+      "elapsed_s": 30.2,
+      "completed": 1817,
+      "http_codes": {
+        "200": 1817
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 3605.3,
+      "latency_ms": {
+        "p50": 264,
+        "p95": 277,
+        "max": 326
+      },
+      "peak": {
+        "cpu_pct": 70.1,
+        "cpu_pct_mean": 38.8,
+        "load1": 0.75,
+        "min_mem_avail_mb": 6794,
+        "jvm_threads": 47,
+        "jvm_rss_mb": 172
+      }
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 30.3,
+      "completed": 3627,
+      "http_codes": {
+        "200": 3627
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 7192.0,
+      "latency_ms": {
+        "p50": 263,
+        "p95": 279,
+        "max": 321
+      },
+      "peak": {
+        "cpu_pct": 95.0,
+        "cpu_pct_mean": 54.7,
+        "load1": 1.79,
+        "min_mem_avail_mb": 6792,
+        "jvm_threads": 53,
+        "jvm_rss_mb": 180
+      }
+    }
+  ]
+}
