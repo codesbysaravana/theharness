@@ -56,6 +56,49 @@ class DockerCommandToolTest {
     }
 
     @Test
+    void reportsTheContainerOnceTheSandboxIsReadyForTheCommand(@TempDir Path workspaceRoot) {
+        AtomicReference<String> reported = new AtomicReference<>();
+        SandboxExecutor fakeExecutor = new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+                return new ExecutionResult(0, "the plain path is not used here", false);
+            }
+
+            @Override
+            public ExecutionResult execute(
+                    String runId,
+                    Path workspace,
+                    String command,
+                    Duration timeout,
+                    java.util.function.Consumer<String> onOutputChunk,
+                    CancelControl cancelControl,
+                    java.util.function.Consumer<String> onSandboxReady
+            ) {
+                onSandboxReady.accept("theharness-" + runId);
+                return new ExecutionResult(0, "ok", false);
+            }
+
+            @Override public void release(String runId) {}
+            @Override public int sweepOrphans(Set<String> liveRunIds) { return 0; }
+        };
+
+        Tool tool = DockerCommandTool.create(spec(workspaceRoot), fakeExecutor, new WorkspaceManager(workspaceRoot), Duration.ofSeconds(30));
+        Tool.Context context = new Tool.Context(
+                "run-7",
+                workspaceRoot,
+                chunk -> {},
+                hook -> {},
+                () -> false,
+                reported::set
+        );
+
+        String output = tool.handler().apply(context, mapper.createObjectNode().put("command", "true"));
+
+        assertEquals("exit_code: 0\nok", output);
+        assertEquals("theharness-run-7", reported.get());
+    }
+
+    @Test
     void rejectsBlankCommandAndTraversalRunId(@TempDir Path workspaceRoot) {
         WorkspaceManager workspaces = new WorkspaceManager(workspaceRoot);
         SandboxExecutor fakeExecutor = new SandboxExecutor() {

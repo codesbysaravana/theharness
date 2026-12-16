@@ -484,10 +484,70 @@ class OpenaiHandlerTest {
         }
     }
 
+    @Test
+    void runDetailExposesStartupAndTheFirstCallTimings() throws Exception {
+        RunRecord record = new RunRecord("run-timed", "timed");
+        record.status = RunStatus.COMPLETED;
+        record.admittedAt = 1_000L;
+        record.firstModelCallAt = 1_120L;
+        record.firstToolCallAt = 1_400L;
+        record.sandboxReadyAt = 1_950L;
+        record.endedAt = 4_000L;
+
+        LLMService service = new StubLLMService() {
+            @Override
+            public CompletableFuture<RunRecord> getRunAsync(String runId, String userId) {
+                return CompletableFuture.completedFuture(record);
+            }
+        };
+
+        FullHttpResponse res = dispatch(service, HttpMethod.GET, "/runs/run-timed", "");
+        try {
+            assertEquals(HttpResponseStatus.OK, res.status());
+            JsonNode json = mapper.readTree(res.content().toString(CharsetUtil.UTF_8));
+            assertEquals(1_000L, json.path("admitted_at").asLong());
+            assertEquals(1_950L, json.path("sandbox_ready_at").asLong());
+            assertEquals(950L, json.path("startup_ms").asLong());
+            assertEquals(120L, json.path("time_to_first_model_call_ms").asLong());
+            assertEquals(400L, json.path("time_to_first_tool_call_ms").asLong());
+            assertEquals(3_000L, json.path("total_ms").asLong());
+        } finally {
+            res.release();
+        }
+    }
+
+    @Test
+    void runDetailOmitsStartupWhenNoSandboxWasEverMade() throws Exception {
+        RunRecord record = new RunRecord("run-plain", "no tools");
+        record.status = RunStatus.COMPLETED;
+        record.admittedAt = 2_000L;
+        record.firstModelCallAt = 2_030L;
+        record.endedAt = 2_500L;
+
+        LLMService service = new StubLLMService() {
+            @Override
+            public CompletableFuture<RunRecord> getRunAsync(String runId, String userId) {
+                return CompletableFuture.completedFuture(record);
+            }
+        };
+
+        FullHttpResponse res = dispatch(service, HttpMethod.GET, "/runs/run-plain", "");
+        try {
+            assertEquals(HttpResponseStatus.OK, res.status());
+            JsonNode json = mapper.readTree(res.content().toString(CharsetUtil.UTF_8));
+            assertFalse(json.has("startup_ms"), "no container means no startup figure");
+            assertFalse(json.has("sandbox_ready_at"));
+            assertEquals(500L, json.path("total_ms").asLong());
+        } finally {
+            res.release();
+        }
+    }
+
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);
         router.addRoute(HttpMethod.GET, "/runs", handler::listRuns);
+        router.addRoute(HttpMethod.GET, "/runs/{id}", handler::getRun);
         router.addRoute(HttpMethod.POST, "/runs/{id}/cancel", handler::cancelRun);
         router.addRoute(HttpMethod.POST, "/chat", handler);
         router.addRoute(HttpMethod.POST, "/resume", handler::resume);

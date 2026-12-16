@@ -633,6 +633,8 @@ public class LLMService {
             Turn turn = conversations.startTurn(conversation.conversationId, runId, prompt);
 
             RunRecord record = new RunRecord(runId, prompt);
+            record.admittedAt = clock.millis();
+            record.startedAt = record.admittedAt;
             record.userId = userId;
             record.conversationId = conversation.conversationId;
             record.turnId = turn.turnId();
@@ -750,6 +752,9 @@ public class LLMService {
                 }
 
                 long reqStart = clock.millis();
+                if (record.firstModelCallAt == 0L) {
+                    record.firstModelCallAt = reqStart;
+                }
                 JsonNode root = sendResponsesRequest(body);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
@@ -1008,6 +1013,9 @@ public class LLMService {
                 emitEvent(record, buildToolTraceEvent(running, null));
 
                 long toolStart = clock.millis();
+                if (record.firstToolCallAt == 0L) {
+                    record.firstToolCallAt = toolStart;
+                }
                 result = runTool(record, call.name(), call.arguments(), active);
                 long toolLatencyMs = Math.max(0L, clock.millis() - toolStart);
 
@@ -1054,7 +1062,12 @@ public class LLMService {
                     workspace,
                     stdoutBatcher::append,
                     hook -> active.cancelHook.set(hook),
-                    active.cancelled::get
+                    active.cancelled::get,
+                    containerRef -> {
+                        if (record.sandboxReadyAt == 0L) {
+                            record.sandboxReadyAt = clock.millis();
+                        }
+                    }
             );
             return tool.handler().apply(context, args);
         } catch (Exception e) {
@@ -1307,6 +1320,10 @@ public class LLMService {
         copy.finalResponse = source.finalResponse;
         copy.error = source.error;
         copy.startedAt = source.startedAt;
+        copy.admittedAt = source.admittedAt;
+        copy.sandboxReadyAt = source.sandboxReadyAt;
+        copy.firstModelCallAt = source.firstModelCallAt;
+        copy.firstToolCallAt = source.firstToolCallAt;
         copy.lastHeartbeatAt = source.lastHeartbeatAt;
         copy.endedAt = source.endedAt;
         copy.totalTokens = source.totalTokens;

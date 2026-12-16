@@ -12,6 +12,7 @@ import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
+import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -1014,6 +1015,148 @@ class LLMServiceTest {
         RuntimeException err = assertThrows(RuntimeException.class, () -> service.start("run-wall", "loop"));
         assertTrue(err.getMessage().contains("wall-clock limit"));
         assertEquals(RunStatus.FAILED, store.load("run-wall").orElseThrow().status);
+    }
+
+    @Test
+    void recordsAdmissionTheFirstModelCallTheFirstToolCallAndSandboxReady(@TempDir Path tempDir) throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        Clock mutableClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneId.of("UTC"); }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(now.get()); }
+            @Override public long millis() { return now.get(); }
+        };
+
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        AtomicReference<String> reportedContainer = new AtomicReference<>();
+        SandboxExecutor fakeSandbox = new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+                return new ExecutionResult(0, "ok", false);
+            }
+
+            @Override
+            public ExecutionResult execute(
+                    String runId,
+                    Path workspace,
+                    String command,
+                    Duration timeout,
+                    java.util.function.Consumer<String> onOutputChunk,
+                    CancelControl cancelControl,
+                    java.util.function.Consumer<String> onSandboxReady
+            ) {
+                // A container takes a moment to exist, and that moment is what startup is made of.
+                now.addAndGet(400L);
+                reportedContainer.set("theharness-" + runId);
+                onSandboxReady.accept(reportedContainer.get());
+                return new ExecutionResult(0, "ok", false);
+            }
+
+            @Override public void release(String runId) {}
+            @Override public int sweepOrphans(java.util.Set<String> liveRunIds) { return 0; }
+        };
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(DockerCommandTool.create(fakeSandbox, workspaces));
+
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                store,
+                new RunEventBus(),
+                workspaces,
+                fakeSandbox,
+                2,
+                12,
+                Duration.ofMinutes(5),
+                mutableClock,
+                ms -> {},
+                () -> 0.5
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                now.addAndGet(100L);
+                return calls.incrementAndGet() == 1
+                        ? mapper.readTree("""
+                                {
+                                  "id": "resp_1",
+                                  "output": [
+                                    { "type": "function_call", "call_id": "c1", "name": "run_command", "arguments": "{\\"command\\":\\"ls\\"}" }
+                                  ]
+                                }
+                                """)
+                        : mapper.readTree("""
+                                {
+                                  "id": "resp_2",
+                                  "output": [
+                                    { "type": "message", "content": [ { "type": "output_text", "text": "done" } ] }
+                                  ]
+                                }
+                                """);
+            }
+        };
+
+        service.start("run-timed", "go");
+
+        RunRecord record = store.load("run-timed").orElseThrow();
+        assertEquals(1_000L, record.admittedAt, "admission is stamped before the first model call");
+        assertEquals(1_000L, record.firstModelCallAt);
+        assertEquals(1_100L, record.firstToolCallAt, "the tool starts after the model call returns");
+        assertEquals(1_500L, record.sandboxReadyAt, "the sandbox reports ready once the container exists");
+        assertEquals("theharness-run-timed", reportedContainer.get());
+        assertTrue(record.sandboxReadyAt >= record.admittedAt);
+    }
+
+    @Test
+    void leavesTheSandboxTimeUnsetOnARunThatNeverCallsATool(@TempDir Path tempDir) throws Exception {
+        AtomicLong now = new AtomicLong(5_000L);
+        Clock mutableClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneId.of("UTC"); }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(now.get()); }
+            @Override public long millis() { return now.get(); }
+        };
+
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                new ToolRegistry(),
+                store,
+                new RunEventBus(),
+                new WorkspaceManager(tempDir.resolve("workspaces")),
+                null,
+                2,
+                12,
+                Duration.ofMinutes(5),
+                mutableClock,
+                ms -> {},
+                () -> 0.5
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                now.addAndGet(40L);
+                return mapper.readTree("""
+                        {
+                          "id": "resp_1",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "hi" } ] }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        service.start("run-plain", "hi");
+
+        RunRecord record = store.load("run-plain").orElseThrow();
+        assertEquals(5_000L, record.admittedAt);
+        assertEquals(5_000L, record.firstModelCallAt);
+        assertEquals(0L, record.sandboxReadyAt, "no container was made, so there is no startup to report");
+        assertEquals(0L, record.firstToolCallAt);
     }
 
     @Test

@@ -165,11 +165,25 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             Consumer<String> onOutputChunk,
             CancelControl cancelControl
     ) throws IOException, InterruptedException {
+        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, ref -> {});
+    }
+
+    @Override
+    public ExecutionResult execute(
+            String runId,
+            Path workspace,
+            String command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl,
+            Consumer<String> onSandboxReady
+    ) throws IOException, InterruptedException {
         Objects.requireNonNull(workspace, "workspace must not be null");
         Objects.requireNonNull(command, "command must not be null");
         Objects.requireNonNull(timeout, "timeout must not be null");
         Consumer<String> chunkSink = onOutputChunk != null ? onOutputChunk : chunk -> {};
         CancelControl cancel = cancelControl != null ? cancelControl : CancelControl.NONE;
+        Consumer<String> readySink = onSandboxReady != null ? onSandboxReady : ref -> {};
         String validRunId = WorkspaceManager.validateRunId(runId);
 
         if (cancel.isCancelled()) {
@@ -186,6 +200,8 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             slot.lock.lock();
             try {
                 if (slot.containerRef != null && !slot.containerRef.isBlank()) {
+                    // A container this process already used is ready now, before the command runs.
+                    readySink.accept(slot.containerRef);
                     ExecutionResult direct = execInContainer(
                             slot.containerRef, command, timeout, chunkSink, cancel
                     );
@@ -200,6 +216,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
 
                 String containerRef = ensureContainer(validRunId, workspace, slot.containerRef);
                 slot.containerRef = containerRef;
+                readySink.accept(containerRef);
                 return execInContainer(containerRef, command, timeout, chunkSink, cancel);
             } finally {
                 slot.lock.unlock();

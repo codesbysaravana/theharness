@@ -325,6 +325,10 @@ public class FileRunStore implements RunStore {
         copy.finalResponse = source.finalResponse;
         copy.error = source.error;
         copy.startedAt = source.startedAt;
+        copy.admittedAt = source.admittedAt;
+        copy.sandboxReadyAt = source.sandboxReadyAt;
+        copy.firstModelCallAt = source.firstModelCallAt;
+        copy.firstToolCallAt = source.firstToolCallAt;
         copy.lastHeartbeatAt = source.lastHeartbeatAt;
         copy.endedAt = source.endedAt;
         copy.totalTokens = source.totalTokens;

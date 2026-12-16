@@ -94,7 +94,8 @@ public final class DockerCommandTool {
                                 shellCommand,
                                 timeout,
                                 ctx != null ? ctx.onOutputChunk() : chunk -> {},
-                                cancelControl
+                                cancelControl,
+                                ctx != null ? ctx.onSandboxReady() : containerRef -> {}
                         );
                         if (result.cancelled()) {
                             return formatResult("Command cancelled", result.output());

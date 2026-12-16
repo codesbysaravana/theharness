@@ -464,6 +464,7 @@ public class OpenaiHandler implements RouteHandler {
         try {
             ObjectNode node = mapper.createObjectNode();
             putRunSummaryFields(node, run);
+            putTimingFields(node, run);
             if (run.lastResponseId != null) {
                 node.put("last_response_id", run.lastResponseId);
             }
@@ -527,6 +528,38 @@ public class OpenaiHandler implements RouteHandler {
             return mapper.writeValueAsString(node);
         } catch (Exception e) {
             return "{\"error\":\"Failed to serialize run\"}";
+        }
+    }
+
+    /**
+     * The run's own timeline in epoch millis, plus the gaps worth reading directly. Startup is the gap
+     * from admission to a sandbox ready for its first command, which is the window the README defines;
+     * a run that never called a tool has no sandbox, so it has no startup figure.
+     */
+    private void putTimingFields(ObjectNode node, RunRecord run) {
+        if (run.admittedAt > 0L) {
+            node.put("admitted_at", run.admittedAt);
+        }
+        if (run.firstModelCallAt > 0L) {
+            node.put("first_model_call_at", run.firstModelCallAt);
+        }
+        if (run.firstToolCallAt > 0L) {
+            node.put("first_tool_call_at", run.firstToolCallAt);
+        }
+        if (run.sandboxReadyAt > 0L) {
+            node.put("sandbox_ready_at", run.sandboxReadyAt);
+        }
+        if (run.admittedAt > 0L && run.sandboxReadyAt >= run.admittedAt) {
+            node.put("startup_ms", run.sandboxReadyAt - run.admittedAt);
+        }
+        if (run.admittedAt > 0L && run.firstModelCallAt >= run.admittedAt) {
+            node.put("time_to_first_model_call_ms", run.firstModelCallAt - run.admittedAt);
+        }
+        if (run.admittedAt > 0L && run.firstToolCallAt >= run.admittedAt) {
+            node.put("time_to_first_tool_call_ms", run.firstToolCallAt - run.admittedAt);
+        }
+        if (run.admittedAt > 0L && run.endedAt != null && run.endedAt >= run.admittedAt) {
+            node.put("total_ms", run.endedAt - run.admittedAt);
         }
     }
 

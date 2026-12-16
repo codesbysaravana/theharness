@@ -20,14 +20,30 @@ public record Tool(
             Path workspace,
             Consumer<String> onOutputChunk,
             Consumer<Runnable> onCancelHook,
-            BooleanSupplier isCancelled
+            BooleanSupplier isCancelled,
+            /**
+             * Called with the container reference once the sandbox is confirmed running and ready for
+             * this command, which is the moment a run's startup window closes.
+             */
+            Consumer<String> onSandboxReady
     ) {
         public Context(String runId) {
-            this(runId, null, chunk -> {}, hook -> {}, () -> false);
+            this(runId, null, chunk -> {}, hook -> {}, () -> false, ref -> {});
         }
 
         public Context(String runId, Path workspace) {
-            this(runId, workspace, chunk -> {}, hook -> {}, () -> false);
+            this(runId, workspace, chunk -> {}, hook -> {}, () -> false, ref -> {});
+        }
+
+        /** For a tool that does not care when the sandbox became ready. */
+        public Context(
+                String runId,
+                Path workspace,
+                Consumer<String> onOutputChunk,
+                Consumer<Runnable> onCancelHook,
+                BooleanSupplier isCancelled
+        ) {
+            this(runId, workspace, onOutputChunk, onCancelHook, isCancelled, ref -> {});
         }
     }
 

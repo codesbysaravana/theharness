@@ -79,6 +79,20 @@ public class RunRecord {
     public String finalResponse;
     public String error;
     public long startedAt;
+    /**
+     * When the harness accepted the run, before any model call. The gap between this and
+     * {@link #sandboxReadyAt} is the run's startup, the window the README defines.
+     */
+    public long admittedAt;
+    /**
+     * When a sandbox container for this run was first confirmed running and ready for a command.
+     * 0 on a run that never called {@code run_command}, because no container was ever made.
+     */
+    public long sandboxReadyAt;
+    /** When the first model call of the run was sent. 0 before that happens. */
+    public long firstModelCallAt;
+    /** When the first tool call of the run started. 0 on a run that never called a tool. */
+    public long firstToolCallAt;
     public long lastHeartbeatAt;
     public Long endedAt;
     public int totalTokens;
