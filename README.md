@@ -248,12 +248,17 @@ Read from the environment first, then from a `.env` at the repo root.
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
 | `WORKSPACE_RETENTION_DAYS` | `7` | Conversation workspaces untouched for this long are pruned at startup |
 | `METRICS_PORT` | `9091` | Where `GET /metrics` is served, on `METRICS_BIND` (`127.0.0.1` by default), separate from the API port |
+| `MODEL_PROVIDER` | `openai` | `openai` or `stub`. `stub` answers every call from memory after a fixed wait, with fixed token counts, so a load test can measure the harness with the provider out of it. Refuses to start when `OPENAI_API_KEY` is set unless `STUB_MODEL_ALLOW_WITH_KEY=true` |
+| `STUB_MODEL_ALLOW_WITH_KEY` | `false` | The second key to stub mode: `true` lets it run on a box that has a real key |
+| `STUB_MODEL_DELAY_MS` | `250` | How long the stub waits before answering |
+| `STUB_MODEL_INPUT_TOKENS` | `1024` | Input tokens the stub reports in `usage` |
+| `STUB_MODEL_OUTPUT_TOKENS` | `64` | Output tokens the stub reports in `usage` |
 
 Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 minutes to create a container, 16 KB of tool output per call before truncation. The tool-step limit, the per-command timeout and the retention window are the environment variables above.
 
 ## Testing
 
-`mvn test`, 94 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 107 tests, JUnit 5, no network and no Docker needed:
 
 | Suite | What it covers |
 | :--- | :--- |
@@ -270,6 +275,8 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 | `RunEventBusTest` | Fan-out per run id, unsubscribe, a listener that throws |
 | `OpenaiHandlerTest` | Request validation, error mapping, and the SSE stream end to end over an embedded channel |
 | `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
+| `StubModelProviderTest` | The stub answering with no HTTP call at all, its fixed wait and token count, and a reply shaped like the real Responses API |
+| `NginxLimitsTest` | The per-IP limits in `deploy/nginx` staying above the harness's own cap, and sign-in keeping its tight bucket |
 
 What the suite does not do: start a real container. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
 

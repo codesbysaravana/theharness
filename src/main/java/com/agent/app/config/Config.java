@@ -72,6 +72,77 @@ public class Config {
         return getPositiveInt("MAX_CONCURRENT_RUNS", 32);
     }
 
+    public static final String MODEL_PROVIDER_OPENAI = "openai";
+    public static final String MODEL_PROVIDER_STUB = "stub";
+
+    /**
+     * Which model backend runs talk to. {@code openai} is the default. {@code stub} answers from
+     * memory after a fixed delay with a fixed token count, so a load test can measure the harness
+     * with the provider taken out of the equation.
+     *
+     * <p>Stub mode is for load tests, never for a real deployment, so it refuses to start when a
+     * real key is present unless {@code STUB_MODEL_ALLOW_WITH_KEY=true} says so: a box with a key
+     * in its .env is a box with real people on it, and canned answers there would be silent.
+     */
+    public static String getModelProvider() {
+        String provider = parseModelProvider(get("MODEL_PROVIDER"));
+        checkStubIsDeliberate(provider, get("OPENAI_API_KEY"), isTrue(get("STUB_MODEL_ALLOW_WITH_KEY")));
+        return provider;
+    }
+
+    public static boolean isStubModelProvider() {
+        return MODEL_PROVIDER_STUB.equals(getModelProvider());
+    }
+
+    static String parseModelProvider(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MODEL_PROVIDER_OPENAI;
+        }
+        String value = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (MODEL_PROVIDER_OPENAI.equals(value) || MODEL_PROVIDER_STUB.equals(value)) {
+            return value;
+        }
+        throw new IllegalStateException(
+                "MODEL_PROVIDER must be " + MODEL_PROVIDER_OPENAI + " or " + MODEL_PROVIDER_STUB
+                        + ", got: " + raw
+        );
+    }
+
+    static void checkStubIsDeliberate(String provider, String apiKey, boolean allowWithKey) {
+        if (!MODEL_PROVIDER_STUB.equals(provider) || allowWithKey) {
+            return;
+        }
+        if (apiKey == null || apiKey.isBlank()) {
+            return;
+        }
+        throw new IllegalStateException(
+                "MODEL_PROVIDER=stub is set while OPENAI_API_KEY is present. Stub mode answers every "
+                        + "request with canned text and fixed token counts, so it must not run where real "
+                        + "people are. Set STUB_MODEL_ALLOW_WITH_KEY=true if this really is a load test."
+        );
+    }
+
+    static boolean isTrue(String value) {
+        if (value == null) {
+            return false;
+        }
+        String trimmed = value.trim();
+        return "true".equalsIgnoreCase(trimmed) || "1".equals(trimmed);
+    }
+
+    /** How long the stub provider waits before answering, so a load test can pick its own latency. */
+    public static long getStubModelDelayMs() {
+        return parsePositiveLong("STUB_MODEL_DELAY_MS", get("STUB_MODEL_DELAY_MS"), 250L);
+    }
+
+    public static int getStubModelInputTokens() {
+        return parsePositiveInt("STUB_MODEL_INPUT_TOKENS", get("STUB_MODEL_INPUT_TOKENS"), 1024);
+    }
+
+    public static int getStubModelOutputTokens() {
+        return parsePositiveInt("STUB_MODEL_OUTPUT_TOKENS", get("STUB_MODEL_OUTPUT_TOKENS"), 64);
+    }
+
     public static int getMaxToolSteps() {
         return getPositiveInt("MAX_TOOL_STEPS", 12);
     }
