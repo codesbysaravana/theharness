@@ -311,6 +311,8 @@ public class FileRunStore implements RunStore {
         RunRecord copy = new RunRecord();
         copy.runId = source.runId;
         copy.userId = source.userId;
+        copy.conversationId = source.conversationId;
+        copy.turnId = source.turnId;
         copy.status = source.status;
         copy.step = source.step;
         copy.lastResponseId = source.lastResponseId;

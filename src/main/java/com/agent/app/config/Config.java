@@ -112,6 +112,22 @@ public class Config {
         return parsed;
     }
 
+    /**
+     * How much earlier conversation a new turn may carry before the older turns are cut down to a
+     * digest. Roughly four characters to a token.
+     */
+    public static int getConversationHistoryTokenBudget() {
+        return getPositiveInt(
+                "CONVERSATION_HISTORY_TOKEN_BUDGET",
+                com.agent.app.conversations.ConversationCompactor.DEFAULT_TOKEN_BUDGET
+        );
+    }
+
+    public static Path getConversationStoreDir() {
+        String value = get("CONVERSATIONS_DIR");
+        return Path.of(value == null || value.isBlank() ? "conversations" : value.trim());
+    }
+
     public static Path getSandboxWorkspaceDir() {
         String value = get("SANDBOX_WORKSPACE_DIR");
         return Path.of(value == null || value.isBlank() ? "workspaces" : value.trim());

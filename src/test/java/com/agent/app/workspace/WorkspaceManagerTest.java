@@ -69,6 +69,47 @@ class WorkspaceManagerTest {
     }
 
     @Test
+    void aConversationWorkspaceIsItsOwnDirectoryUnderTheRoot() {
+        Path root = tempDir.resolve("workspaces");
+        WorkspaceManager manager = new WorkspaceManager(root);
+
+        Path conversation = manager.ensureConversationWorkspace("conv-1");
+
+        assertTrue(Files.isDirectory(conversation));
+        assertEquals(root.toAbsolutePath().normalize().resolve("conversations").resolve("conv-1"), conversation);
+        assertEquals(conversation.resolve("src/app.py"), manager.resolveConversationPath("conv-1", "/workspace/src/app.py"));
+        assertEquals(conversation, manager.resolveConversationPath("conv-1", "/workspace"));
+        assertThrows(IllegalArgumentException.class, () -> manager.workspaceForConversation("../escape"));
+        assertThrows(IllegalArgumentException.class, () -> manager.resolveConversationPath("conv-1", "../secret.txt"));
+    }
+
+    @Test
+    void prunesExpiredConversationWorkspacesButKeepsTheConversationsDirectory() throws Exception {
+        Path root = tempDir.resolve("workspaces");
+        WorkspaceManager manager = new WorkspaceManager(root);
+        long now = 1_000_000_000L;
+        long stale = now - Duration.ofDays(30).toMillis();
+
+        Path active = manager.ensureConversationWorkspace("conv-active");
+        Files.setLastModifiedTime(active, FileTime.fromMillis(stale));
+
+        Path expired = manager.ensureConversationWorkspace("conv-expired");
+        Path expiredFile = Files.writeString(expired.resolve("old.txt"), "delete me");
+        Files.setLastModifiedTime(expiredFile, FileTime.fromMillis(stale));
+        Files.setLastModifiedTime(expired, FileTime.fromMillis(stale));
+
+        Files.setLastModifiedTime(manager.conversationRoot(), FileTime.fromMillis(stale));
+
+        int pruned = manager.pruneExpired(Set.of("conv-active"), now, Duration.ofDays(7));
+
+        assertEquals(1, pruned);
+        assertTrue(Files.isDirectory(active));
+        assertTrue(Files.notExists(expired));
+        assertTrue(Files.isDirectory(manager.conversationRoot()),
+                "the directory that holds every conversation must never be pruned as if it were one");
+    }
+
+    @Test
     void rejectsSymlinkPointingOutsideWorkspace() throws Exception {
         WorkspaceManager manager = new WorkspaceManager(tempDir.resolve("workspaces"));
         Path ws = manager.ensureWorkspace("run-sym");

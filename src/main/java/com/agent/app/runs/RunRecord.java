@@ -37,6 +37,10 @@ public class RunRecord {
 
     public String runId;
     public String userId;
+    /** The conversation this run is a turn of. Null on records written before conversations existed. */
+    public String conversationId;
+    /** The turn this run executed. Null on records written before conversations existed. */
+    public String turnId;
     public RunStatus status;
     public int step;
     public String lastResponseId;
