@@ -167,15 +167,19 @@ public class Config {
      * run_command and kept until the run ends or sits idle for SANDBOX_IDLE_TTL_SECONDS, so this
      * counts runs that have used a tool, not runs that are in flight.
      *
-     * <p>The default is sized so the worst case fits: each container may use SANDBOX_MEMORY (1 GiB).
-     * On the t3.large the harness runs on (7.8 GiB, about 1.1 GiB in use with the whole stack up, and a
-     * JVM whose heap defaults to a quarter of the RAM, 1.9 GiB), that leaves about 4.8 GiB, so 4
-     * containers at 1 GiB cannot push the host into the OOM killer. Measured, a typical tool step
-     * uses 4 to 71 MiB and a heavy one 385 MiB (BENCHMARKS.md), so lowering SANDBOX_MEMORY lets the same
-     * box carry more: divide the memory you can spare by SANDBOX_MEMORY.
+     * <p>The default is 8: on a 2 vCPU, 7.8 GiB t3.large it held 32 concurrent tool-heavy runs at the
+     * same 67 runs a minute as no cap at all, with a load average of 10 instead of 27 (BENCHMARKS.md,
+     * step 6). The price is waiting: past 8 live containers the next run_command queues for a slot
+     * for up to SANDBOX_WAIT_SECONDS, shows it as sandbox_wait_ms on the run, and fails after that.
+     *
+     * <p>What 8 does not protect against: each container may use SANDBOX_MEMORY (1 GiB), so 8 of them
+     * all reaching their limit is 8 GiB on a box that has about 4.8 GiB to spare. The per-container
+     * limit kills one runaway, not eight at once. No run in the measured mix got near it (the heaviest
+     * step used 385 MiB). Where that matters, set this to 4 (4 GiB fits, and it cost about a fifth of
+     * the throughput at 32 runs) or lower SANDBOX_MEMORY and raise this to match.
      */
     public static int getMaxSandboxContainers() {
-        return getPositiveInt("MAX_SANDBOX_CONTAINERS", 4);
+        return getPositiveInt("MAX_SANDBOX_CONTAINERS", 8);
     }
 
     /** How long a run waits for a container slot before its tool call fails. */
