@@ -890,6 +890,10 @@ class LLMServiceTest {
         assertEquals(0, service.queueDepth());
         assertEquals(0, service.activeRuns());
         assertEquals(List.of("run-2", "run-3"), order, "queued runs start in arrival order");
+        assertEquals(0L, store.load("run-1").orElseThrow().queueWaitMs, "a run that started at once did not wait");
+        assertTrue(store.load("run-2").orElseThrow().queueWaitMs >= 0L);
+        assertTrue(store.load("run-3").orElseThrow().queueWaitMs >= store.load("run-2").orElseThrow().queueWaitMs,
+                "the run behind waited at least as long as the one in front");
     }
 
     @Test

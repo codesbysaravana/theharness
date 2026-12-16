@@ -71,6 +71,8 @@ A container is made on the first `run_command`, not at admission, so a run that 
 
 `GET /runs/{id}` reports the four timestamps and the gaps between them: `admitted_at`, `sandbox_ready_at`, `startup_ms`, `time_to_first_model_call_ms`, `time_to_first_tool_call_ms`, `total_ms`. Every trace event also carries `ts`, epoch millis from the harness clock, so a run's timeline can be read off its own record without a log line.
 
+`queue_wait_ms` appears on a run that had to wait in the run queue for a slot (see `MAX_QUEUED_RUNS`). It is not part of `startup_ms`: that clock starts when the run is admitted, which is when it gets its slot.
+
 `sandbox_wait_ms` appears on a run that had to wait for a container slot (see `MAX_SANDBOX_CONTAINERS`), summed over its tool calls. A run that never waited does not carry it. A run that waited has a `startup_ms` that includes the wait.
 
 Keep the two numbers apart: `startup_ms` is the environment, and `time_to_first_model_call_ms` is the model. Quoting one as the other is how a startup claim stops being true.

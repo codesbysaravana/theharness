@@ -853,6 +853,7 @@ public class LLMService {
             RunRecord record = new RunRecord(runId, prompt);
             record.admittedAt = clock.millis();
             record.startedAt = record.admittedAt;
+            record.queueWaitMs = queuedMs;
             record.userId = userId;
             record.conversationId = conversation.conversationId;
             record.turnId = turn.turnId();
@@ -1584,6 +1585,7 @@ public class LLMService {
         copy.admittedAt = source.admittedAt;
         copy.sandboxReadyAt = source.sandboxReadyAt;
         copy.sandboxWaitMs = source.sandboxWaitMs;
+        copy.queueWaitMs = source.queueWaitMs;
         copy.firstModelCallAt = source.firstModelCallAt;
         copy.firstToolCallAt = source.firstToolCallAt;
         copy.lastHeartbeatAt = source.lastHeartbeatAt;
