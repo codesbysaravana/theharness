@@ -70,7 +70,7 @@ class AuthFilterTest {
 
         try {
             URI validateUri = URI.create("http://127.0.0.1:" + authServer.getAddress().getPort() + "/validate");
-            AuthVerifier verifier = new AuthVerifier(TEST_SECRET, validateUri, HttpClient.newHttpClient(), Duration.ZERO);
+            AuthVerifier verifier = new AuthVerifier(TEST_SECRET, validateUri, HttpClient.newHttpClient());
 
             Router router = new Router();
             router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
@@ -128,7 +128,7 @@ class AuthFilterTest {
     }
 
     @Test
-    void validTokenCallsValidateSetsUserIdOnRunRecordAndCachesSid(@TempDir Path tempDir) throws Exception {
+    void validTokenCallsValidateOnEveryRequestAndSetsUserIdOnRunRecord(@TempDir Path tempDir) throws Exception {
         AtomicInteger validateCalls = new AtomicInteger(0);
         HttpServer authServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         authServer.createContext("/validate", ex -> {
@@ -145,7 +145,7 @@ class AuthFilterTest {
         try {
             URI validateUri = URI.create("http://127.0.0.1:" + authServer.getAddress().getPort() + "/validate");
             AuthVerifier verifier = new AuthVerifier(
-                    TEST_SECRET, validateUri, HttpClient.newHttpClient(), Duration.ofSeconds(30));
+                    TEST_SECRET, validateUri, HttpClient.newHttpClient());
 
             FileRunStore runStore = new FileRunStore(tempDir);
             LLMService llmService = new LLMService(null, "test-key", new ToolRegistry(), runStore) {
@@ -181,7 +181,7 @@ class AuthFilterTest {
                 chatRes.release();
             }
 
-            // Second call with same sid within 30s hits cache rather than /validate again
+            // Second call with the same sid still asks /validate: nothing is cached any more
             FullHttpResponse runsRes = dispatch(router, HttpMethod.GET, "/runs", "Bearer " + token, "");
             try {
                 assertEquals(HttpResponseStatus.OK, runsRes.status());
@@ -192,7 +192,67 @@ class AuthFilterTest {
                 runsRes.release();
             }
 
-            assertEquals(1, validateCalls.get());
+            assertEquals(2, validateCalls.get());
+        } finally {
+            authServer.stop(0);
+        }
+    }
+
+    @Test
+    void revokedSessionStopsWorkingOnTheVeryNextRequest() throws Exception {
+        AtomicInteger validateCalls = new AtomicInteger(0);
+        AtomicInteger handlerCalls = new AtomicInteger(0);
+
+        HttpServer authServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        authServer.createContext("/validate", ex -> {
+            // Alive on the first call, revoked (logged out) from then on.
+            if (validateCalls.incrementAndGet() == 1) {
+                byte[] body = "{\"valid\":true,\"userId\":\"user-77\",\"sid\":\"sid-77\",\"email\":\"a@b.com\"}"
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+            } else {
+                byte[] body = "{\"valid\":false,\"reason\":\"Session expired or revoked\"}"
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(401, body.length);
+                ex.getResponseBody().write(body);
+            }
+            ex.close();
+        });
+        authServer.start();
+
+        try {
+            URI validateUri = URI.create("http://127.0.0.1:" + authServer.getAddress().getPort() + "/validate");
+            AuthVerifier verifier = new AuthVerifier(TEST_SECRET, validateUri, HttpClient.newHttpClient());
+
+            Router router = new Router();
+            router.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(verifier, (ctx, req) -> {
+                handlerCalls.incrementAndGet();
+                ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK));
+            }));
+
+            String token = createJwt(TEST_SECRET, "user-77", "sid-77", Instant.now().plusSeconds(300).getEpochSecond());
+
+            FullHttpResponse first = dispatch(router, HttpMethod.GET, "/runs", "Bearer " + token, "");
+            try {
+                assertEquals(HttpResponseStatus.OK, first.status());
+            } finally {
+                first.release();
+            }
+
+            // The user logs out here; the same token must be refused on the next request, not
+            // 30 seconds later.
+            FullHttpResponse second = dispatch(router, HttpMethod.GET, "/runs", "Bearer " + token, "");
+            try {
+                assertEquals(HttpResponseStatus.UNAUTHORIZED, second.status());
+            } finally {
+                second.release();
+            }
+
+            assertEquals(1, handlerCalls.get());
+            assertEquals(2, validateCalls.get());
         } finally {
             authServer.stop(0);
         }
@@ -223,7 +283,7 @@ class AuthFilterTest {
 
             URI validateUri = URI.create("http://127.0.0.1:" + authServer.getAddress().getPort() + "/validate");
             AuthVerifier verifier = new AuthVerifier(
-                    TEST_SECRET, validateUri, HttpClient.newHttpClient(), Duration.ZERO);
+                    TEST_SECRET, validateUri, HttpClient.newHttpClient());
 
             FileRunStore runStore = new FileRunStore(tempDir);
             com.agent.app.runs.RunRecord runA = new com.agent.app.runs.RunRecord("run-a", "user a prompt");
@@ -366,7 +426,7 @@ class AuthFilterTest {
 
         try {
             URI validateUri = URI.create("http://127.0.0.1:" + revokedServer.getAddress().getPort() + "/validate");
-            AuthVerifier verifier = new AuthVerifier(TEST_SECRET, validateUri, HttpClient.newHttpClient(), Duration.ZERO);
+            AuthVerifier verifier = new AuthVerifier(TEST_SECRET, validateUri, HttpClient.newHttpClient());
 
             Router router = new Router();
             router.addRoute(HttpMethod.POST, "/resume", AuthFilter.requireAuth(verifier, (ctx, req) -> {
@@ -386,7 +446,7 @@ class AuthFilterTest {
 
         // Now auth server is stopped -> unreachable -> must fail closed with 503
         URI deadUri = URI.create("http://127.0.0.1:" + revokedServer.getAddress().getPort() + "/validate");
-        AuthVerifier deadVerifier = new AuthVerifier(TEST_SECRET, deadUri, HttpClient.newHttpClient(), Duration.ZERO);
+        AuthVerifier deadVerifier = new AuthVerifier(TEST_SECRET, deadUri, HttpClient.newHttpClient());
         Router deadRouter = new Router();
         deadRouter.addRoute(HttpMethod.GET, "/runs", AuthFilter.requireAuth(deadVerifier, (ctx, req) -> {
             handlerCalls.incrementAndGet();
