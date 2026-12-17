@@ -57,9 +57,30 @@ public record Tool(
         return failure.test(output);
     }
 
-    public record Context(
-            String runId,
-            Path workspace,
+    /**
+     * Where a tool works: the run it belongs to and the directory it may touch. Nothing else, because
+     * nothing else is true of every tool - a file read has no output to stream and nothing to cancel.
+     */
+    public record Context(String runId, Path workspace, Execution execution) {
+
+        public Context {
+            execution = execution != null ? execution : Execution.NONE;
+        }
+
+        public Context(String runId) {
+            this(runId, null, Execution.NONE);
+        }
+
+        public Context(String runId, Path workspace) {
+            this(runId, workspace, Execution.NONE);
+        }
+    }
+
+    /**
+     * What a tool that runs something long needs: somewhere to put output as it arrives, a way to be
+     * stopped, and the two moments a run's timing is measured from. Only {@code run_command} reads it.
+     */
+    public record Execution(
             Consumer<String> onOutputChunk,
             Consumer<Runnable> onCancelHook,
             BooleanSupplier isCancelled,
@@ -74,34 +95,15 @@ public record Tool(
              */
             java.util.function.LongConsumer onSlotWait
     ) {
-        public Context(String runId) {
-            this(runId, null, chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {});
-        }
+        public static final Execution NONE = new Execution(
+                chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {});
 
-        public Context(String runId, Path workspace) {
-            this(runId, workspace, chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {});
-        }
-
-        public Context(
-                String runId,
-                Path workspace,
-                Consumer<String> onOutputChunk,
-                Consumer<Runnable> onCancelHook,
-                BooleanSupplier isCancelled,
-                Consumer<String> onSandboxReady
-        ) {
-            this(runId, workspace, onOutputChunk, onCancelHook, isCancelled, onSandboxReady, ms -> {});
-        }
-
-        /** For a tool that does not care when the sandbox became ready. */
-        public Context(
-                String runId,
-                Path workspace,
-                Consumer<String> onOutputChunk,
-                Consumer<Runnable> onCancelHook,
-                BooleanSupplier isCancelled
-        ) {
-            this(runId, workspace, onOutputChunk, onCancelHook, isCancelled, ref -> {}, ms -> {});
+        public Execution {
+            onOutputChunk = onOutputChunk != null ? onOutputChunk : chunk -> {};
+            onCancelHook = onCancelHook != null ? onCancelHook : hook -> {};
+            isCancelled = isCancelled != null ? isCancelled : () -> false;
+            onSandboxReady = onSandboxReady != null ? onSandboxReady : ref -> {};
+            onSlotWait = onSlotWait != null ? onSlotWait : ms -> {};
         }
     }
 }

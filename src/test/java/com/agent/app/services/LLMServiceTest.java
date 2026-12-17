@@ -81,7 +81,7 @@ class LLMServiceTest {
         List<String> releasedRuns = new ArrayList<>();
         SandboxExecutor fakeExecutor = new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 return new ExecutionResult(0, "", false);
             }
 
@@ -1031,8 +1031,8 @@ class LLMServiceTest {
 
         ToolRegistry registry = new ToolRegistry();
         registry.register(new Tool("run_command", "Streams", null, (ctx, args) -> {
-            ctx.onOutputChunk().accept("line 1\n");
-            ctx.onOutputChunk().accept("line 2\n");
+            ctx.execution().onOutputChunk().accept("line 1\n");
+            ctx.execution().onOutputChunk().accept("line 2\n");
             return "exit_code: 0\nline 1\nline 2\n";
         }));
 
@@ -1080,7 +1080,7 @@ class LLMServiceTest {
 
         ToolRegistry registry = new ToolRegistry();
         registry.register(new Tool("run_command", "Blocks until cancelled", null, (ctx, args) -> {
-            ctx.onCancelHook().accept(killTriggered::countDown);
+            ctx.execution().onCancelHook().accept(killTriggered::countDown);
             inTool.countDown();
             try {
                 assertTrue(killTriggered.await(5, TimeUnit.SECONDS));
@@ -1091,7 +1091,7 @@ class LLMServiceTest {
         }));
 
         SandboxExecutor fakeExec = new SandboxExecutor() {
-            @Override public ExecutionResult execute(String runId, Path ws, String cmd, Duration t) {
+            @Override public ExecutionResult execute(SandboxExecutor.Request request) {
                 return new ExecutionResult(0, "", false);
             }
             @Override public void release(String runId) { releasedRuns.add(runId); }
@@ -1142,7 +1142,7 @@ class LLMServiceTest {
         }));
 
         SandboxExecutor fakeExec = new SandboxExecutor() {
-            @Override public ExecutionResult execute(String runId, Path ws, String cmd, Duration t) {
+            @Override public ExecutionResult execute(SandboxExecutor.Request request) {
                 return new ExecutionResult(0, "", false);
             }
             @Override public void release(String runId) {}
@@ -1230,7 +1230,7 @@ class LLMServiceTest {
 
         UnsupportedOperationException error = assertThrows(
                 UnsupportedOperationException.class,
-                () -> noop.execute("run-1", Path.of("."), "ls", Duration.ofSeconds(1)),
+                () -> noop.execute(SandboxExecutor.Request.of("run-1", Path.of("."), "ls", Duration.ofSeconds(1))),
                 "a command that never ran must not come back as exit code 0");
 
         assertTrue(error.getMessage().contains("no sandbox executor"), error.getMessage());
@@ -1297,24 +1297,11 @@ class LLMServiceTest {
         AtomicReference<String> reportedContainer = new AtomicReference<>();
         SandboxExecutor fakeSandbox = new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
-                return new ExecutionResult(0, "ok", false);
-            }
-
-            @Override
-            public ExecutionResult execute(
-                    String runId,
-                    Path workspace,
-                    String command,
-                    Duration timeout,
-                    java.util.function.Consumer<String> onOutputChunk,
-                    CancelControl cancelControl,
-                    java.util.function.Consumer<String> onSandboxReady
-            ) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 // A container takes a moment to exist, and that moment is what startup is made of.
                 now.addAndGet(400L);
-                reportedContainer.set("theharness-" + runId);
-                onSandboxReady.accept(reportedContainer.get());
+                reportedContainer.set("theharness-" + request.runId());
+                request.onSandboxReady().accept(reportedContainer.get());
                 return new ExecutionResult(0, "ok", false);
             }
 
@@ -1323,7 +1310,7 @@ class LLMServiceTest {
         };
 
         ToolRegistry registry = new ToolRegistry();
-        registry.register(DockerCommandTool.create(fakeSandbox, workspaces));
+        registry.register(DockerCommandTool.create(com.agent.app.tools.SandboxSpec.defaults(), fakeSandbox, workspaces));
 
         FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
         AtomicInteger calls = new AtomicInteger();

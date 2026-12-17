@@ -176,54 +176,17 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     }
 
     @Override
-    public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout)
-            throws IOException, InterruptedException {
-        return execute(runId, workspace, command, timeout, chunk -> {}, CancelControl.NONE);
-    }
-
-    @Override
-    public ExecutionResult execute(
-            String runId,
-            Path workspace,
-            String command,
-            Duration timeout,
-            Consumer<String> onOutputChunk,
-            CancelControl cancelControl
-    ) throws IOException, InterruptedException {
-        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, ref -> {});
-    }
-
-    @Override
-    public ExecutionResult execute(
-            String runId,
-            Path workspace,
-            String command,
-            Duration timeout,
-            Consumer<String> onOutputChunk,
-            CancelControl cancelControl,
-            Consumer<String> onSandboxReady
-    ) throws IOException, InterruptedException {
-        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, onSandboxReady, ms -> {});
-    }
-
-    @Override
-    public ExecutionResult execute(
-            String runId,
-            Path workspace,
-            String command,
-            Duration timeout,
-            Consumer<String> onOutputChunk,
-            CancelControl cancelControl,
-            Consumer<String> onSandboxReady,
-            java.util.function.LongConsumer onSlotWait
-    ) throws IOException, InterruptedException {
-        Objects.requireNonNull(workspace, "workspace must not be null");
-        Objects.requireNonNull(command, "command must not be null");
-        Objects.requireNonNull(timeout, "timeout must not be null");
-        Consumer<String> chunkSink = onOutputChunk != null ? onOutputChunk : chunk -> {};
-        CancelControl cancel = cancelControl != null ? cancelControl : CancelControl.NONE;
-        Consumer<String> readySink = onSandboxReady != null ? onSandboxReady : ref -> {};
-        String validRunId = WorkspaceManager.validateRunId(runId);
+    public ExecutionResult execute(Request request) throws IOException, InterruptedException {
+        Objects.requireNonNull(request.workspace(), "workspace must not be null");
+        Objects.requireNonNull(request.command(), "command must not be null");
+        Objects.requireNonNull(request.timeout(), "timeout must not be null");
+        Consumer<String> chunkSink = request.onOutputChunk();
+        CancelControl cancel = request.cancelControl();
+        Consumer<String> readySink = request.onSandboxReady();
+        String command = request.command();
+        Duration timeout = request.timeout();
+        Path workspace = request.workspace();
+        String validRunId = WorkspaceManager.validateRunId(request.runId());
 
         if (cancel.isCancelled()) {
             return new ExecutionResult(-1, "", false, true);
@@ -257,8 +220,8 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                     long waitStart = System.nanoTime();
                     boolean gotSlot = acquirePermit(cancel);
                     long waitedMs = (System.nanoTime() - waitStart) / 1_000_000L;
-                    if (waitedMs > 0L && onSlotWait != null) {
-                        onSlotWait.accept(waitedMs);
+                    if (waitedMs > 0L) {
+                        request.onSlotWait().accept(waitedMs);
                     }
                     if (!gotSlot) {
                         if (cancel.isCancelled()) {

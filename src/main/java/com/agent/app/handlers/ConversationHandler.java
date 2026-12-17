@@ -21,6 +21,7 @@ import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.CharsetUtil;
 
@@ -43,16 +44,24 @@ public class ConversationHandler {
         this.conversations = conversations;
     }
 
-    /** GET /conversations: newest activity first, the caller's own only. */
+    /**
+     * GET /conversations: newest activity first, the caller's own only, and at most {@code limit} of
+     * them when the caller asks for a page. A page is what makes the read cheap: the store stops
+     * reading once it has that many, instead of loading every conversation the harness ever wrote.
+     */
     public void list(ChannelHandlerContext ctx, FullHttpRequest req) {
         boolean keepAlive = HttpUtil.isKeepAlive(req);
         String userId = callerUserId(ctx);
+        Integer limit;
+        try {
+            limit = parseLimitParam(req);
+        } catch (IllegalArgumentException e) {
+            sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorJson(e.getMessage()), keepAlive);
+            return;
+        }
         try {
             ArrayNode items = mapper.createArrayNode();
-            for (ConversationRecord record : conversations.store().listAll()) {
-                if (!visibleTo(record, userId)) {
-                    continue;
-                }
+            for (ConversationRecord record : conversations.store().listRecent(userId, limit)) {
                 items.add(summaryJson(record));
             }
             ObjectNode root = mapper.createObjectNode();
@@ -110,15 +119,25 @@ public class ConversationHandler {
         }
     }
 
-    /**
-     * A conversation started before sign-in was enforced has no owner, and stays visible: hiding it
-     * would make the console look like it had lost a run.
-     */
-    private static boolean visibleTo(ConversationRecord record, String userId) {
-        if (userId == null || record.userId == null) {
-            return true;
+    private static Integer parseLimitParam(FullHttpRequest req) {
+        List<String> values = new QueryStringDecoder(req.uri()).parameters().get("limit");
+        if (values == null || values.isEmpty()) {
+            return null;
         }
-        return userId.equals(record.userId);
+        String raw = values.get(0);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid 'limit' query parameter: " + raw);
+        }
+        if (parsed < 1) {
+            throw new IllegalArgumentException("'limit' must be at least 1");
+        }
+        return parsed;
     }
 
     private ObjectNode summaryJson(ConversationRecord record) {

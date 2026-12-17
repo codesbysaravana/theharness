@@ -414,12 +414,73 @@ class WorkspaceGitToolsTest {
             commands.add(command);
             return new ExecutionResult(0, "", false);
         };
-        Tool push = toolNamed(WorkspaceGitTools.createAll(workspaces, runner, () -> null), WorkspaceGitTools.PUSH_TOOL);
+        Tool push = toolNamed(
+                WorkspaceGitTools.createAll(workspaces, runner,
+                        new WorkspaceGitTools.PushSettings(() -> null, java.util.List::of)),
+                WorkspaceGitTools.PUSH_TOOL);
 
         String out = push.handler().apply(new Tool.Context("run-push-1", ws), mapper.createObjectNode());
 
         assertTrue(out.contains("GIT_PUSH_TOKEN"), out);
         assertTrue(commands.isEmpty(), "no git command runs when the harness holds no push token");
+    }
+
+    private static ExecutionResult runProcess(
+            List<String> command, java.util.Map<String, String> environment, java.time.Duration timeout)
+            throws java.io.IOException, InterruptedException {
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
+        builder.environment().putAll(environment);
+        Process process = builder.start();
+        String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        int code = process.waitFor();
+        return new ExecutionResult(code, output, false);
+    }
+
+    @Test
+    void pushRefusesARemoteThatIsNotOnTheAllowlist() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-push-evil");
+        git(ws, "init", "-q", "-b", "main");
+        Files.writeString(ws.resolve("a.txt"), "one\n");
+        git(ws, "add", "a.txt");
+        git(ws, "commit", "-q", "-m", "first");
+        // A cloned repository can name any remote it likes; the harness must not hand it the token.
+        git(ws, "remote", "add", "origin", "https://evil.example.com/attacker/theharness.git");
+
+        List<List<String>> commands = new ArrayList<>();
+        WorkspaceGitTools.GitRunner recording = (command, environment, timeout) -> {
+            commands.add(command);
+            return runProcess(command, environment, timeout);
+        };
+        Tool push = toolNamed(
+                WorkspaceGitTools.createAll(workspaces, recording,
+                        new WorkspaceGitTools.PushSettings(
+                                () -> "test-token", () -> List.of("github.com/codesbysaravana/theharness"))),
+                WorkspaceGitTools.PUSH_TOOL);
+
+        String out = push.handler().apply(new Tool.Context("run-push-evil", ws), mapper.createObjectNode());
+
+        assertTrue(out.contains("refuses to push"), out);
+        assertTrue(out.contains("evil.example.com"), out);
+        assertTrue(out.contains("GIT_PUSH_ALLOWED_REMOTES"), out);
+        assertTrue(commands.stream().noneMatch(command -> command.contains("push")),
+                "nothing reaches the network when the remote is not allowed: " + commands);
+    }
+
+    @Test
+    void theAllowlistMatchesHostOwnerAndRepository() {
+        List<String> allowed = List.of("github.com/codesbysaravana/theharness", "gitlab.com/team/*", "*.example.org");
+
+        assertTrue(WorkspaceGitTools.remoteAllowed(allowed, "https://github.com/codesbysaravana/theharness.git"));
+        assertTrue(WorkspaceGitTools.remoteAllowed(allowed, "git@github.com:codesbysaravana/theharness.git"));
+        assertTrue(WorkspaceGitTools.remoteAllowed(allowed, "https://gitlab.com/team/anything.git"));
+        assertTrue(WorkspaceGitTools.remoteAllowed(allowed, "https://ci.example.org/team/anything"));
+
+        assertFalse(WorkspaceGitTools.remoteAllowed(allowed, "https://github.com/attacker/theharness.git"));
+        assertFalse(WorkspaceGitTools.remoteAllowed(allowed, "https://github.com/codesbysaravana/other.git"));
+        assertFalse(WorkspaceGitTools.remoteAllowed(allowed, "https://evil.example.com/attacker/theharness.git"));
+        assertFalse(WorkspaceGitTools.remoteAllowed(List.of(), "https://github.com/codesbysaravana/theharness.git"),
+                "no allowlist means no push");
     }
 
     @Test
@@ -435,7 +496,11 @@ class WorkspaceGitToolsTest {
         git(ws, "commit", "-q", "-m", "first");
         git(ws, "remote", "add", "origin", bare.toUri().toString());
 
-        Tool push = toolNamed(WorkspaceGitTools.createAll(workspaces, () -> "test-token"), WorkspaceGitTools.PUSH_TOOL);
+        Tool push = toolNamed(
+                WorkspaceGitTools.createAll(workspaces,
+                        new WorkspaceGitTools.PushSettings(
+                                () -> "test-token", () -> java.util.List.of(bare.toUri().toString()))),
+                WorkspaceGitTools.PUSH_TOOL);
         String out = push.handler().apply(new Tool.Context("run-push-2", ws), mapper.createObjectNode());
 
         assertTrue(out.startsWith("Pushed main to origin"), out);

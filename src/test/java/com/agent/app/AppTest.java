@@ -7,10 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
+import com.agent.app.workspace.WorkspaceManager;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Duration;
 import java.util.Set;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -62,5 +67,45 @@ public class AppTest {
 
         RunRecord legacyReloaded = store.load("run-legacy").orElseThrow();
         assertEquals(RunStatus.INTERRUPTED, legacyReloaded.status);
+    }
+
+    @Test
+    void prunesExpiredWorkspacesOnItsOwnWhileTheProcessStaysUp() throws Exception {
+        AtomicInteger prunes = new AtomicInteger();
+        ScheduledExecutorService scheduler = App.scheduleWorkspacePrune(prunes::incrementAndGet, 20L);
+        try {
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (prunes.get() < 3 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(prunes.get() >= 3,
+                    "a process that stays up has to prune again, and this one pruned " + prunes.get() + " time(s)");
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void aPruneKeepsTheWorkspaceOfARunThatIsStillRunning(@TempDir Path root) throws Exception {
+        Path runsDir = root.resolve("runs");
+        FileRunStore store = new FileRunStore(runsDir);
+        RunRecord running = new RunRecord("run-live", "still going");
+        running.status = RunStatus.RUNNING;
+        running.conversationId = "conv-live";
+        store.save(running);
+
+        WorkspaceManager workspaces = new WorkspaceManager(root.resolve("workspaces"));
+        Path live = workspaces.ensureConversationWorkspace("conv-live");
+        Path expired = workspaces.ensureConversationWorkspace("conv-expired");
+        long stale = System.currentTimeMillis() - Duration.ofDays(30).toMillis();
+        Files.setLastModifiedTime(live, FileTime.fromMillis(stale));
+        Path expiredFile = Files.writeString(expired.resolve("old.txt"), "delete me");
+        Files.setLastModifiedTime(expiredFile, FileTime.fromMillis(stale));
+        Files.setLastModifiedTime(expired, FileTime.fromMillis(stale));
+
+        App.pruneExpiredWorkspaces(store, workspaces);
+
+        assertTrue(Files.isDirectory(live), "a running run's workspace is not expired");
+        assertTrue(Files.notExists(expired), "a workspace past retention is pruned");
     }
 }

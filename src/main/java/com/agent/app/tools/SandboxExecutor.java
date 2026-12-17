@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /**
  * Ephemeral command execution backend for {@code run_command}.
@@ -37,43 +38,15 @@ public interface SandboxExecutor extends AutoCloseable {
         void onCancel(Runnable hook);
     }
 
-    ExecutionResult execute(String runId, Path workspace, String command, Duration timeout)
-            throws IOException, InterruptedException;
-
-    default ExecutionResult execute(
-            String runId,
-            Path workspace,
-            String command,
-            Duration timeout,
-            Consumer<String> onOutputChunk,
-            CancelControl cancelControl
-    ) throws IOException, InterruptedException {
-        return execute(runId, workspace, command, timeout);
-    }
-
     /**
-     * The same command as {@link #execute(String, Path, String, Duration, Consumer, CancelControl)}, and
-     * also hands back the container once it is confirmed running and ready for the command. An executor
-     * that cannot tell keeps the default, which never calls the listener.
+     * One command and everything a caller may want to hear about it.
+     *
+     * This is a request object rather than six parameters for a reason: an overload chain lets an
+     * implementation override the short form and silently drop streaming, cancellation or the slot
+     * wait, and nothing says so. Here a backend that cannot stream simply never reads that field, and
+     * a caller that does not care passes {@link #of}.
      */
-    default ExecutionResult execute(
-            String runId,
-            Path workspace,
-            String command,
-            Duration timeout,
-            Consumer<String> onOutputChunk,
-            CancelControl cancelControl,
-            Consumer<String> onSandboxReady
-    ) throws IOException, InterruptedException {
-        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl);
-    }
-
-    /**
-     * The same command as the seven-argument form, and also reports how long the run waited for a
-     * container slot before it could start, when the executor limits live containers. Never called
-     * when the run did not wait.
-     */
-    default ExecutionResult execute(
+    record Request(
             String runId,
             Path workspace,
             String command,
@@ -81,10 +54,22 @@ public interface SandboxExecutor extends AutoCloseable {
             Consumer<String> onOutputChunk,
             CancelControl cancelControl,
             Consumer<String> onSandboxReady,
-            java.util.function.LongConsumer onSlotWait
-    ) throws IOException, InterruptedException {
-        return execute(runId, workspace, command, timeout, onOutputChunk, cancelControl, onSandboxReady);
+            LongConsumer onSlotWait
+    ) {
+        public Request {
+            onOutputChunk = onOutputChunk != null ? onOutputChunk : chunk -> {};
+            cancelControl = cancelControl != null ? cancelControl : CancelControl.NONE;
+            onSandboxReady = onSandboxReady != null ? onSandboxReady : ref -> {};
+            onSlotWait = onSlotWait != null ? onSlotWait : waitedMs -> {};
+        }
+
+        /** A request that wants only the answer: no streaming, no cancel, no timing. */
+        public static Request of(String runId, Path workspace, String command, Duration timeout) {
+            return new Request(runId, workspace, command, timeout, null, null, null, null);
+        }
     }
+
+    ExecutionResult execute(Request request) throws IOException, InterruptedException;
 
     void release(String runId);
 

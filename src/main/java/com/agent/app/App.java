@@ -1,9 +1,13 @@
 package com.agent.app;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import com.agent.app.auth.AuthFilter;
 import com.agent.app.auth.AuthVerifier;
@@ -27,6 +31,7 @@ import com.agent.app.tools.DockerSandboxExecutor;
 import com.agent.app.tools.HostFetchTools;
 import com.agent.app.tools.SandboxImage;
 import com.agent.app.tools.SandboxExecutor;
+import com.agent.app.tools.SandboxSpec;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.agent.app.tools.WorkspaceFileTools;
@@ -62,13 +67,16 @@ import io.netty.util.CharsetUtil;
 
 public class App {
     private static final int port = 8082;
+    /** How often a process that stays up prunes expired workspaces, after the startup prune. */
+    static final Duration WORKSPACE_PRUNE_INTERVAL = Duration.ofHours(1);
 
     public static void main(String[] args) throws IOException {
         MetricsServer.start();
 
         WorkspaceManager workspaces = new WorkspaceManager();
         ensureSandboxImage();
-        SandboxExecutor sandboxExecutor = new DockerSandboxExecutor();
+        SandboxSpec sandboxSpec = SandboxSpec.fromConfig();
+        SandboxExecutor sandboxExecutor = new DockerSandboxExecutor(sandboxSpec, Config.getSandboxIdleTtl());
 
         ToolRegistry tools = new ToolRegistry();
         tools.register(new Tool(
@@ -83,13 +91,16 @@ public class App {
         for (Tool hostTool : HostFetchTools.createAll(workspaces)) {
             tools.register(hostTool);
         }
-        tools.register(DockerCommandTool.create(sandboxExecutor, workspaces));
+        tools.register(DockerCommandTool.create(sandboxSpec, sandboxExecutor, workspaces));
 
         RunStore runStore = new FileRunStore();
         ConversationStore conversationStore = new FileConversationStore(Config.getConversationStoreDir());
         reapOrphanedSandboxes(runStore, sandboxExecutor);
         migrateLegacyRuns(runStore, conversationStore, workspaces);
         pruneExpiredWorkspaces(runStore, workspaces);
+        ScheduledExecutorService workspacePruner = scheduleWorkspacePrune(
+                () -> pruneExpiredWorkspaces(runStore, workspaces),
+                WORKSPACE_PRUNE_INTERVAL.toMillis());
         LLMService llmService = new LLMService(
                 tools,
                 runStore,
@@ -158,6 +169,7 @@ public class App {
         } catch (Exception e) {
             System.out.print(e);
         } finally {
+            workspacePruner.shutdownNow();
             sandboxExecutor.close();
             workerGroup.shutdownGracefully();
             bossGroup.shutdownGracefully();
@@ -247,7 +259,32 @@ public class App {
         }
     }
 
-    private static void pruneExpiredWorkspaces(RunStore runStore, WorkspaceManager workspaces) {
+    /**
+     * The startup prune runs once, so a process that stays up for months never prunes anything and the
+     * disk keeps every workspace past retention. This repeats it: the same shape as the sandbox idle
+     * reaper, a daemon thread on a fixed period, so a failure is logged and the next hour tries again
+     * rather than taking the harness down.
+     */
+    static ScheduledExecutorService scheduleWorkspacePrune(Runnable prune, long intervalMillis) {
+        if (intervalMillis < 1L) {
+            throw new IllegalArgumentException("prune interval must be positive");
+        }
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "workspace-pruner");
+            t.setDaemon(true);
+            return t;
+        });
+        scheduler.scheduleAtFixedRate(() -> {
+            try {
+                prune.run();
+            } catch (RuntimeException e) {
+                System.err.println("Workspace prune failed: " + e.getMessage());
+            }
+        }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        return scheduler;
+    }
+
+    static void pruneExpiredWorkspaces(RunStore runStore, WorkspaceManager workspaces) {
         Set<String> activeIds = new HashSet<>();
         for (RunRecord record : runStore.listAll()) {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {

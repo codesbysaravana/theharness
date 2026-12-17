@@ -50,7 +50,7 @@ public final class ConversationMigration {
             if (run.conversationId != null && !run.conversationId.isBlank()) {
                 continue;
             }
-            Optional<ConversationRecord> existing = findByRunId(conversationStore, run.runId);
+            Optional<ConversationRecord> existing = conversationStore.findByRunId(run.runId);
             ConversationRecord conversation;
             Turn turn;
             if (existing.isPresent()) {
@@ -104,20 +104,6 @@ public final class ConversationMigration {
             runStore.save(run);
         }
         return new Result(created, moved, scanned);
-    }
-
-    private static Optional<ConversationRecord> findByRunId(ConversationStore store, String runId) {
-        for (ConversationRecord record : store.listAll()) {
-            if (record.turns == null) {
-                continue;
-            }
-            for (Turn turn : record.turns) {
-                if (runId.equals(turn.runId())) {
-                    return Optional.of(record);
-                }
-            }
-        }
-        return Optional.empty();
     }
 
     private static boolean moveWorkspace(WorkspaceManager workspaces, String runId, String conversationId) {

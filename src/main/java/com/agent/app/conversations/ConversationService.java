@@ -8,22 +8,20 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * The only place that appends to a conversation. A turn append is a read, an add and a write, and
  * two runs in the same conversation can hit it at once, so the append holds a per-conversation lock
  * for the round trip through the store.
  *
- * The lock is in-process. That is enough while one harness process owns the directory; a second
- * process writing the same conversation would need the file lock the run store already uses.
+ * The lock comes from the store, not from a map of this service's own: a store that keeps files
+ * takes an OS file lock as well, so the second harness process over the same directory waits for the
+ * first instead of reading the same record and writing it back with a turn missing.
  */
 public final class ConversationService {
 
     private final ConversationStore store;
     private final Clock clock;
-    private final ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
 
     public ConversationService(ConversationStore store) {
         this(store, Clock.systemUTC());
@@ -67,12 +65,7 @@ public final class ConversationService {
         if (runId == null || runId.isBlank()) {
             return Optional.empty();
         }
-        for (ConversationRecord record : store.listAll()) {
-            if (record.turnForRun(runId) != null) {
-                return Optional.of(record);
-            }
-        }
-        return Optional.empty();
+        return store.findByRunId(runId);
     }
 
     /**
@@ -146,17 +139,13 @@ public final class ConversationService {
     }
 
     private void update(String conversationId, java.util.function.UnaryOperator<ConversationRecord> change) {
-        ReentrantLock lock = locks.computeIfAbsent(conversationId, key -> new ReentrantLock());
-        lock.lock();
-        try {
+        try (ConversationStore.ConversationLock ignored = store.acquireLock(conversationId)) {
             ConversationRecord record = store.load(conversationId)
                     .orElseThrow(() -> new NoSuchElementException("Conversation not found: " + conversationId));
             if (record.turns == null) {
                 record.turns = new java.util.ArrayList<>();
             }
             store.save(change.apply(record));
-        } finally {
-            lock.unlock();
         }
     }
 }

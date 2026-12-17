@@ -135,9 +135,39 @@ public class FileRunStore implements RunStore {
 
     @Override
     public List<RunRecord> listAll() {
-        List<Path> jsonFiles;
+        List<RunRecord> records = new ArrayList<>();
+        for (Path file : jsonFilesNewestFirst()) {
+            readWithFallback(file, runIdOf(file)).ifPresent(records::add);
+        }
+        return records;
+    }
+
+    /**
+     * A page of the newest runs. The directory is ordered by modified time, which is one stat per
+     * file, and only the files that get as far as a match are parsed, so asking for twenty of ten
+     * thousand reads twenty records instead of ten thousand.
+     */
+    @Override
+    public List<RunRecord> listRecent(String userId, Integer limit) {
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
+        }
+        List<RunRecord> recent = new ArrayList<>();
+        for (Path file : jsonFilesNewestFirst()) {
+            if (limit != null && recent.size() >= limit) {
+                break;
+            }
+            readWithFallback(file, runIdOf(file))
+                    .filter(record -> userId == null || userId.equals(record.userId))
+                    .ifPresent(recent::add);
+        }
+        return recent;
+    }
+
+    /** Every run file, newest modified first, without reading any of them. */
+    private List<Path> jsonFilesNewestFirst() {
         try (Stream<Path> stream = Files.list(baseDir)) {
-            jsonFiles = stream
+            return stream
                     .filter(Files::isRegularFile)
                     .filter(path -> path.getFileName().toString().endsWith(".json"))
                     .sorted(Comparator.comparing(FileRunStore::lastModifiedMillis).reversed()
@@ -146,14 +176,11 @@ public class FileRunStore implements RunStore {
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to list run records in: " + baseDir, e);
         }
+    }
 
-        List<RunRecord> records = new ArrayList<>();
-        for (Path file : jsonFiles) {
-            String fileName = file.getFileName().toString();
-            String runId = fileName.substring(0, fileName.length() - ".json".length());
-            readWithFallback(file, runId).ifPresent(records::add);
-        }
-        return records;
+    private static String runIdOf(Path file) {
+        String fileName = file.getFileName().toString();
+        return fileName.substring(0, fileName.length() - ".json".length());
     }
 
     @Override

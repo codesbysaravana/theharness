@@ -122,6 +122,59 @@ class OpenaiHandlerTest {
     }
 
     @Test
+    void anAsyncResumeOfARunWithARunningToolIsRefusedByTheServiceRule() throws Exception {
+        RunRecord interrupted = new RunRecord("run-x", "fix the build");
+        interrupted.status = RunStatus.RUNNING;
+        interrupted.currentToolCalls = new java.util.ArrayList<>(List.of(
+                new com.agent.app.runs.RunRecord.ToolCall(
+                        "call_1", "run_command", "{}", com.agent.app.runs.RunRecord.ToolCallStatus.RUNNING, null)));
+
+        AtomicBoolean resumed = new AtomicBoolean(false);
+        LLMService service = new StubLLMService() {
+            @Override
+            public CompletableFuture<RunRecord> getRunAsync(String runId, String userId) {
+                return CompletableFuture.completedFuture(interrupted);
+            }
+
+            @Override
+            public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
+                resumed.set(true);
+                return CompletableFuture.completedFuture(new RunResult(runId, "should not happen"));
+            }
+        };
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service);
+        router.addRoute(HttpMethod.POST, "/resume", handler::resume);
+        EmbeddedChannel channel = new EmbeddedChannel(new DispatcherHandler(router));
+        channel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.POST,
+                "/resume",
+                Unpooled.copiedBuffer("{\"run_id\":\"run-x\",\"async\":true}", CharsetUtil.UTF_8)
+        ));
+
+        FullHttpResponse res = null;
+        for (int attempt = 0; attempt < 100 && res == null; attempt++) {
+            channel.runPendingTasks();
+            res = channel.readOutbound();
+            if (res == null) {
+                Thread.sleep(10);
+            }
+        }
+        assertTrue(res != null, "the handler answered");
+        try {
+            assertEquals(HttpResponseStatus.CONFLICT, res.status());
+            String error = mapper.readTree(res.content().toString(CharsetUtil.UTF_8)).path("error").asText();
+            assertTrue(error.contains("retry_running=true"), error);
+            assertTrue(error.contains("run_command"), error);
+            assertFalse(resumed.get(), "a refused resume must not start a run");
+        } finally {
+            res.release();
+        }
+    }
+
+    @Test
     void resumePassesRetryRunningFlagAndReturnsResult() throws Exception {
         AtomicReference<String> seenRunId = new AtomicReference<>();
         AtomicBoolean seenRetry = new AtomicBoolean(false);
@@ -723,6 +776,68 @@ class OpenaiHandlerTest {
         assertTrue(first instanceof io.netty.handler.codec.http.HttpResponse,
                 "the response head must go out before any event frame, got " + first);
         assertEquals(200, ((io.netty.handler.codec.http.HttpResponse) first).status().code());
+    }
+
+    @Test
+    void aStreamEndsInsteadOfSendingAFrameWithANullRun() throws Exception {
+        com.agent.app.runs.RunRecord record = new com.agent.app.runs.RunRecord("run-null", "prompt");
+        LLMService service = new LLMService(new ToolRegistry(), new com.agent.app.runs.RunStore() {
+            @Override
+            public void save(com.agent.app.runs.RunRecord toSave) {}
+
+            @Override
+            public java.util.Optional<com.agent.app.runs.RunRecord> load(String runId) {
+                return java.util.Optional.of(record);
+            }
+        }, new CannedModelProvider(body -> {
+            throw new IllegalStateException("no model call expected");
+        })) {
+            @Override
+            public AutoCloseable subscribeRun(String runId, java.util.function.Consumer<com.agent.app.runs.RunRecord> listener) {
+                listener.accept(record);
+                return () -> {};
+            }
+        };
+
+        ObjectMapper failing = new ObjectMapper() {
+            @Override
+            public String writeValueAsString(Object value) throws com.fasterxml.jackson.core.JsonProcessingException {
+                throw new com.fasterxml.jackson.core.JsonProcessingException("boom") {};
+            }
+        };
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service, failing);
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", handler::streamRunEvents);
+        EmbeddedChannel channel = new EmbeddedChannel(new DispatcherHandler(router));
+        channel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                "/runs/run-null/events",
+                Unpooled.copiedBuffer("", CharsetUtil.UTF_8)
+        ));
+
+        boolean nullFrame = false;
+        for (int attempt = 0; attempt < 100; attempt++) {
+            channel.runPendingTasks();
+            Object out = channel.readOutbound();
+            if (out == null) {
+                if (!channel.isOpen()) {
+                    break;
+                }
+                Thread.sleep(10);
+                continue;
+            }
+            if (out instanceof io.netty.handler.codec.http.HttpContent content) {
+                String frame = content.content().toString(CharsetUtil.UTF_8);
+                if (frame.contains("data: null")) {
+                    nullFrame = true;
+                }
+            }
+            io.netty.util.ReferenceCountUtil.release(out);
+        }
+        assertFalse(nullFrame, "a run that cannot be serialized must not go out as a null frame");
+        assertFalse(channel.isOpen(), "the stream ends when its run cannot be written");
     }
 
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {

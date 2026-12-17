@@ -183,4 +183,48 @@ class ConversationHandlerTest {
             invalid.release();
         }
     }
+
+    @Test
+    void listStopsAtThePageSizeItWasAskedFor() throws Exception {
+        ConversationService service = new ConversationService(new InMemoryConversationStore());
+        ConversationRecord oldest = service.create("user-1", "first");
+        ConversationRecord middle = service.create("user-1", "second");
+        ConversationRecord newest = service.create("user-1", "third");
+        oldest.updatedAt = 1_000L;
+        middle.updatedAt = 2_000L;
+        newest.updatedAt = 3_000L;
+        service.store().save(oldest);
+        service.store().save(middle);
+        service.store().save(newest);
+
+        FullHttpResponse res = dispatch(service, HttpMethod.GET, "/conversations?limit=2", "", "user-1");
+        try {
+            assertEquals(HttpResponseStatus.OK, res.status());
+            JsonNode items = mapper.readTree(res.content().toString(CharsetUtil.UTF_8)).path("conversations");
+            assertEquals(2, items.size());
+            assertEquals(newest.conversationId, items.get(0).path("conversation_id").asText());
+            assertEquals(middle.conversationId, items.get(1).path("conversation_id").asText());
+        } finally {
+            res.release();
+        }
+    }
+
+    @Test
+    void listRefusesAPageSizeThatIsNotAPositiveNumber() throws Exception {
+        ConversationService service = new ConversationService(new InMemoryConversationStore());
+
+        FullHttpResponse zero = dispatch(service, HttpMethod.GET, "/conversations?limit=0", "", "user-1");
+        try {
+            assertEquals(HttpResponseStatus.BAD_REQUEST, zero.status());
+        } finally {
+            zero.release();
+        }
+
+        FullHttpResponse word = dispatch(service, HttpMethod.GET, "/conversations?limit=all", "", "user-1");
+        try {
+            assertEquals(HttpResponseStatus.BAD_REQUEST, word.status());
+        } finally {
+            word.release();
+        }
+    }
 }

@@ -27,16 +27,16 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **It has run on a real machine.** Last checked on `feat/conversations`, 16 December 2026: `mvn test` runs 94 tests, all passing on an Ubuntu 24.04 EC2 box (ap-south-1, t3.xlarge, JDK 21, Maven 3.9.9) as well as locally.
+- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` runs 199 tests, all passing on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
 - **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. Nothing builds the image automatically.
-- **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain, no TLS and no CI, and it is a benchmark instance that gets terminated, not a service.
+- **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain and no TLS, and it is a benchmark instance that gets terminated, not a service. CI runs the test suite on every push and pull request.
 - **No test starts a container.** The Docker command lines are still asserted against a fake executor, so a broken image or a Docker version that rejects a flag only shows up on a machine with Docker. See [Testing](#testing).
 
 ## What it does
 
 ### The agent loop
 
-`POST /chat` starts a run. `LLMService` asks `/v1/responses` for the next step with the registered tools attached. If the model returns `function_call`s, the harness runs each one, sends the outputs back as `function_call_output` alongside `previous_response_id`, and asks again. It stops when the model returns text instead of a tool call, or after `MAX_TOOL_STEPS` tool calls (12 by default), whichever comes first.
+`POST /chat` starts a run. `LLMService` asks the configured model provider for the next step with the registered tools attached; `ModelProviders` picks `OpenAiModelProvider` (`POST /v1/responses`) unless `MODEL_PROVIDER=stub`. If the model returns `function_call`s, the harness runs each one, sends the outputs back as `function_call_output` alongside `previous_response_id`, and asks again. It stops when the model returns text instead of a tool call, or after `MAX_TOOL_STEPS` tool calls (12 by default), whichever comes first.
 
 Every transition is saved before the next network call: step count, `previous_response_id`, the pending tool calls and their statuses, and the trace events the console renders. That file is the run.
 
@@ -214,7 +214,9 @@ docker build -t theharness-sandbox:latest sandbox/
 **Looking around without a shell.** `list_files` walks `/workspace` on the harness host and returns one path per line, relative to the directory you name, with a trailing `/` on directories and sorted. It stops at 8 levels and 500 entries by default and says in the output when it cut the list, so a big repository answers with a marker instead of a wall. It never enters `.git`, `node_modules` or the build output of Maven, Gradle, npm and Python.
 `search_text` reads the files instead of listing them: one `path:line: text` result per match, a literal substring by default and a Java regular expression only when the call asks for one, the same directories and binary files skipped, and a stop at 100 results with a marker that says it stopped.
 
-**Committing what a run did.** `git_commit` stages the paths it is handed, or takes whatever is already staged, and commits inside the repository the workspace holds. The author and committer are set on the command line to Saravana Priyan <c.saravanapriyan@gmail.com>, so a commit a run makes is never attributed to an agent, and the host's own git configuration is kept out of the command: no signing key, no credential helper, no hooks. It refuses when nothing is staged. It does not push, because a push needs credentials the harness does not hold.
+**Committing what a run did.** `git_commit` stages the paths it is handed, or takes whatever is already staged, and commits inside the repository the workspace holds. The author and committer are set on the command line to Saravana Priyan <c.saravanapriyan@gmail.com>, so a commit a run makes is never attributed to an agent, and the host's own git configuration is kept out of the command: no signing key, no credential helper, no hooks. It refuses when nothing is staged, and it never pushes: a commit stays in the workspace repository.
+
+**Pushing what a run committed.** `git_push` sends one branch of the workspace repository to a remote, `origin` and the checked-out branch by default. It authenticates with the token in `GIT_PUSH_TOKEN` and refuses every push when that variable is unset. It also refuses when the remote's URL is not on `GIT_PUSH_ALLOWED_REMOTES`: the remote is resolved to the URL it would actually push to, so a repository that named its own remote cannot have the token sent to a host you did not list. Both settings unset means nothing is ever pushed. The token reaches git through a temporary askpass helper, never on a command line or in a remote URL, and it is masked in what the tool returns.
 
 **Showing what a run did.** `get_diff` returns the unified diff of everything in the workspace repository that differs from HEAD, untracked files included as new-file diffs in the shape git writes, cut at 60k characters with a marker when it is longer. It goes empty once a run commits, so it is read before `git_commit`, not after.
 
@@ -264,11 +266,14 @@ Read from the environment first, then from a `.env` at the repo root.
 | `OPENAI_API_KEY` | none, required | Model calls |
 | `JWT_SECRET` | none, required | HS512 signing key, at least 32 bytes, shared with the authentication service |
 | `AUTH_SERVICE_URL` | `http://localhost:8081` | Where `GET /validate` lives |
+| `GIT_PUSH_TOKEN` | none | The token `git_push` authenticates with. Unset means every push is refused |
+| `GIT_PUSH_ALLOWED_REMOTES` | none | Where `git_push` may push, comma separated. An entry is `host` (any repository on that host), `host/owner` (any repository of that owner), `host/owner/repo` (that repository), or `*.host` for subdomains, for example `github.com/codesbysaravana/theharness`. **Unset refuses every push**, even with `GIT_PUSH_TOKEN` set: a token with no allowlist is one `git remote add` away from a run handing it to whatever host a cloned repository names |
 | `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
 | `SANDBOX_IMAGE_STORE` | `~/.cache/theharness/images` | Where `sandbox/build.sh --save` writes the image tarball, and where startup loads it from when the image is missing |
 | `SANDBOX_BUILD_DIR` | `sandbox` | The directory holding the Dockerfile, used only when the image is missing and no tarball exists |
 | `SANDBOX_IMAGE_ENSURE` | `true` | `false` skips the image check at startup |
 | `SANDBOX_NETWORK` | `none` | `none` or `bridge`; anything else is passed to Docker as a network name |
+| `SANDBOX_UID` | `1000` | The uid the sandbox runs as. A repository cloned on the host is handed to this uid so git inside the container accepts it |
 | `FETCH_ALLOWED_HOSTS` | the public GitHub hosts | Comma-separated hosts `fetch_url` and `git_clone` may read from; `*.example.com` matches subdomains |
 | `CLONE_CACHE_DIR` | `~/.cache/theharness/repos` | One bare mirror per repository `git_clone` has fetched |
 | `CLONE_CACHE_TTL_SECONDS` | `300` | How long a mirror serves clones before it asks the remote again |
@@ -291,17 +296,21 @@ Read from the environment first, then from a `.env` at the repo root.
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
 | `WORKSPACE_RETENTION_DAYS` | `7` | Conversation workspaces untouched for this long are pruned at startup |
 | `METRICS_PORT` | `9091` | Where `GET /metrics` is served, on `METRICS_BIND` (`127.0.0.1` by default), separate from the API port |
+| `MODEL_NAME` | `gpt-4o-mini` | The model every run calls; anything the Responses API accepts works |
+| `REASONING_EFFORT` | none | The reasoning effort a run asks for. Set it and the request also asks for a reasoning summary, because that summary is what streams while the model thinks |
 | `MODEL_PROVIDER` | `openai` | `openai` or `stub`. `stub` answers every call from memory after a fixed wait, with fixed token counts, so a load test can measure the harness with the provider out of it. Refuses to start when `OPENAI_API_KEY` is set unless `STUB_MODEL_ALLOW_WITH_KEY=true` |
 | `STUB_MODEL_ALLOW_WITH_KEY` | `false` | The second key to stub mode: `true` lets it run on a box that has a real key |
 | `STUB_MODEL_DELAY_MS` | `250` | How long the stub waits before answering |
 | `STUB_MODEL_INPUT_TOKENS` | `1024` | Input tokens the stub reports in `usage` |
 | `STUB_MODEL_OUTPUT_TOKENS` | `64` | Output tokens the stub reports in `usage` |
 
-Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 minutes to create a container, 16 KB of tool output per call before truncation. The tool-step limit, the per-command timeout and the retention window are the environment variables above.
+Fixed in code today: port `8082`, 64 KB request bodies, 2 minutes to create a container, 16 KB of tool output per call before truncation. The model is not fixed: `MODEL_NAME` names it and defaults to `gpt-4o-mini`. The tool-step limit, the per-command timeout and the retention window are the environment variables above.
 
 ## Testing
 
-`mvn test`, 162 tests, JUnit 5, no network and no Docker needed:
+`mvn test`, 201 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
+changed: Maven recompiles only the sources whose timestamps moved, so an incremental build can pass while a
+test file no longer compiles, and the first clean build is CI's.
 
 | Suite | What it covers |
 | :--- | :--- |
@@ -309,7 +318,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 | `DockerSandboxExecutorTest` | Container lifecycle against a fake docker binary: creation, reuse, eviction, cancel mid-command, and the orphan sweep |
 | `WorkspaceFileToolsTest` | `read_file`, `write_file` and `edit_file` inside the workspace, and their refusal to leave it |
 | `WorkspaceScanToolsTest` | `list_files` and `search_text`: what they list and match, what they skip, literal versus regex, case sensitivity, the depth, entry and result caps and their markers, glob filters, and their refusal to leave the workspace |
-| `WorkspaceGitToolsTest` | `git_commit` and `get_diff`: the author and committer they force, what a commit stages and leaves alone, its refusal when nothing is staged or the repository sits outside the workspace, the diff of tracked and untracked files together, its scoping and its cap, and that neither pushes |
+| `WorkspaceGitToolsTest` | `git_commit` and `get_diff`: the author and committer they force, what a commit stages and leaves alone, its refusal when nothing is staged or the repository sits outside the workspace, the diff of tracked and untracked files together, its scoping and its cap, `git_commit` never pushing, and `git_push` refusing with no token and pushing a branch with one |
 | `LLMServiceTest` | Virtual-thread dispatch, tool-call chaining through `previous_response_id`, the `RUNNING`-call guard, a real `FileRunStore` across a simulated restart, and the sandbox being reaped when a run completes |
 | `LLMServiceConversationTest` | A second turn in a conversation running in the workspace the first turn built, the conversation id surviving a save, and starting in a conversation that does not exist writing no run |
 | `LLMServiceHistoryTest` | What the first call of a turn carries: earlier turns as text, never a tool result, nothing from a turn that failed, and the digest once the budget is passed |
@@ -327,20 +336,21 @@ The console has its own tests, with no framework and no network: `cd web && npm 
 
 What the suite does not do: start a real container. The git tools are the exception to the fakes: they run real `git` in a temp directory, and skip themselves when git is not on the PATH. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
 
+CI runs `mvn test` on every push and every pull request (`.github/workflows/ci.yml`): Ubuntu, JDK 21 (Temurin) and Maven with the `~/.m2` cache, no services and no Docker needed.
+
 ## Known issues
 
 1. **No test starts a container.** The command lines are asserted, not executed, and nothing builds the image automatically. It has been built and used by hand on the EC2 box (see [Status](#status)), but the suite still cannot catch a broken `sandbox/Dockerfile` on its own.
 2. **No seccomp or AppArmor profile**, and no read-only root filesystem. The limits above make an accident cheap; they do not contain a determined exploit.
 3. **Workspaces are pruned only at startup.** `workspaces/conversations/<conversationId>` stays after a run ends, on purpose (that is what makes the next turn and a resume work), and the prune runs once, when the harness starts, for directories untouched past `WORKSPACE_RETENTION_DAYS`. A process that runs for months without a restart prunes nothing.
 4. **60 seconds per command by default.** A slow build or a test suite longer than `SANDBOX_COMMAND_TIMEOUT_SECONDS` is killed and reported as a timeout. There is no streaming output for long commands.
-5. **12 tool steps per run by default** (`MAX_TOOL_STEPS`), and the model is still hardcoded to `gpt-4o-mini` in `LLMService`.
+5. **12 tool steps per run by default** (`MAX_TOOL_STEPS`). A run that needs more fails with `Exceeded max tool call steps (N)`.
 6. **History is text only, and compaction is a digest.** A new turn sees earlier messages and answers, not the tool results behind them, so a turn that has to know what a command printed has to run it again. Past the budget the older turns are cut to one line each rather than summarised by the model.
 7. **A conversation's turn list is appended under an in-process lock.** Correct for one harness process. Two processes appending to the same conversation would need an OS file lock, which the run store has and the conversation store does not.
 8. **Run ids come from the client on `/resume`** and are validated only as path-safe characters; ownership is checked against the token's user id, but there is no rate limit.
 9. **One run per run id at a time**, enforced by an in-JVM lock plus an OS file lock. A second request gets `409` rather than queueing.
 10. **The console keeps its access token in memory.** A page reload signs you out; there is no refresh flow wired in the UI yet.
-11. **No CI.** Tests run when someone runs them.
-12. **The sandbox runs as uid 1000.** If your host user is not 1000, files written into the mounted workspace may need a `chown` before you can edit them outside the container.
+11. **The sandbox runs as uid 1000** (`SANDBOX_UID`). If your host user is not that uid, files written into the mounted workspace may need a `chown` before you can edit them outside the container.
 
 ## Layout
 
@@ -349,8 +359,11 @@ src/main/java/com/agent/app/
 ├── App.java                 Netty bootstrap, route table, startup sandbox sweep
 ├── router/                  Router, DispatcherHandler, CORS
 ├── handlers/                OpenaiHandler: /chat, /resume, /runs, SSE
-├── services/LLMService      the agent loop, checkpoints, terminal reaping
-├── tools/                   Tool, ToolRegistry, DockerCommandTool, SandboxSpec, WorkspaceFileTools
+├── services/                LLMService (agent loop, checkpoints, terminal reaping), ModelProvider with its
+│                            OpenAI and stub implementations, RunAdmission, TraceRecorder
+├── tools/                   Tool, ToolRegistry, SandboxExecutor and DockerSandboxExecutor, DockerCommandTool,
+│                            SandboxSpec, WorkspaceFileTools, WorkspaceScanTools, WorkspaceGitTools,
+│                            HostFetchTools, RepoCache
 ├── runs/                    RunRecord, RunStore, FileRunStore, RunEventBus
 ├── conversations/           ConversationRecord, Turn, ConversationStore, FileConversationStore,
 │                            ConversationService (turn appends), ConversationCompactor, ConversationMigration

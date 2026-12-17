@@ -9,7 +9,6 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
-import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
 
@@ -20,29 +19,17 @@ import java.util.Objects;
 public final class DockerCommandTool {
 
     public static final String TOOL_NAME = "run_command";
-    public static final String DEFAULT_IMAGE = SandboxSpec.DEFAULT_IMAGE;
 
     private static final Duration DEFAULT_TIMEOUT = Config.getSandboxCommandTimeout();
 
     private DockerCommandTool() {}
 
-    public static Tool create() {
-        SandboxSpec spec = SandboxSpec.fromConfig();
-        WorkspaceManager workspaces = new WorkspaceManager(spec.workspaceRoot());
-        SandboxExecutor executor = new DockerSandboxExecutor(
-                spec,
-                DockerSandboxExecutor::runProcess,
-                Config.getSandboxIdleTtl(),
-                Clock.systemUTC(),
-                false
-        );
-        return create(spec, executor, workspaces, DEFAULT_TIMEOUT);
-    }
-
-    public static Tool create(SandboxExecutor executor, WorkspaceManager workspaces) {
-        SandboxSpec spec = (executor instanceof DockerSandboxExecutor dockerExecutor)
-                ? dockerExecutor.spec()
-                : SandboxSpec.fromConfig();
+    /**
+     * The spec is passed in rather than read back off the executor: a tool that asks what kind of
+     * executor it was given is a tool that only works with one of them, which is the opposite of what
+     * {@link SandboxExecutor} is for.
+     */
+    public static Tool create(SandboxSpec spec, SandboxExecutor executor, WorkspaceManager workspaces) {
         return create(spec, executor, workspaces, DEFAULT_TIMEOUT);
     }
 
@@ -76,28 +63,29 @@ public final class DockerCommandTool {
                         return "Error: " + e.getMessage();
                     }
 
+                    Tool.Execution execution = ctx == null ? Tool.Execution.NONE : ctx.execution();
                     try {
                         CancelControl cancelControl = ctx == null ? CancelControl.NONE : new CancelControl() {
                             @Override
                             public boolean isCancelled() {
-                                return ctx.isCancelled().getAsBoolean();
+                                return execution.isCancelled().getAsBoolean();
                             }
 
                             @Override
                             public void onCancel(Runnable hook) {
-                                ctx.onCancelHook().accept(hook);
+                                execution.onCancelHook().accept(hook);
                             }
                         };
-                        ExecutionResult result = executor.execute(
+                        ExecutionResult result = executor.execute(new SandboxExecutor.Request(
                                 runId,
                                 workspace,
                                 shellCommand,
                                 timeout,
-                                ctx != null ? ctx.onOutputChunk() : chunk -> {},
+                                execution.onOutputChunk(),
                                 cancelControl,
-                                ctx != null ? ctx.onSandboxReady() : containerRef -> {},
-                                ctx != null ? ctx.onSlotWait() : ms -> {}
-                        );
+                                execution.onSandboxReady(),
+                                execution.onSlotWait()
+                        ));
                         if (result.cancelled()) {
                             return formatResult("Command cancelled", result.output());
                         }

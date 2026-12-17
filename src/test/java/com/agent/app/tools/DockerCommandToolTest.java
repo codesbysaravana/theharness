@@ -35,9 +35,9 @@ class DockerCommandToolTest {
 
         SandboxExecutor fakeExecutor = new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
-                seenWorkspace.set(workspace);
-                seenCommand.set(command);
+            public ExecutionResult execute(SandboxExecutor.Request request) {
+                seenWorkspace.set(request.workspace());
+                seenCommand.set(request.command());
                 return new ExecutionResult(0, "hello from sandbox", false);
             }
 
@@ -78,7 +78,7 @@ class DockerCommandToolTest {
     private static SandboxExecutor exitWith(int exitCode, String output) {
         return new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 return new ExecutionResult(exitCode, output, false);
             }
 
@@ -92,21 +92,8 @@ class DockerCommandToolTest {
         AtomicReference<String> reported = new AtomicReference<>();
         SandboxExecutor fakeExecutor = new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
-                return new ExecutionResult(0, "the plain path is not used here", false);
-            }
-
-            @Override
-            public ExecutionResult execute(
-                    String runId,
-                    Path workspace,
-                    String command,
-                    Duration timeout,
-                    java.util.function.Consumer<String> onOutputChunk,
-                    CancelControl cancelControl,
-                    java.util.function.Consumer<String> onSandboxReady
-            ) {
-                onSandboxReady.accept("theharness-" + runId);
+            public ExecutionResult execute(SandboxExecutor.Request request) {
+                request.onSandboxReady().accept("theharness-" + request.runId());
                 return new ExecutionResult(0, "ok", false);
             }
 
@@ -118,10 +105,7 @@ class DockerCommandToolTest {
         Tool.Context context = new Tool.Context(
                 "run-7",
                 workspaceRoot,
-                chunk -> {},
-                hook -> {},
-                () -> false,
-                reported::set
+                new Tool.Execution(chunk -> {}, hook -> {}, () -> false, reported::set, null)
         );
 
         String output = tool.handler().apply(context, mapper.createObjectNode().put("command", "true"));
@@ -135,7 +119,7 @@ class DockerCommandToolTest {
         WorkspaceManager workspaces = new WorkspaceManager(workspaceRoot);
         SandboxExecutor fakeExecutor = new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 throw new AssertionError("Should not execute");
             }
             @Override public void release(String runId) {}
@@ -160,7 +144,7 @@ class DockerCommandToolTest {
 
         Tool failingTool = DockerCommandTool.create(spec(workspaceRoot), new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 return new ExecutionResult(2, "sh: foo: not found", false);
             }
             @Override public void release(String runId) {}
@@ -171,7 +155,7 @@ class DockerCommandToolTest {
 
         Tool timeoutTool = DockerCommandTool.create(spec(workspaceRoot), new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 return new ExecutionResult(-1, "partial", true);
             }
             @Override public void release(String runId) {}
@@ -183,7 +167,14 @@ class DockerCommandToolTest {
 
     @Test
     void schemaAndSpecValidation() {
-        Tool tool = DockerCommandTool.create();
+        Tool tool = DockerCommandTool.create(spec(Path.of("w")), new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(SandboxExecutor.Request request) {
+                return new ExecutionResult(0, "", false);
+            }
+            @Override public void release(String runId) {}
+            @Override public int sweepOrphans(Set<String> liveRunIds) { return 0; }
+        }, new WorkspaceManager(Path.of("w")));
         assertEquals("run_command", tool.name());
         assertEquals("object", tool.parameters().path("type").asText());
         assertEquals("string", tool.parameters().path("properties").path("command").path("type").asText());

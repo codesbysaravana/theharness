@@ -46,6 +46,27 @@ public class Config {
     }
 
     /**
+     * The remotes {@code git_push} may push to, comma separated. An entry is {@code host},
+     * {@code host/owner}, {@code host/owner/repo}, or {@code *.host} for subdomains. Unset means no push
+     * is allowed at all: a token on its own would let a run hand it to any host a cloned repository
+     * names, which is one prompt injection away from a leak.
+     */
+    public static java.util.List<String> getGitPushAllowedRemotes() {
+        String raw = get("GIT_PUSH_ALLOWED_REMOTES");
+        java.util.List<String> allowed = new java.util.ArrayList<>();
+        if (raw == null || raw.isBlank()) {
+            return java.util.List.of();
+        }
+        for (String piece : raw.split(",")) {
+            String entry = piece.trim();
+            if (!entry.isEmpty()) {
+                allowed.add(entry);
+            }
+        }
+        return java.util.List.copyOf(allowed);
+    }
+
+    /**
      * The reasoning effort a run asks for. Unset means the request says nothing about reasoning at all,
      * which is what a model that cannot reason needs; set it and the request also asks for a summary,
      * because that summary is what the API streams while the model is still thinking.

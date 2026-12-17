@@ -73,8 +73,12 @@ public class LLMService {
             Prefer read_file, write_file and edit_file over shell commands when reading or editing files.
             Use list_files to find out what a repository holds before reading its files one at a time.
             Use search_text to find where something is defined or used instead of reading every file.
-            Use git_commit to commit work in the workspace repository. It never pushes, so never tell the user a commit is on GitHub.
+            Use git_commit to commit work in the workspace repository; a commit stays local and never leaves the machine.
+            Use git_push only when the user asked for that branch to be pushed, and never to a remote the user did not
+            name: it pushes one branch with the harness's GIT_PUSH_TOKEN and refuses when no token is configured.
+            Never tell the user a commit is on GitHub unless git_push in this run reported it pushed.
             Use get_diff to see what a run changed, and report that diff instead of describing what you meant to change.
+            Use get_current_time when a run needs the actual time rather than a guess.
             """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final class ActiveRun {
@@ -424,17 +428,7 @@ public class LLMService {
         if (limit != null && limit < 1) {
             throw new IllegalArgumentException("limit must be at least 1");
         }
-        List<RunRecord> all = runStore.listAll();
-        List<RunRecord> filtered = new ArrayList<>();
-        for (RunRecord record : all) {
-            if (userId == null || userId.equals(record.userId)) {
-                filtered.add(record);
-                if (limit != null && filtered.size() >= limit) {
-                    break;
-                }
-            }
-        }
-        return filtered;
+        return runStore.listRecent(userId, limit);
     }
 
     public RunRecord cancelRun(String runId, String userId) {
@@ -718,6 +712,33 @@ public class LLMService {
         throw new CancellationException("Run cancelled by user");
     }
 
+    /**
+     * The one rule about a tool call a previous process left RUNNING: it is not run again unless the
+     * caller asked for that, because some commands are safe to run twice and some of them are rm -rf.
+     */
+    static void requireRetryForRunningTool(ToolCall call, boolean retryRunning) {
+        if (call.status() == ToolCallStatus.RUNNING && !retryRunning) {
+            throw new IllegalStateException(
+                    "Tool call '" + call.name() + "' (" + call.callId()
+                            + ") was interrupted while RUNNING; resume with retry_running=true to re-execute"
+            );
+        }
+    }
+
+    /**
+     * Whether this run may be resumed as asked. The loop asks the same question again when it gets to
+     * the call, because a record can change between the answer and the work; this exists so a caller
+     * can refuse the request before a run slot is taken, and so the wording is written once.
+     */
+    public static void checkResumable(RunRecord record, boolean retryRunning) {
+        if (record == null || record.currentToolCalls == null) {
+            return;
+        }
+        for (ToolCall call : record.currentToolCalls) {
+            requireRetryForRunningTool(call, retryRunning);
+        }
+    }
+
     private ArrayNode executeAndCheckpointToolCalls(
             RunRecord record,
             boolean retryRunning,
@@ -738,12 +759,7 @@ public class LLMService {
                 result = call.output();
                 failed = call.status() == ToolCallStatus.FAILED;
             } else {
-                if (call.status() == ToolCallStatus.RUNNING && !retryRunning) {
-                    throw new IllegalStateException(
-                            "Tool call '" + call.name() + "' (" + call.callId()
-                                    + ") was interrupted while RUNNING; resume with retryRunning=true to re-execute"
-                    );
-                }
+                requireRetryForRunningTool(call, retryRunning);
 
                 ToolCall running = new ToolCall(
                         call.callId(),
@@ -806,15 +822,17 @@ public class LLMService {
             Tool.Context context = new Tool.Context(
                     record.runId,
                     workspace,
-                    stdoutBatcher::append,
-                    hook -> active.cancelHook.set(hook),
-                    active.cancelled::get,
-                    containerRef -> {
-                        if (record.sandboxReadyAt == 0L) {
-                            record.sandboxReadyAt = clock.millis();
-                        }
-                    },
-                    waitedMs -> record.sandboxWaitMs += waitedMs
+                    new Tool.Execution(
+                            stdoutBatcher::append,
+                            hook -> active.cancelHook.set(hook),
+                            active.cancelled::get,
+                            containerRef -> {
+                                if (record.sandboxReadyAt == 0L) {
+                                    record.sandboxReadyAt = clock.millis();
+                                }
+                            },
+                            waitedMs -> record.sandboxWaitMs += waitedMs
+                    )
             );
             String output = tool.handler().apply(context, args);
             return new ToolOutcome(output == null ? "" : output, tool.isFailure(output));
@@ -936,9 +954,10 @@ public class LLMService {
     static SandboxExecutor noopSandboxExecutor() {
         return new SandboxExecutor() {
             @Override
-            public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
+            public ExecutionResult execute(SandboxExecutor.Request request) {
                 throw new UnsupportedOperationException(
-                        "no sandbox executor is configured for this service, so run_command cannot run: " + command);
+                        "no sandbox executor is configured for this service, so run_command cannot run: "
+                                + request.command());
             }
 
             @Override

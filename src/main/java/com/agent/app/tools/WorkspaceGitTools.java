@@ -61,24 +61,43 @@ public final class WorkspaceGitTools {
                 throws IOException, InterruptedException;
     }
 
-    public static List<Tool> createAll(WorkspaceManager workspaces) {
-        return createAll(workspaces, WorkspaceGitTools::runGit, Config::getGitPushToken);
+    /**
+     * What {@code git_push} is allowed to do: the token it pushes with, and the remotes it may push to.
+     * They travel together because a token without an allowlist is the leak the allowlist exists to stop.
+     */
+    record PushSettings(Supplier<String> tokenSource, Supplier<java.util.List<String>> allowedSource) {
+        static PushSettings fromConfig() {
+            return new PushSettings(Config::getGitPushToken, Config::getGitPushAllowedRemotes);
+        }
+
+        String token() {
+            return tokenSource == null ? null : tokenSource.get();
+        }
+
+        java.util.List<String> allowedRemotes() {
+            java.util.List<String> allowed = allowedSource == null ? null : allowedSource.get();
+            return allowed == null ? java.util.List.of() : allowed;
+        }
     }
 
-    static List<Tool> createAll(WorkspaceManager workspaces, Supplier<String> tokenSource) {
-        return createAll(workspaces, WorkspaceGitTools::runGit, tokenSource);
+    public static List<Tool> createAll(WorkspaceManager workspaces) {
+        return createAll(workspaces, WorkspaceGitTools::runGit, PushSettings.fromConfig());
+    }
+
+    static List<Tool> createAll(WorkspaceManager workspaces, PushSettings pushSettings) {
+        return createAll(workspaces, WorkspaceGitTools::runGit, pushSettings);
     }
 
     static List<Tool> createAll(WorkspaceManager workspaces, GitRunner runner) {
-        return createAll(workspaces, runner, Config::getGitPushToken);
+        return createAll(workspaces, runner, PushSettings.fromConfig());
     }
 
-    static List<Tool> createAll(WorkspaceManager workspaces, GitRunner runner, Supplier<String> tokenSource) {
+    static List<Tool> createAll(WorkspaceManager workspaces, GitRunner runner, PushSettings pushSettings) {
         Objects.requireNonNull(workspaces, "workspaces must not be null");
         Objects.requireNonNull(runner, "runner must not be null");
         return List.of(
                 commitTool(workspaces, runner),
-                pushTool(workspaces, runner, tokenSource),
+                pushTool(workspaces, runner, pushSettings),
                 diffTool(workspaces, runner)
         );
     }
@@ -89,7 +108,7 @@ public final class WorkspaceGitTools {
         }
     }
 
-    private static Tool pushTool(WorkspaceManager workspaces, GitRunner runner, Supplier<String> tokenSource) {
+    private static Tool pushTool(WorkspaceManager workspaces, GitRunner runner, PushSettings pushSettings) {
         ObjectNode schema = MAPPER.createObjectNode();
         schema.put("type", "object");
         ObjectNode props = schema.putObject("properties");
@@ -108,23 +127,23 @@ public final class WorkspaceGitTools {
         return new Tool(
                 PUSH_TOOL,
                 "Pushes one branch of the workspace repository to a remote, using the push token the harness "
-                        + "is configured with. Refuses when no token is configured, so a run cannot reach a remote "
-                        + "the harness has no credential for. The token is handed to git through a temporary "
-                        + "askpass helper: never on the command line, never in the remote URL, and removed "
-                        + "after the push.",
+                        + "is configured with. Use it only for a branch the user asked to publish, to the remote "
+                        + "they named. Refuses when no token is configured, so a run cannot reach a remote the "
+                        + "harness has no credential for. The token is handed to git through a temporary askpass "
+                        + "helper: never on the command line, never in the remote URL, and removed after the push.",
                 schema,
-                (ctx, args) -> handlePush(workspaces, runner, tokenSource, ctx, args)
+                (ctx, args) -> handlePush(workspaces, runner, pushSettings, ctx, args)
         );
     }
 
     static String handlePush(
             WorkspaceManager workspaces,
             GitRunner runner,
-            Supplier<String> tokenSource,
+            PushSettings pushSettings,
             Tool.Context ctx,
             JsonNode args
     ) {
-        String token = tokenSource == null ? null : tokenSource.get();
+        String token = pushSettings == null ? null : pushSettings.token();
         if (token == null || token.isBlank()) {
             return "Error: git_push needs GIT_PUSH_TOKEN set in the harness environment, and it is not set; "
                     + "nothing was pushed";
@@ -148,6 +167,18 @@ public final class WorkspaceGitTools {
                 return "Error: could not tell which branch to push: " + firstLine(head.output());
             }
             branch = head.output().trim();
+        }
+
+        String remoteUrl;
+        try {
+            remoteUrl = resolveRemoteUrl(runner, repo, remote);
+        } catch (RuntimeException e) {
+            return "Error: " + e.getMessage() + "; nothing was pushed";
+        }
+        if (!remoteAllowed(pushSettings.allowedRemotes(), remoteUrl)) {
+            return "Error: git_push refuses to push to " + remoteUrl + ": that remote is not on "
+                    + "GIT_PUSH_ALLOWED_REMOTES, so the harness will not hand its push token to it. "
+                    + "Allowed: " + describeAllowed(pushSettings.allowedRemotes()) + "; nothing was pushed";
         }
 
         Path askpass = null;
@@ -197,6 +228,121 @@ public final class WorkspaceGitTools {
         }
     }
 
+    /**
+     * The URL a push would actually go to. A remote name is resolved through git, so a remote added with
+     * {@code git remote add evil https://...} is checked by the URL it points at rather than by its name;
+     * an argument that is already a URL is taken as one.
+     */
+    static String resolveRemoteUrl(GitRunner runner, Path repo, String remote) {
+        if (looksLikeUrl(remote)) {
+            return remote;
+        }
+        ExecutionResult resolved = run(runner, List.of("git", "-C", repo.toString(), "remote", "get-url", remote));
+        if (resolved == null) {
+            throw new IllegalStateException("could not run git to resolve the remote '" + remote + "'");
+        }
+        if (resolved.exitCode() != 0 || resolved.output() == null || resolved.output().isBlank()) {
+            throw new IllegalStateException("no remote named '" + remote + "' in the workspace repository");
+        }
+        return resolved.output().trim();
+    }
+
+    private static boolean looksLikeUrl(String remote) {
+        return remote.contains("://") || remote.startsWith("git@") || remote.startsWith("/") || remote.startsWith("./");
+    }
+
+    /**
+     * Whether a push to this URL is allowed. An entry is one of:
+     * {@code host} (any repository on that host), {@code host/owner} (any repository of that owner),
+     * {@code host/owner/repo} (that repository), {@code *.host} for subdomains, or a literal prefix for
+     * a remote that is not on the network at all, such as the file URL a test pushes to.
+     */
+    static boolean remoteAllowed(List<String> allowed, String remoteUrl) {
+        if (allowed == null || allowed.isEmpty() || remoteUrl == null || remoteUrl.isBlank()) {
+            return false;
+        }
+        String url = stripGitSuffix(remoteUrl.trim());
+        String hostAndPath = hostAndPath(url);
+        for (String raw : allowed) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String entry = stripGitSuffix(raw.trim());
+            if (entry.startsWith("file:") || entry.startsWith("/")) {
+                if (url.startsWith(entry)) {
+                    return true;
+                }
+                continue;
+            }
+            if (hostAndPath == null) {
+                continue;
+            }
+            String host = hostOf(hostAndPath);
+            String path = pathOf(hostAndPath);
+            if (!hostMatches(entry.contains("/") ? hostOf(entry) : entry, host)) {
+                continue;
+            }
+            String entryPath = pathOf(entry);
+            if (entryPath.isEmpty()
+                    || path.equals(entryPath)
+                    || (entryPath.endsWith("/*") && path.startsWith(entryPath.substring(0, entryPath.length() - 1)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String describeAllowed(List<String> allowed) {
+        return allowed == null || allowed.isEmpty()
+                ? "nothing, because GIT_PUSH_ALLOWED_REMOTES is not set"
+                : String.join(", ", allowed);
+    }
+
+    private static String stripGitSuffix(String url) {
+        String trimmed = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+        return trimmed.endsWith(".git") ? trimmed.substring(0, trimmed.length() - 4) : trimmed;
+    }
+
+    /** {@code host/owner/repo} for a URL this harness can reason about, or null when it has no host. */
+    private static String hostAndPath(String url) {
+        String rest;
+        int scheme = url.indexOf("://");
+        if (scheme >= 0) {
+            rest = url.substring(scheme + 3);
+            int at = rest.indexOf('@');
+            if (at >= 0) {
+                rest = rest.substring(at + 1);
+            }
+        } else {
+            int at = url.indexOf('@');
+            int colon = url.indexOf(':');
+            if (at < 0 || colon < at) {
+                return null;
+            }
+            rest = url.substring(at + 1, colon) + "/" + url.substring(colon + 1);
+        }
+        return rest;
+    }
+
+    private static String hostOf(String hostAndPath) {
+        int slash = hostAndPath.indexOf('/');
+        return (slash < 0 ? hostAndPath : hostAndPath.substring(0, slash)).toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static String pathOf(String hostAndPath) {
+        int slash = hostAndPath.indexOf('/');
+        return slash < 0 ? "" : hostAndPath.substring(slash + 1);
+    }
+
+    private static boolean hostMatches(String entryHost, String host) {
+        String rule = entryHost.toLowerCase(java.util.Locale.ROOT);
+        if (rule.startsWith("*.")) {
+            String suffix = rule.substring(1);
+            return host.length() > suffix.length() && host.endsWith(suffix);
+        }
+        return rule.equals(host);
+    }
+
     private static Tool commitTool(WorkspaceManager workspaces, GitRunner runner) {
         ObjectNode schema = MAPPER.createObjectNode();
         schema.put("type", "object");
@@ -221,7 +367,8 @@ public final class WorkspaceGitTools {
                 "Stages the paths you name, then commits what is staged in the workspace's git repository. The "
                         + "commit is authored and committed as " + AUTHOR_NAME + " <" + AUTHOR_EMAIL + ">, never an "
                         + "agent name, and the message is the one passed in this call. Refuses when nothing is "
-                        + "staged. It does not push: the harness holds no push credentials, so the commit stays local.",
+                        + "staged. It never pushes: a commit stays in the workspace repository, and git_push is "
+                        + "the tool that sends a branch to a remote.",
                 schema,
                 (ctx, args) -> handleCommit(workspaces, runner, ctx, args)
         );

@@ -59,14 +59,14 @@ class DockerSandboxExecutorTest {
                 false
         );
 
-        ExecutionResult first = executor.execute("run-42", ws, "ls", Duration.ofSeconds(10));
+        ExecutionResult first = executor.execute(SandboxExecutor.Request.of("run-42", ws, "ls", Duration.ofSeconds(10)));
         assertEquals(0, first.exitCode());
         assertEquals(3, commands.size()); // inspect by name, docker run, docker exec
         assertEquals(1, executor.cachedContainerCount());
 
         // Second command reuses warm container with zero inspect/run calls
         clock.advanceMillis(10_000L);
-        ExecutionResult second = executor.execute("run-42", ws, "pwd", Duration.ofSeconds(10));
+        ExecutionResult second = executor.execute(SandboxExecutor.Request.of("run-42", ws, "pwd", Duration.ofSeconds(10)));
         assertEquals(0, second.exitCode());
         assertEquals(4, commands.size());
         assertExecCommand(commands.get(3), "cid-1", "pwd");
@@ -83,7 +83,7 @@ class DockerSandboxExecutorTest {
         assertEquals(List.of("docker", "rm", "-f", "cid-1"), commands.get(4));
 
         // Subsequent command transparently creates a fresh container on the same workspace
-        ExecutionResult third = executor.execute("run-42", ws, "cat out.txt", Duration.ofSeconds(10));
+        ExecutionResult third = executor.execute(SandboxExecutor.Request.of("run-42", ws, "cat out.txt", Duration.ofSeconds(10)));
         assertEquals(0, third.exitCode());
         assertEquals(2, createdCount.get());
         assertExecCommand(commands.get(7), "cid-2", "cat out.txt");
@@ -116,25 +116,25 @@ class DockerSandboxExecutorTest {
                 Duration.ofMillis(400)
         );
 
-        assertEquals(0, executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5)).exitCode());
-        assertEquals(0, executor.execute("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(0, executor.execute(SandboxExecutor.Request.of("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5))).exitCode());
+        assertEquals(0, executor.execute(SandboxExecutor.Request.of("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5))).exitCode());
         assertEquals(2, executor.liveContainers());
 
         // The cap is full: a third run waits, then its tool call fails with a clear reason and no container is made.
-        ExecutionResult refused = executor.execute("run-c", workspaces.ensureWorkspace("run-c"), "true", Duration.ofSeconds(5));
+        ExecutionResult refused = executor.execute(SandboxExecutor.Request.of("run-c", workspaces.ensureWorkspace("run-c"), "true", Duration.ofSeconds(5)));
         assertEquals(-1, refused.exitCode());
         assertTrue(refused.output().contains("no sandbox slot free"), refused.output());
         assertEquals(2, created.get());
         assertEquals(2, executor.liveContainers());
 
         // A second command on a run that already has a container is not counted twice.
-        assertEquals(0, executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(0, executor.execute(SandboxExecutor.Request.of("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5))).exitCode());
         assertEquals(2, executor.liveContainers());
 
         // Releasing a run frees its slot for the waiting run.
         executor.release("run-a");
         assertEquals(1, executor.liveContainers());
-        assertEquals(0, executor.execute("run-c", workspaces.ensureWorkspace("run-c"), "true", Duration.ofSeconds(5)).exitCode());
+        assertEquals(0, executor.execute(SandboxExecutor.Request.of("run-c", workspaces.ensureWorkspace("run-c"), "true", Duration.ofSeconds(5))).exitCode());
         assertEquals(3, created.get());
         assertEquals(2, executor.liveContainers());
     }
@@ -160,14 +160,14 @@ class DockerSandboxExecutorTest {
                 1,
                 Duration.ofSeconds(10)
         );
-        executor.execute("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5));
+        executor.execute(SandboxExecutor.Request.of("run-a", workspaces.ensureWorkspace("run-a"), "true", Duration.ofSeconds(5)));
 
         AtomicReference<ExecutionResult> waiter = new AtomicReference<>();
         AtomicLong waitedMs = new AtomicLong();
         Thread t = new Thread(() -> {
             try {
-                waiter.set(executor.execute("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5),
-                        chunk -> {}, SandboxExecutor.CancelControl.NONE, ref -> {}, waitedMs::addAndGet));
+                waiter.set(executor.execute(new SandboxExecutor.Request("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5),
+                        chunk -> {}, SandboxExecutor.CancelControl.NONE, ref -> {}, waitedMs::addAndGet)));
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -212,7 +212,7 @@ class DockerSandboxExecutorTest {
 
         Thread runner = Thread.ofVirtual().start(() -> {
             try {
-                executor.execute("run-busy", ws, "sleep 5", Duration.ofSeconds(10));
+                executor.execute(SandboxExecutor.Request.of("run-busy", ws, "sleep 5", Duration.ofSeconds(10)));
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -263,10 +263,10 @@ class DockerSandboxExecutorTest {
                 false
         );
 
-        executor.execute("run-wake", ws, "first", Duration.ofSeconds(10));
+        executor.execute(SandboxExecutor.Request.of("run-wake", ws, "first", Duration.ofSeconds(10)));
         commands.clear();
 
-        ExecutionResult second = executor.execute("run-wake", ws, "second", Duration.ofSeconds(10));
+        ExecutionResult second = executor.execute(SandboxExecutor.Request.of("run-wake", ws, "second", Duration.ofSeconds(10)));
         assertEquals(0, second.exitCode());
         assertExecCommand(commands.get(0), "cid-1", "second");
         assertEquals(List.of("docker", "inspect", "-f", "{{.State.Running}}", "cid-1"), commands.get(1));
@@ -308,7 +308,7 @@ class DockerSandboxExecutorTest {
                 false
         );
 
-        ExecutionResult result = executor.execute(
+        ExecutionResult result = executor.execute(new SandboxExecutor.Request(
                 "run-cancel",
                 ws,
                 "while true; do sleep 1; done",
@@ -317,8 +317,10 @@ class DockerSandboxExecutorTest {
                 new SandboxExecutor.CancelControl() {
                     @Override public boolean isCancelled() { return cancelled.get(); }
                     @Override public void onCancel(Runnable hook) { cancelHook.set(hook); }
-                }
-        );
+                },
+                null,
+                null
+        ));
 
         assertTrue(result.cancelled());
         assertEquals(List.of("tick-1\n"), chunks);
