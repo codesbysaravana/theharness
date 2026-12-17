@@ -63,13 +63,30 @@ public class FileRunStore implements RunStore {
         Path eventsFile = resolveRunFile(record.runId, ".events.jsonl");
 
         withWriteLock(record.runId, "Failed to save run record: " + record.runId, () -> {
-            // If an external caller populated events directly without appendEvent, persist them once
-            // into the append-only log instead of keeping a growing events array in the state snapshot.
-            if (!Files.exists(eventsFile) && record.events != null && !record.events.isEmpty()) {
-                appendEventLines(eventsFile, record.events);
+            // If an external caller populated events directly without appendEvent, persist the ones
+            // the log does not already hold. The record carries the whole ordered history, so the log's
+            // own length says where to start; writing only when the file was missing used to drop
+            // every event a later save brought with it.
+            if (record.events != null && !record.events.isEmpty()) {
+                int alreadyLogged = countEventLines(eventsFile);
+                if (record.events.size() > alreadyLogged) {
+                    appendEventLines(eventsFile, record.events.subList(alreadyLogged, record.events.size()));
+                }
             }
             writeAtomically(metadataSnapshot(record), target);
         });
+    }
+
+    /** How many events the append-only log already holds, so a save adds only the new ones. */
+    private static int countEventLines(Path eventsFile) {
+        if (!Files.exists(eventsFile)) {
+            return 0;
+        }
+        try (Stream<String> lines = Files.lines(eventsFile, StandardCharsets.UTF_8)) {
+            return (int) lines.filter(line -> !line.isBlank()).count();
+        } catch (IOException e) {
+            return 0;
+        }
     }
 
     @Override

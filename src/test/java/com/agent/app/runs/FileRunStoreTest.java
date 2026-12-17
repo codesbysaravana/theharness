@@ -20,6 +20,29 @@ class FileRunStoreTest {
     Path tempDir;
 
     @Test
+    void aSecondSaveKeepsTheEventsItCarries(@TempDir Path dir) throws Exception {
+        FileRunStore store = new FileRunStore(dir);
+        RunRecord record = new RunRecord("run-two-saves", "check log");
+
+        TraceEvent first = new TraceEvent("ev-step-1", "step", 0, "step 1",
+                null, null, null, null, null, null, null, null);
+        TraceEvent second = new TraceEvent("ev-step-2", "step", 0, "step 2",
+                null, null, null, null, null, null, null, null);
+        record.events = new java.util.ArrayList<>(List.of(first, second));
+        store.save(record);
+
+        TraceEvent third = new TraceEvent("ev-step-3", "step", 0, "step 3",
+                null, null, null, null, null, null, null, null);
+        record.events.add(third);
+        store.save(record);
+
+        RunRecord reloaded = store.load("run-two-saves").orElseThrow();
+        assertEquals(List.of("ev-step-1", "ev-step-2", "ev-step-3"),
+                reloaded.events.stream().map(TraceEvent::id).toList(),
+                "a save that carries new events must not drop them");
+    }
+
+    @Test
     void appendsEventsToJsonlAndKeepsSnapshotCompact(@TempDir Path dir) throws Exception {
         FileRunStore store = new FileRunStore(dir);
         RunRecord record = new RunRecord("run-append", "check log");
