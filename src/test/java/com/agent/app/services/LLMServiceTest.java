@@ -1319,6 +1319,56 @@ class LLMServiceTest {
     }
 
     @Test
+    void theRequestAsksForAReasoningSummaryWhenAnEffortIsSet() throws Exception {
+        List<JsonNode> bodies = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry()) {
+            @Override
+            protected String reasoningEffort() {
+                return "low";
+            }
+
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                bodies.add(body.deepCopy());
+                return mapper.readTree("""
+                        { "id": "resp_1", "output": [
+                          { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
+                        """);
+            }
+        };
+
+        assertEquals("ok", service.startAsync("run-reasoning", "hi", "user-a").get(5, TimeUnit.SECONDS).response());
+        assertEquals("low", bodies.get(0).path("reasoning").path("effort").asText(),
+                "the request carries the configured reasoning effort");
+        assertEquals("auto", bodies.get(0).path("reasoning").path("summary").asText(),
+                "without a summary the API sends no reasoning to stream");
+    }
+
+    @Test
+    void theRequestSaysNothingAboutReasoningWhenNoEffortIsSet() throws Exception {
+        List<JsonNode> bodies = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry()) {
+            @Override
+            protected String reasoningEffort() {
+                return null;
+            }
+
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                bodies.add(body.deepCopy());
+                return mapper.readTree("""
+                        { "id": "resp_1", "output": [
+                          { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
+                        """);
+            }
+        };
+
+        assertEquals("ok", service.startAsync("run-noreasoning", "hi", "user-a").get(5, TimeUnit.SECONDS).response());
+        assertFalse(bodies.get(0).has("reasoning"),
+                "a model that cannot reason must not be sent a reasoning block");
+    }
+
+    @Test
     void theSandboxThatRunsNothingFailsACommandInsteadOfReportingSuccess() {
         SandboxExecutor noop = LLMService.noopSandboxExecutor();
 

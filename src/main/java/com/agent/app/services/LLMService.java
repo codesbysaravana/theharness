@@ -995,6 +995,12 @@ public class LLMService {
                 ObjectNode body = mapper.createObjectNode();
                 body.put("model", modelName());
                 body.put("instructions", INSTRUCTIONS);
+                String effort = reasoningEffort();
+                if (effort != null && !effort.isBlank()) {
+                    ObjectNode reasoning = body.putObject("reasoning");
+                    reasoning.put("effort", effort.trim());
+                    reasoning.put("summary", "auto");
+                }
                 if (!toolRegistry.isEmpty()) {
                     body.set("tools", toolRegistry.toToolsJson(mapper));
                 }
@@ -1668,6 +1674,11 @@ public class LLMService {
      */
     protected String modelName() {
         return Config.getModelName();
+    }
+
+    /** The reasoning effort the request asks for; null means the request says nothing about reasoning. */
+    protected String reasoningEffort() {
+        return Config.getReasoningEffort();
     }
 
     static SandboxExecutor noopSandboxExecutor() {

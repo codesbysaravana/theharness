@@ -45,6 +45,16 @@ public class Config {
         return token == null || token.isBlank() ? null : token.trim();
     }
 
+    /**
+     * The reasoning effort a run asks for. Unset means the request says nothing about reasoning at all,
+     * which is what a model that cannot reason needs; set it and the request also asks for a summary,
+     * because that summary is what the API streams while the model is still thinking.
+     */
+    public static String getReasoningEffort() {
+        String effort = get("REASONING_EFFORT");
+        return effort == null || effort.isBlank() ? null : effort.trim();
+    }
+
     /** The model every run calls. Anything the Responses API accepts works here. */
     public static String getModelName() {
         return getOrDefault("MODEL_NAME", "gpt-4o-mini");
