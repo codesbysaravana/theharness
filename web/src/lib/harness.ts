@@ -65,7 +65,6 @@ export interface RunSummary {
   error?: string;
 }
 
-export const MODEL = 'gpt-4o-mini';
 export const MAX_TOOL_STEPS = 12;
 export const SERVER = ':8082';
 
@@ -154,6 +153,15 @@ function mapTraceEvent(ev: BackendTraceEvent): TraceEvent {
   };
 }
 
+/**
+ * The model a run actually called, read off its own trace. The console used to print a constant here,
+ * which is a lie as soon as MODEL_NAME is set: the first request event carries the model that was used.
+ */
+function modelOf(events: TraceEvent[]): string {
+  const first = events.find((e) => e.kind === 'request' && e.meta && !e.meta.startsWith('previous_response_id'));
+  return first?.meta ?? '';
+}
+
 function mapRunDetail(data: BackendRunDetail): Run {
   let events: TraceEvent[] = (data.events ?? []).map(mapTraceEvent);
   if (events.length === 0 && (data.step > 0 || (data.current_tool_calls?.length ?? 0) > 0 || data.final_response)) {
@@ -199,7 +207,7 @@ function mapRunDetail(data: BackendRunDetail): Run {
     title: titleFromPrompt(data.prompt, data.run_id),
     prompt: data.prompt ?? '',
     status: data.status,
-    model: MODEL,
+    model: modelOf(events),
     maxSteps: MAX_TOOL_STEPS,
     startedAt,
     endedAt: data.ended_at,
@@ -229,7 +237,7 @@ export async function listRuns(limit = 100): Promise<RunSummary[]> {
       title: titleFromPrompt(r.prompt, r.run_id),
       prompt: r.prompt ?? '',
       status: r.status,
-      model: MODEL,
+      model: '',
       steps: r.step,
       maxSteps: MAX_TOOL_STEPS,
       tokens: r.tokens ?? 0,

@@ -147,7 +147,7 @@ export default function RunPage() {
               <span className="run-meta__word">{STATUS_LABEL[run.status]}</span>
             </span>
             <span className="pill pill--mono">{fmtDuration(elapsed)}</span>
-            <span className="pill pill--mono">{run.model}</span>
+            {run.model ? <span className="pill pill--mono">{run.model}</span> : null}
             {run.containerId ? <span className="pill pill--mono">sandbox {shortId(run.containerId)}</span> : null}
             {run.conversationId ? (
               <Link className="pill pill--mono pill--link" to={`/conversations/${run.conversationId}`}>
