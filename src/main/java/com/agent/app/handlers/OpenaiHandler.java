@@ -11,7 +11,7 @@ import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunRecord.TraceEvent;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.services.LLMService;
-import com.agent.app.services.LLMService.RunCapacityException;
+import com.agent.app.services.RunAdmission.CapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -437,7 +437,7 @@ public class OpenaiHandler implements RouteHandler {
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
                         HttpResponseStatus status = mapErrorStatus(cause);
-                        Integer retryAfter = cause instanceof RunCapacityException capacityEx
+                        Integer retryAfter = cause instanceof CapacityException capacityEx
                                 ? capacityEx.retryAfterSeconds()
                                 : null;
                         sendJson(ctx, status, errorJson(runId, cause.getMessage()), keepAlive, retryAfter);
@@ -449,7 +449,7 @@ public class OpenaiHandler implements RouteHandler {
     }
 
     private HttpResponseStatus mapErrorStatus(Throwable cause) {
-        if (cause instanceof RunCapacityException) {
+        if (cause instanceof CapacityException) {
             return HttpResponseStatus.TOO_MANY_REQUESTS;
         }
         if (cause instanceof IllegalArgumentException) {

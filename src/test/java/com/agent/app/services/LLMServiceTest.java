@@ -13,7 +13,7 @@ import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
-import com.agent.app.services.LLMService.RunCapacityException;
+import com.agent.app.services.RunAdmission.CapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.SandboxExecutor;
@@ -759,8 +759,8 @@ class LLMServiceTest {
         CompletableFuture<RunResult> rejected = service.startAsync("run-2", "hi");
         assertTrue(rejected.isCompletedExceptionally());
         CompletionException capErr = assertThrows(CompletionException.class, rejected::join);
-        assertTrue(capErr.getCause() instanceof RunCapacityException);
-        assertEquals(LLMService.DEFAULT_RETRY_AFTER_SECONDS, ((RunCapacityException) capErr.getCause()).retryAfterSeconds());
+        assertTrue(capErr.getCause() instanceof CapacityException);
+        assertEquals(RunAdmission.DEFAULT_RETRY_AFTER_SECONDS, ((CapacityException) capErr.getCause()).retryAfterSeconds());
         assertTrue(store.load("run-2").isEmpty(), "Rejected run must not persist a record");
 
         allowFinish.countDown();
@@ -807,7 +807,7 @@ class LLMServiceTest {
 
         CompletableFuture<RunResult> refused = service.startAsync("run-4", "refused");
         CompletionException full = assertThrows(CompletionException.class, refused::join);
-        assertTrue(full.getCause() instanceof RunCapacityException);
+        assertTrue(full.getCause() instanceof CapacityException);
         assertTrue(full.getCause().getMessage().contains("queue is full"), full.getCause().getMessage());
         assertEquals(2, service.queueDepth(), "a refused run does not take a queue place");
         assertTrue(store.load("run-4").isEmpty());
@@ -847,7 +847,7 @@ class LLMServiceTest {
 
         java.util.concurrent.ExecutionException timedOut = assertThrows(
                 java.util.concurrent.ExecutionException.class, () -> waiter.get(5, TimeUnit.SECONDS));
-        assertTrue(timedOut.getCause() instanceof RunCapacityException, String.valueOf(timedOut.getCause()));
+        assertTrue(timedOut.getCause() instanceof CapacityException, String.valueOf(timedOut.getCause()));
         assertTrue(timedOut.getCause().getMessage().contains("run queue"), timedOut.getCause().getMessage());
         assertEquals(0, service.queueDepth());
         assertTrue(store.load("run-2").isEmpty());

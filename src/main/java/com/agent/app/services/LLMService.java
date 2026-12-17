@@ -39,7 +39,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -50,21 +49,6 @@ import java.util.function.Consumer;
 public class LLMService {
 
     public record RunResult(String runId, String response) {}
-
-    public static final class RunCapacityException extends RuntimeException {
-        private final int retryAfterSeconds;
-
-        public RunCapacityException(int retryAfterSeconds, String message) {
-            super(message);
-            this.retryAfterSeconds = Math.max(1, retryAfterSeconds);
-        }
-
-        public int retryAfterSeconds() {
-            return retryAfterSeconds;
-        }
-    }
-
-    public static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
 
     /** How a failed tool call is handed back to the model, so it cannot read the result as success. */
     static final String FAILED_TOOL_OUTPUT_PREFIX = "TOOL FAILED\n";
@@ -125,12 +109,7 @@ public class LLMService {
     private final int maxToolSteps;
     private final Duration runWallClock;
     private final Clock clock;
-    private final Semaphore runSemaphore;
-    private final int maxConcurrentRuns;
-    /** Runs allowed to wait for a slot, and how long. Set from Config; a test can change them. */
-    private volatile int maxQueuedRuns = Config.getMaxQueuedRuns();
-    private volatile Duration queueWait = Config.getRunQueueWait();
-    private final AtomicInteger queuedRuns = new AtomicInteger();
+    private final RunAdmission admission;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
     private volatile boolean streamModelOutput = false;
 
@@ -273,8 +252,7 @@ public class LLMService {
                 this.clock
         );
         this.compactor = new ConversationCompactor(Config.getConversationHistoryTokenBudget());
-        this.runSemaphore = new Semaphore(maxConcurrentRuns);
-        this.maxConcurrentRuns = maxConcurrentRuns;
+        this.admission = new RunAdmission(maxConcurrentRuns, VIRTUAL_EXECUTOR);
     }
 
     /** Whether model calls stream their output to watchers. Off until the application turns it on. */
@@ -321,14 +299,14 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
-        return supplyWithPermit(queuedMs -> runStart(runId, prompt, null, null, queuedMs));
+        return admission.submit(queuedMs -> runStart(runId, prompt, null, null, queuedMs));
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
         if (userId == null) {
             return startAsync(runId, prompt);
         }
-        return supplyWithPermit(queuedMs -> runStart(runId, prompt, userId, null, queuedMs));
+        return admission.submit(queuedMs -> runStart(runId, prompt, userId, null, queuedMs));
     }
 
     /**
@@ -339,7 +317,7 @@ public class LLMService {
         if (conversationId == null || conversationId.isBlank()) {
             return startAsync(runId, prompt, userId);
         }
-        return supplyWithPermit(queuedMs -> runStart(runId, prompt, userId, conversationId, queuedMs));
+        return admission.submit(queuedMs -> runStart(runId, prompt, userId, conversationId, queuedMs));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId) {
@@ -347,117 +325,37 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning) {
-        return supplyWithPermit(queuedMs -> runResume(runId, retryRunning, null));
+        return admission.submit(queuedMs -> runResume(runId, retryRunning, null));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
         if (userId == null) {
             return resumeAsync(runId, retryRunning);
         }
-        return supplyWithPermit(queuedMs -> runResume(runId, retryRunning, userId));
-    }
-
-    @FunctionalInterface
-    private interface CheckedRunSupplier {
-        /** @param queuedMs how long the run waited in the queue for its slot, 0 when it did not wait */
-        RunResult get(long queuedMs) throws Exception;
+        return admission.submit(queuedMs -> runResume(runId, retryRunning, userId));
     }
 
     /** Runs waiting for a slot right now. */
     public int queueDepth() {
-        return queuedRuns.get();
+        return admission.queueDepth();
     }
 
     /** Runs holding a slot right now. */
     public int activeRuns() {
-        return maxConcurrentRuns - runSemaphore.availablePermits();
+        return admission.activeRuns();
     }
 
     public int maxConcurrentRuns() {
-        return maxConcurrentRuns;
+        return admission.maxConcurrentRuns();
     }
 
     public int maxQueuedRuns() {
-        return maxQueuedRuns;
+        return admission.maxQueuedRuns();
     }
 
     /** For tests: how many runs may queue and for how long. */
     void configureQueue(int maxQueued, Duration wait) {
-        this.maxQueuedRuns = Math.max(0, maxQueued);
-        this.queueWait = wait;
-    }
-
-    /**
-     * Takes a run slot, or queues for one. A caller that arrives while every slot is taken waits in
-     * arrival order, up to the queue limit and the queue wait; past either it gets the same
-     * RunCapacityException (a 429) it always did. A caller never jumps a queue that already exists.
-     */
-    private CompletableFuture<RunResult> supplyWithPermit(CheckedRunSupplier action) {
-        if (queuedRuns.get() == 0 && runSemaphore.tryAcquire()) {
-            return runWithHeldPermit(action, 0L);
-        }
-        if (maxQueuedRuns <= 0) {
-            return CompletableFuture.failedFuture(new RunCapacityException(
-                    DEFAULT_RETRY_AFTER_SECONDS,
-                    "Too many concurrent runs in progress; retry shortly"
-            ));
-        }
-        if (queuedRuns.incrementAndGet() > maxQueuedRuns) {
-            queuedRuns.decrementAndGet();
-            return CompletableFuture.failedFuture(new RunCapacityException(
-                    DEFAULT_RETRY_AFTER_SECONDS,
-                    "Run queue is full (" + maxQueuedRuns + " waiting); retry shortly"
-            ));
-        }
-        long queuedAt = System.nanoTime();
-        Duration wait = queueWait;
-        try {
-            return CompletableFuture.supplyAsync(() -> {
-                boolean got;
-                try {
-                    got = runSemaphore.tryAcquire(wait.toMillis(), TimeUnit.MILLISECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new CompletionException(e);
-                } finally {
-                    queuedRuns.decrementAndGet();
-                }
-                if (!got) {
-                    throw new CompletionException(new RunCapacityException(
-                            DEFAULT_RETRY_AFTER_SECONDS,
-                            "Waited " + wait.toSeconds() + "s in the run queue without a free slot; retry shortly"
-                    ));
-                }
-                long queuedMs = (System.nanoTime() - queuedAt) / 1_000_000L;
-                try {
-                    return action.get(queuedMs);
-                } catch (Exception e) {
-                    throw new CompletionException(e);
-                } finally {
-                    runSemaphore.release();
-                }
-            }, VIRTUAL_EXECUTOR);
-        } catch (RuntimeException | Error e) {
-            queuedRuns.decrementAndGet();
-            return CompletableFuture.failedFuture(e);
-        }
-    }
-
-    private CompletableFuture<RunResult> runWithHeldPermit(CheckedRunSupplier action, long queuedMs) {
-        try {
-            return CompletableFuture.supplyAsync(() -> {
-                try {
-                    return action.get(queuedMs);
-                } catch (Exception e) {
-                    throw new CompletionException(e);
-                } finally {
-                    runSemaphore.release();
-                }
-            }, VIRTUAL_EXECUTOR);
-        } catch (RuntimeException | Error e) {
-            runSemaphore.release();
-            return CompletableFuture.failedFuture(e);
-        }
+        admission.configureQueue(maxQueued, wait);
     }
 
     public CompletableFuture<List<RunRecord>> listRunsAsync() {
@@ -621,11 +519,8 @@ public class LLMService {
     }
 
     public RunResult start(String runId, String prompt, String userId, String conversationId) throws Exception {
-        acquireRunPermit();
-        try {
+        try (RunAdmission.Permit ignored = admission.acquire()) {
             return runStart(runId, prompt, userId, conversationId);
-        } finally {
-            runSemaphore.release();
         }
     }
 
@@ -669,11 +564,8 @@ public class LLMService {
     }
 
     public RunResult resume(String runId, boolean retryRunning, String userId) throws Exception {
-        acquireRunPermit();
-        try {
+        try (RunAdmission.Permit ignored = admission.acquire()) {
             return runResume(runId, retryRunning, userId);
-        } finally {
-            runSemaphore.release();
         }
     }
 
@@ -695,15 +587,6 @@ public class LLMService {
             }
 
             return continueRun(record, retryRunning);
-        }
-    }
-
-    private void acquireRunPermit() {
-        if (!runSemaphore.tryAcquire()) {
-            throw new RunCapacityException(
-                    DEFAULT_RETRY_AFTER_SECONDS,
-                    "Too many concurrent runs in progress; retry shortly"
-            );
         }
     }
 

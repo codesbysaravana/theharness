@@ -13,7 +13,7 @@ import com.agent.app.runs.RunStatus;
 import com.agent.app.services.CannedModelProvider;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.OpenAiModelProvider;
-import com.agent.app.services.LLMService.RunCapacityException;
+import com.agent.app.services.RunAdmission.CapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -445,7 +445,7 @@ class OpenaiHandlerTest {
             @Override
             public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
                 return CompletableFuture.failedFuture(
-                        new RunCapacityException(7, "Too many concurrent runs in progress; retry shortly")
+                        new CapacityException(7, "Too many concurrent runs in progress; retry shortly")
                 );
             }
 
@@ -459,7 +459,7 @@ class OpenaiHandlerTest {
             @Override
             public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
                 return CompletableFuture.failedFuture(
-                        new RunCapacityException(7, "Too many concurrent runs in progress; retry shortly")
+                        new CapacityException(7, "Too many concurrent runs in progress; retry shortly")
                 );
             }
         };
