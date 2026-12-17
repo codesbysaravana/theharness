@@ -58,6 +58,8 @@ A run made before conversations existed is migrated at startup: it gets a conver
 
 ### The sandbox
 
+The image is `theharness-sandbox:latest` (`SANDBOX_IMAGE`). `sandbox/build.sh` builds it ahead of time and tags it by the content of `sandbox/`, so an unchanged Dockerfile is a no-op and a changed one is a new tag; `--save` also writes the tarball the harness loads. At startup the harness looks for the image once: if it is missing it loads `$SANDBOX_IMAGE_STORE/<image>.tar`, and only when there is no tarball does it build from `sandbox/`. What each path costs is in BENCHMARKS.md, step 9.
+
 `run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. One host directory per conversation is bind-mounted at `/workspace`, so files the agent writes outlive the container, and the next turn of the conversation comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
 
 ### Startup
@@ -261,6 +263,9 @@ Read from the environment first, then from a `.env` at the repo root.
 | `JWT_SECRET` | none, required | HS512 signing key, at least 32 bytes, shared with the authentication service |
 | `AUTH_SERVICE_URL` | `http://localhost:8081` | Where `GET /validate` lives |
 | `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
+| `SANDBOX_IMAGE_STORE` | `~/.cache/theharness/images` | Where `sandbox/build.sh --save` writes the image tarball, and where startup loads it from when the image is missing |
+| `SANDBOX_BUILD_DIR` | `sandbox` | The directory holding the Dockerfile, used only when the image is missing and no tarball exists |
+| `SANDBOX_IMAGE_ENSURE` | `true` | `false` skips the image check at startup |
 | `SANDBOX_NETWORK` | `none` | `none` or `bridge`; anything else is passed to Docker as a network name |
 | `FETCH_ALLOWED_HOSTS` | the public GitHub hosts | Comma-separated hosts `fetch_url` and `git_clone` may read from; `*.example.com` matches subdomains |
 | `SANDBOX_MEMORY` | `1g` | `--memory` and `--memory-swap` |

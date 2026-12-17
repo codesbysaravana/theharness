@@ -597,6 +597,11 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         return output == null ? "" : output.trim().replaceAll("\\s+", " ");
     }
 
+    /** A {@link SandboxImage.Docker} that runs the real docker binary. */
+    public static SandboxImage.Docker dockerBinary() {
+        return (command, timeout) -> runProcess(command, timeout, chunk -> {}, () -> {}, () -> false);
+    }
+
     static ExecutionResult runProcess(
             List<String> command,
             Duration timeout,

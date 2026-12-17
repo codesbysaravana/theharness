@@ -41,6 +41,28 @@ public class Config {
     }
 
     /**
+     * Where prebuilt sandbox image tarballs live. {@code sandbox/build.sh --save} writes them here, and
+     * the harness loads one when the image is missing instead of building it again.
+     */
+    public static java.nio.file.Path getSandboxImageStore() {
+        String configured = get("SANDBOX_IMAGE_STORE");
+        if (configured != null && !configured.isBlank()) {
+            return java.nio.file.Path.of(configured.trim());
+        }
+        return java.nio.file.Path.of(System.getProperty("user.home"), ".cache", "theharness", "images");
+    }
+
+    /** The directory holding the sandbox Dockerfile, used only when neither the image nor a tarball exists. */
+    public static java.nio.file.Path getSandboxBuildDir() {
+        return java.nio.file.Path.of(getOrDefault("SANDBOX_BUILD_DIR", "sandbox"));
+    }
+
+    /** {@code false} skips the check at startup, for a box that puts the image there another way. */
+    public static boolean isSandboxImageEnsureEnabled() {
+        return !"false".equalsIgnoreCase(getOrDefault("SANDBOX_IMAGE_ENSURE", "true"));
+    }
+
+    /**
      * {@code none} by default: a shell driven by a model does not get a network unless someone says so.
      * Set {@code SANDBOX_NETWORK=bridge} when a run has to install packages.
      */

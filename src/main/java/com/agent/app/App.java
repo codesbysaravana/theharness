@@ -24,6 +24,7 @@ import com.agent.app.services.LLMService;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.DockerSandboxExecutor;
 import com.agent.app.tools.HostFetchTools;
+import com.agent.app.tools.SandboxImage;
 import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
@@ -65,6 +66,7 @@ public class App {
         MetricsServer.start();
 
         WorkspaceManager workspaces = new WorkspaceManager();
+        ensureSandboxImage();
         SandboxExecutor sandboxExecutor = new DockerSandboxExecutor();
 
         ToolRegistry tools = new ToolRegistry();
@@ -162,6 +164,29 @@ public class App {
      * MAX_SANDBOX_CONTAINERS count for good. A run that is resumed gets a new container on the same
      * workspace; only files it wrote outside /workspace are lost.
      */
+    /**
+     * The image every container comes from has to be on the box before the first run asks for one, and
+     * building it there is the slow path. A failure is a warning rather than a crash: /health still
+     * answers and the reason is in the log, which is easier to read than the same error arriving later
+     * as a failed run.
+     */
+    private static void ensureSandboxImage() {
+        if (!Config.isSandboxImageEnsureEnabled()) {
+            return;
+        }
+        try {
+            SandboxImage.Outcome outcome = SandboxImage.ensure(
+                    Config.getSandboxImage(),
+                    Config.getSandboxImageStore(),
+                    Config.getSandboxBuildDir(),
+                    DockerSandboxExecutor.dockerBinary()
+            );
+            System.out.println(outcome.describe());
+        } catch (RuntimeException e) {
+            System.out.println("WARNING: " + e.getMessage());
+        }
+    }
+
     private static void reapOrphanedSandboxes(RunStore runStore, SandboxExecutor sandboxExecutor) {
         reapOrphanedSandboxes(
                 runStore,
