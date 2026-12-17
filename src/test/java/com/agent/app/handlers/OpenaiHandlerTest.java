@@ -340,6 +340,108 @@ class OpenaiHandlerTest {
     }
 
     @Test
+    void streamsModelOutputAsDeltaEventsWhileTheModelCallIsStillRunning(@TempDir Path tempDir) throws Exception {
+        FileRunStore store = new FileRunStore(tempDir);
+        java.io.PipedOutputStream modelOut = new java.io.PipedOutputStream();
+        java.io.PipedInputStream modelIn = new java.io.PipedInputStream(modelOut, 1 << 16);
+        CountDownLatch streamOpened = new CountDownLatch(1);
+
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store) {
+            @Override
+            protected java.net.http.HttpResponse<java.io.InputStream> sendStreamingRequest(java.net.http.HttpRequest request) {
+                streamOpened.countDown();
+                return new PipedStreamResponse(request, modelIn);
+            }
+        };
+        service.enableModelStreaming(true);
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service);
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", handler::streamRunEvents);
+        router.addRoute(HttpMethod.POST, "/chat", handler);
+
+        EmbeddedChannel chatChannel = new EmbeddedChannel(new DispatcherHandler(router));
+        chatChannel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.POST, "/chat",
+                Unpooled.copiedBuffer("{\"prompt\":\"say hello\",\"async\":true}", CharsetUtil.UTF_8)
+        ));
+        chatChannel.runPendingTasks();
+        FullHttpResponse accepted = chatChannel.readOutbound();
+        String runId;
+        try {
+            runId = mapper.readTree(accepted.content().toString(CharsetUtil.UTF_8)).path("run_id").asText();
+        } finally {
+            accepted.release();
+        }
+        assertTrue(streamOpened.await(5, TimeUnit.SECONDS));
+
+        EmbeddedChannel sseChannel = new EmbeddedChannel(new DispatcherHandler(router));
+        sseChannel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/runs/" + runId + "/events"));
+
+        StringBuilder text = new StringBuilder();
+        boolean sawLast = false;
+        long deadline = System.currentTimeMillis() + 8000;
+
+        modelOut.write(("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n")
+                .getBytes(CharsetUtil.UTF_8));
+        modelOut.flush();
+        while (!text.toString().contains("\"text\":\"Hel\"") && System.currentTimeMillis() < deadline) {
+            sseChannel.runPendingTasks();
+            Object msg = sseChannel.readOutbound();
+            if (msg == null) {
+                Thread.sleep(10);
+            } else if (msg instanceof HttpContent content) {
+                text.append(content.content().toString(CharsetUtil.UTF_8));
+                content.release();
+            }
+        }
+        assertTrue(text.toString().contains("event: delta\n"), text.toString());
+        assertTrue(text.toString().contains("{\"kind\":\"text\",\"text\":\"Hel\"}"), text.toString());
+        assertFalse(text.toString().contains("event: done"), "the call is still running");
+
+        modelOut.write(("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n"
+                + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}]}}\n\n")
+                .getBytes(CharsetUtil.UTF_8));
+        modelOut.close();
+        while (!sawLast && System.currentTimeMillis() < deadline) {
+            sseChannel.runPendingTasks();
+            Object msg = sseChannel.readOutbound();
+            if (msg == null) {
+                Thread.sleep(10);
+            } else if (msg instanceof HttpContent content) {
+                text.append(content.content().toString(CharsetUtil.UTF_8));
+                sawLast = msg instanceof LastHttpContent;
+                content.release();
+            }
+        }
+        assertTrue(sawLast, "the stream ends when the run is done");
+        assertTrue(text.toString().contains("{\"kind\":\"text\",\"text\":\"lo\"}"), text.toString());
+        assertTrue(text.toString().contains("event: done\n"));
+        assertTrue(text.toString().contains("\"final_response\":\"Hello\""), text.toString());
+        assertEquals(0, service.subscriberCount(runId));
+    }
+
+    private static final class PipedStreamResponse implements java.net.http.HttpResponse<java.io.InputStream> {
+        private final java.net.http.HttpRequest request;
+        private final java.io.InputStream body;
+
+        PipedStreamResponse(java.net.http.HttpRequest request, java.io.InputStream body) {
+            this.request = request;
+            this.body = body;
+        }
+
+        @Override public int statusCode() { return 200; }
+        @Override public java.net.http.HttpRequest request() { return request; }
+        @Override public java.util.Optional<java.net.http.HttpResponse<java.io.InputStream>> previousResponse() { return java.util.Optional.empty(); }
+        @Override public java.net.http.HttpHeaders headers() { return java.net.http.HttpHeaders.of(java.util.Map.of(), (k, v) -> true); }
+        @Override public java.io.InputStream body() { return body; }
+        @Override public java.util.Optional<javax.net.ssl.SSLSession> sslSession() { return java.util.Optional.empty(); }
+        @Override public java.net.URI uri() { return request.uri(); }
+        @Override public java.net.http.HttpClient.Version version() { return java.net.http.HttpClient.Version.HTTP_1_1; }
+    }
+
+    @Test
     void chatAndAsyncResumeReturnTooManyRequestsWithRetryAfterWhenFull() throws Exception {
         LLMService service = new StubLLMService() {
             @Override

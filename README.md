@@ -79,7 +79,7 @@ Keep the two numbers apart: `startup_ms` is the environment, and `time_to_first_
 
 ### Streaming
 
-`GET /runs/{id}/events` is a server-sent event stream: one `snapshot` when the client connects, an `update` on every checkpoint, and `done` when the run reaches a terminal state. Subscribers are held in-process by `RunEventBus`, so a harness restart drops open streams. The console does not reconnect when that happens: it falls back to one fetch of the run, and you reopen the stream by reloading the run view.
+`GET /runs/{id}/events` is a server-sent event stream: one `snapshot` when the client connects, an `update` on every checkpoint, and `done` when the run reaches a terminal state. While a model call is running with output streaming on (the default; `STREAM_MODEL_OUTPUT=false` turns it off, and the stub provider never streams), the stream also carries `delta` events, `{"kind":"text"|"reasoning","text":"..."}`, one per piece of model output as it arrives. A client that connects in the middle of a call is first sent what that call has produced so far, one `delta` per kind. Deltas are not stored: when the call finishes the output is in the run record and the next `update`, and the live text is dropped. A client that only wants checkpoints can ignore `delta`. Subscribers are held in-process by `RunEventBus`, so a harness restart drops open streams. The console does not reconnect when that happens: it falls back to one fetch of the run, and you reopen the stream by reloading the run view.
 
 ### Auth
 
@@ -152,7 +152,7 @@ All routes except `/health` require `Authorization: Bearer <jwt>` and answer `40
 | `POST` | `/resume` | Continue a run from its checkpoint. `{"run_id": "...", "retry_running": false, "async": false}` |
 | `GET` | `/runs` | Every run the caller owns, newest first |
 | `GET` | `/runs/{id}` | One run: status, steps, tool calls, trace events, and its timeline (`admitted_at`, `first_model_call_at`, `first_tool_call_at`, `sandbox_ready_at`, `startup_ms`, `total_ms`), see [Startup](#startup) |
-| `GET` | `/runs/{id}/events` | SSE stream: `snapshot`, `update`, `done` |
+| `GET` | `/runs/{id}/events` | SSE stream: `snapshot`, `update`, `done`, and `delta` while a model call is streaming (see [Streaming](#streaming)) |
 
 ```bash
 TOKEN="<jwt from the authentication service>"
