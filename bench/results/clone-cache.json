@@ -1,0 +1,46 @@
+{
+  "reps": 3,
+  "measured_at": "2026-12-17T02:43:23+0000",
+  "results": [
+    {
+      "repo": "https://github.com/octocat/Hello-World",
+      "direct_clone_ms": [
+        784,
+        782,
+        793
+      ],
+      "direct_clone_median_ms": 784,
+      "direct_clone_bytes": 29000,
+      "mirror_clone_ms": 2675,
+      "mirror_bytes": 20933744,
+      "warm_clone_ms": [
+        35,
+        37,
+        32
+      ],
+      "warm_clone_median_ms": 35,
+      "warm_clone_bytes": 29016,
+      "speedup": 22.4
+    },
+    {
+      "repo": "https://github.com/pallets/flask",
+      "direct_clone_ms": [
+        964,
+        1020,
+        1050
+      ],
+      "direct_clone_median_ms": 1020,
+      "direct_clone_bytes": 2636839,
+      "mirror_clone_ms": 5745,
+      "mirror_bytes": 38574191,
+      "warm_clone_ms": [
+        125,
+        124,
+        127
+      ],
+      "warm_clone_median_ms": 125,
+      "warm_clone_bytes": 2636879,
+      "speedup": 8.16
+    }
+  ]
+}

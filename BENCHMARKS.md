@@ -200,3 +200,41 @@ Queue on (`MAX_QUEUED_RUNS=64`, `RUN_QUEUE_WAIT_SECONDS=30`):
 - Without streaming the text shows up at the "done" time, so for this prompt a reader sees the first words about 2.3 s sooner at the median (2.31 s between the median first delta and the median done). That gap is the length of the answer, so it grows with longer answers and a slower model.
 - The model is `gpt-4o-mini`, which does not send a reasoning summary, so only `text` deltas were observed; the `reasoning` path is covered by a unit test on a canned stream, not by a real model.
 - Not measured: the cost of streaming on the harness under 32 concurrent runs.
+
+## Step 9: The prebuilt sandbox image
+
+- **Date:** 2026-12-17. Same t3.large. The image is `theharness-sandbox:latest`: 1.03 GB on disk, 220 MiB as a saved tarball.
+
+### What the image costs on a box that does not have it
+
+| Path | Measured | What it is |
+| :--- | ---: | :--- |
+| `docker build --no-cache sandbox/` | 148.3 s | a box building the Dockerfile from nothing |
+| `docker load` of the saved tarball | 12.5 s | a box with the tarball `sandbox/build.sh --save` wrote |
+| `docker image inspect` | 0.05 s | a box that already has the image |
+
+- The tarball is 230,760,448 bytes and `docker save` takes 7.8 s, paid once, wherever the image is built.
+- Loading instead of building is 135.8 s less wall clock for the same image: 12.5 s against 148.3 s.
+- A rebuild on a box that has built this Dockerfile before is a layer-cache hit and takes seconds. The 148.3 s figure is the cold case, which is what a new box pays.
+- These are one-shot figures, not a distribution: one build, one save, one load, on a box that was otherwise idle.
+
+### What it does to startup
+
+- Nothing, and that is structural rather than lucky: `startup_ms` runs from the moment a run is admitted to the moment its container is ready, and the image check happens when the process starts, before any run exists. One `docker image inspect` per process.
+- The app says what it did. On the deployed box it logged `sandbox image theharness-sandbox:latest was already on the box (51 ms)`.
+- Re-run on the deployed main after the change, 12 sequential real-model runs (`bench/results/startup-after-prebuilt-image.json`): `startup_ms` median 2269.5 ms, best 2018 ms, worst 25662 ms; container-only median 263 ms, worst 373 ms. Step 5 measured median 2277 ms, best 2185 ms, worst 30375 ms, container-only median 258 ms. The medians are 7.5 ms apart, which is inside the noise of one series: startup did not move. The single 25.7 s run is one slow model call, the same shape as the 30.4 s run in step 5, and the container in it took 263 ms.
+
+## Step 10: The clone cache
+
+- **Date:** 2026-12-17. Same t3.large. `git_clone` clones from a local mirror when this host has fetched that repository inside `CLONE_CACHE_TTL_SECONDS`. Three reps each, median, with the flags the tool uses (`--depth 1 --single-branch --no-tags --no-recurse-submodules`). `bench/clonecache.py`, results in `bench/results/clone-cache.json`.
+
+| Repository | Direct clone | From the mirror | Speedup | Mirror on disk | First fetch |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `octocat/Hello-World` | 784 ms | 35 ms | 22.4x | 20.9 MB | 2.7 s |
+| `pallets/flask` | 1020 ms | 125 ms | 8.2x | 38.6 MB | 5.7 s |
+
+- The first clone of a repository now pays for the mirror as well: 2.7 s and 5.7 s against 0.78 s and 1.0 s direct, so the run that first clones a repository is about 2 s to 4.7 s slower and every later clone of it inside the TTL is 8 to 22 times faster.
+- The mirror holds the full history, so it costs disk: 21 MB and 39 MB here, against the 29 KB and 2.6 MB shallow clone the run actually gets.
+- A clone served from the mirror can lag the remote by up to `CLONE_CACHE_TTL_SECONDS` (300 s by default). That is the trade, and it is why the TTL is short.
+- A mirror that cannot be made or refreshed falls back to a direct clone, so a cache problem costs the cache, not the clone.
+- This does not touch `startup_ms`: it changes only what a run that calls `git_clone` waits for. A run that never clones is unaffected, and nothing here is in the admission-to-container path.
