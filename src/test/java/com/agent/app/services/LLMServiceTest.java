@@ -1287,6 +1287,19 @@ class LLMServiceTest {
     }
 
     @Test
+    void theSandboxThatRunsNothingFailsACommandInsteadOfReportingSuccess() {
+        SandboxExecutor noop = LLMService.noopSandboxExecutor();
+
+        UnsupportedOperationException error = assertThrows(
+                UnsupportedOperationException.class,
+                () -> noop.execute("run-1", Path.of("."), "ls", Duration.ofSeconds(1)),
+                "a command that never ran must not come back as exit code 0");
+
+        assertTrue(error.getMessage().contains("no sandbox executor"), error.getMessage());
+        assertEquals(0, noop.sweepOrphans(java.util.Set.of()), "there is nothing to sweep");
+    }
+
+    @Test
     void failsWhenWallClockBudgetExpires(@TempDir Path tempDir) throws Exception {
         AtomicLong now = new AtomicLong(10_000L);
         Clock mutableClock = new Clock() {

@@ -1657,11 +1657,17 @@ public class LLMService {
         }
     }
 
-    private static SandboxExecutor noopSandboxExecutor() {
+    /**
+     * A sandbox that refuses to pretend. A service built without a real executor can still list runs
+     * and answer questions about them, but a command that would need a container fails here instead
+     * of reporting exit code 0 for work that never happened.
+     */
+    static SandboxExecutor noopSandboxExecutor() {
         return new SandboxExecutor() {
             @Override
             public ExecutionResult execute(String runId, Path workspace, String command, Duration timeout) {
-                return new ExecutionResult(0, "", false);
+                throw new UnsupportedOperationException(
+                        "no sandbox executor is configured for this service, so run_command cannot run: " + command);
             }
 
             @Override
