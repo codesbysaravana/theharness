@@ -275,19 +275,31 @@ public class OpenaiHandler implements RouteHandler {
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicReference<AutoCloseable> subscriptionRef = new AtomicReference<>();
         AtomicReference<AutoCloseable> deltaSubscriptionRef = new AtomicReference<>();
+        // Nothing may go out before the response head. An update that arrives while the head is still
+        // being written is held here and replayed the moment the head is out.
+        AtomicBoolean headWritten = new AtomicBoolean(false);
+        java.util.Queue<Runnable> beforeHead = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
         AutoCloseable sub = llmService.subscribeRun(runId, snapshot ->
                 ctx.executor().execute(() -> {
                     if (closed.get() || !ctx.channel().isActive()) {
                         return;
                     }
-                    boolean terminal = isTerminal(snapshot.status);
-                    sendSseEvent(ctx, terminal ? "done" : "update", runDetailJson(snapshot));
-                    if (terminal && closed.compareAndSet(false, true)) {
-                        closeQuietly(subscriptionRef.get());
-                        closeQuietly(deltaSubscriptionRef.get());
-                        ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(ChannelFutureListener.CLOSE);
+                    Runnable write = () -> {
+                        boolean terminal = isTerminal(snapshot.status);
+                        sendSseEvent(ctx, terminal ? "done" : "update", runDetailJson(snapshot));
+                        if (terminal && closed.compareAndSet(false, true)) {
+                            closeQuietly(subscriptionRef.get());
+                            closeQuietly(deltaSubscriptionRef.get());
+                            ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT)
+                                    .addListener(ChannelFutureListener.CLOSE);
+                        }
+                    };
+                    if (!headWritten.get()) {
+                        beforeHead.add(write);
+                        return;
                     }
+                    write.run();
                 })
         );
         subscriptionRef.set(sub);
@@ -322,6 +334,10 @@ public class OpenaiHandler implements RouteHandler {
 
                     boolean terminal = isTerminal(record.status);
                     sendSseEvent(ctx, terminal ? "done" : "snapshot", runDetailJson(record));
+                    headWritten.set(true);
+                    for (Runnable queued = beforeHead.poll(); queued != null; queued = beforeHead.poll()) {
+                        queued.run();
+                    }
                     if (!terminal) {
                         // Model output as it streams. Subscribed after the headers and snapshot so a
                         // delta never arrives before them; what the current call has produced so far

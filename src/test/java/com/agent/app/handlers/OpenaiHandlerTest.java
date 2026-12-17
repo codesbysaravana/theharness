@@ -682,6 +682,44 @@ class OpenaiHandlerTest {
         }
     }
 
+    @Test
+    void aStreamWritesTheResponseHeadBeforeAnyFrame() throws Exception {
+        com.agent.app.runs.RunRecord record = new com.agent.app.runs.RunRecord("run-head", "prompt");
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), new com.agent.app.runs.RunStore() {
+            @Override
+            public void save(com.agent.app.runs.RunRecord toSave) {}
+
+            @Override
+            public java.util.Optional<com.agent.app.runs.RunRecord> load(String runId) {
+                return java.util.Optional.of(record);
+            }
+        }) {
+            @Override
+            public AutoCloseable subscribeRun(String runId, java.util.function.Consumer<com.agent.app.runs.RunRecord> listener) {
+                // The update lands the moment the stream subscribes, which is before the head is out.
+                listener.accept(record);
+                return () -> {};
+            }
+        };
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service);
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", handler::streamRunEvents);
+        EmbeddedChannel channel = new EmbeddedChannel(new DispatcherHandler(router));
+        channel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                "/runs/run-head/events",
+                Unpooled.copiedBuffer("", CharsetUtil.UTF_8)
+        ));
+        channel.runPendingTasks();
+
+        Object first = channel.readOutbound();
+        assertTrue(first instanceof io.netty.handler.codec.http.HttpResponse,
+                "the response head must go out before any event frame, got " + first);
+        assertEquals(200, ((io.netty.handler.codec.http.HttpResponse) first).status().code());
+    }
+
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);
