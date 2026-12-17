@@ -108,6 +108,45 @@ public class RunRecord {
     public Long endedAt;
     public int totalTokens;
 
+    /**
+     * One copy of every field, so the two places that need a copy of a run (the store's state snapshot
+     * and the event bus) cannot drift apart as fields are added.
+     */
+    public RunRecord copy() {
+        RunRecord copy = new RunRecord();
+        copy.runId = runId;
+        copy.userId = userId;
+        copy.conversationId = conversationId;
+        copy.turnId = turnId;
+        copy.status = status;
+        copy.step = step;
+        copy.lastResponseId = lastResponseId;
+        copy.containerId = containerId;
+        copy.currentToolCalls = currentToolCalls == null ? new ArrayList<>() : new ArrayList<>(currentToolCalls);
+        copy.events = events == null ? new ArrayList<>() : new ArrayList<>(events);
+        copy.prompt = prompt;
+        copy.finalResponse = finalResponse;
+        copy.error = error;
+        copy.startedAt = startedAt;
+        copy.admittedAt = admittedAt;
+        copy.sandboxReadyAt = sandboxReadyAt;
+        copy.sandboxWaitMs = sandboxWaitMs;
+        copy.queueWaitMs = queueWaitMs;
+        copy.firstModelCallAt = firstModelCallAt;
+        copy.firstToolCallAt = firstToolCallAt;
+        copy.lastHeartbeatAt = lastHeartbeatAt;
+        copy.endedAt = endedAt;
+        copy.totalTokens = totalTokens;
+        return copy;
+    }
+
+    /** The same copy without the event log, which belongs in its own append-only file. */
+    public RunRecord copyWithoutEvents() {
+        RunRecord copy = copy();
+        copy.events = new ArrayList<>();
+        return copy;
+    }
+
     public RunRecord() {}
 
     public RunRecord(String runId, String prompt) {

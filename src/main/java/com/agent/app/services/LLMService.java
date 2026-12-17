@@ -1730,35 +1730,7 @@ public class LLMService {
     }
 
     private static RunRecord snapshotOf(RunRecord source) {
-        RunRecord copy = new RunRecord();
-        copy.runId = source.runId;
-        copy.userId = source.userId;
-        copy.conversationId = source.conversationId;
-        copy.turnId = source.turnId;
-        copy.status = source.status;
-        copy.step = source.step;
-        copy.lastResponseId = source.lastResponseId;
-        copy.containerId = source.containerId;
-        copy.currentToolCalls = source.currentToolCalls == null
-                ? new ArrayList<>()
-                : new ArrayList<>(source.currentToolCalls);
-        copy.events = source.events == null
-                ? new ArrayList<>()
-                : new ArrayList<>(source.events);
-        copy.prompt = source.prompt;
-        copy.finalResponse = source.finalResponse;
-        copy.error = source.error;
-        copy.startedAt = source.startedAt;
-        copy.admittedAt = source.admittedAt;
-        copy.sandboxReadyAt = source.sandboxReadyAt;
-        copy.sandboxWaitMs = source.sandboxWaitMs;
-        copy.queueWaitMs = source.queueWaitMs;
-        copy.firstModelCallAt = source.firstModelCallAt;
-        copy.firstToolCallAt = source.firstToolCallAt;
-        copy.lastHeartbeatAt = source.lastHeartbeatAt;
-        copy.endedAt = source.endedAt;
-        copy.totalTokens = source.totalTokens;
-        return copy;
+        return source.copy();
     }
 
     private static RunStore inMemoryRunStore() {
