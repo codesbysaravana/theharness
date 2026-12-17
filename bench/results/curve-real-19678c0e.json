@@ -1,0 +1,57 @@
+{
+  "mode": "curve",
+  "duration_s_per_level": 45,
+  "prompt": "mixed",
+  "levels": [
+    {
+      "concurrency": 32,
+      "elapsed_s": 50.7,
+      "completed": 285,
+      "http_codes": {
+        "200": 285
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 337.2,
+      "latency_ms": {
+        "p50": 5229,
+        "p95": 8008,
+        "max": 15038
+      },
+      "peak": {
+        "cpu_pct": 98.6,
+        "cpu_pct_mean": 64.1,
+        "load1": 10.8,
+        "min_mem_avail_mb": 28493,
+        "containers": 21,
+        "jvm_threads": 99,
+        "jvm_rss_mb": 225
+      }
+    },
+    {
+      "concurrency": 100,
+      "elapsed_s": 59.5,
+      "completed": 369,
+      "http_codes": {
+        "200": 369
+      },
+      "failures": 0,
+      "sample_errors": [],
+      "throughput_runs_per_min": 371.9,
+      "latency_ms": {
+        "p50": 14777,
+        "p95": 18565,
+        "max": 21224
+      },
+      "peak": {
+        "cpu_pct": 99.9,
+        "cpu_pct_mean": 70.5,
+        "load1": 39.41,
+        "min_mem_avail_mb": 25311,
+        "containers": 69,
+        "jvm_threads": 256,
+        "jvm_rss_mb": 425
+      }
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "mode": "startup",
+  "runs_requested": 8,
+  "runs_measured": 8,
+  "failures": [],
+  "rows": [
+    {
+      "run_id": "567497c2-4e29-4fd5-8c64-f2659863a510",
+      "startup_ms": 450,
+      "time_to_first_tool_call_ms": 291,
+      "sandbox_only_ms": 159,
+      "total_ms": 747
+    },
+    {
+      "run_id": "58888a4a-8ad7-4ed3-8896-5b1f3b76d1d8",
+      "startup_ms": 395,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 142,
+      "total_ms": 686
+    },
+    {
+      "run_id": "2d48376c-4914-4ab7-83e3-b0375b5ee1d8",
+      "startup_ms": 396,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 143,
+      "total_ms": 692
+    },
+    {
+      "run_id": "f52c1a46-3f5d-4aa4-9347-ebbb05fe00ad",
+      "startup_ms": 399,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 146,
+      "total_ms": 689
+    },
+    {
+      "run_id": "bb06b7c4-12b5-4a4c-93e9-af0783daa954",
+      "startup_ms": 397,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 144,
+      "total_ms": 693
+    },
+    {
+      "run_id": "c1688fe3-679d-47de-bc98-cb2bf51e91d2",
+      "startup_ms": 408,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 155,
+      "total_ms": 699
+    },
+    {
+      "run_id": "87d825dd-7816-4183-819a-6094a4f8dc59",
+      "startup_ms": 400,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 147,
+      "total_ms": 688
+    },
+    {
+      "run_id": "e3db8490-0144-46ea-8bcc-4c63d858c547",
+      "startup_ms": 404,
+      "time_to_first_tool_call_ms": 253,
+      "sandbox_only_ms": 151,
+      "total_ms": 693
+    }
+  ],
+  "startup_ms": {
+    "median": 399.5,
+    "p95": 450,
+    "worst": 450,
+    "best": 395
+  },
+  "sandbox_only_ms": {
+    "median": 146.5,
+    "p95": 159,
+    "worst": 159,
+    "best": 142
+  },
+  "time_to_first_tool_call_ms": {
+    "median": 253.0,
+    "p95": 291,
+    "worst": 291,
+    "best": 253
+  },
+  "total_ms": {
+    "median": 692.5,
+    "p95": 747,
+    "worst": 747,
+    "best": 686
+  }
+}

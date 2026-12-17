@@ -238,3 +238,43 @@ Queue on (`MAX_QUEUED_RUNS=64`, `RUN_QUEUE_WAIT_SECONDS=30`):
 - A clone served from the mirror can lag the remote by up to `CLONE_CACHE_TTL_SECONDS` (300 s by default). That is the trade, and it is why the TTL is short.
 - A mirror that cannot be made or refreshed falls back to a direct clone, so a cache problem costs the cache, not the clone.
 - This does not touch `startup_ms`: it changes only what a run that calls `git_clone` waits for. A run that never clones is unaffected, and nothing here is in the admission-to-container path.
+## Step 11: 100 concurrent runs, on 8 vCPU
+
+- **Date:** 2026-12-17. m7i.2xlarge: 8 vCPU, 32 GB (31.5 GB usable), in ap-south-1. Every earlier step ran on a t3.large with 2 vCPU, so these are the first numbers here above 32 concurrent. Raw results: `bench/results/curve-stub-c7d49a34.json`, `bench/results/curve-real-19678c0e.json`, `bench/results/startup-cold-8-65d7f908.json`.
+
+### The stub curve, 45 s at each level
+
+`MODEL_PROVIDER=stub`, the mixed tool-heavy prompt, closed loop, 45 s per level.
+
+| Concurrent clients | Completed | Runs/min | p50 ms | p95 ms | Peak CPU % | Peak containers | Lowest free RAM (MB) | Failures |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 145 | 190.8 | 1228 | 1626 | 33.0 | 4 | 29,007 | 0 |
+| 16 | 351 | 448.4 | 2236 | 2802 | 99.4 | 13 | 28,860 | 0 |
+| 32 | 364 | 452.6 | 4052 | 5414 | 99.9 | 22 | 28,123 | 0 |
+| 64 | 390 | 458.5 | 8000 | 11225 | 100 | 42 | 27,414 | 0 |
+| 100 | 435 | 466.2 | 12579 | 16081 | 99.9 | 76 | 26,741 | 0 |
+
+- 100 concurrent runs held: 435 runs completed in 56 s, 466.2 runs a minute, p50 12.6 s, p95 16.1 s, zero failures, 76 containers alive at the peak, and 26,741 MB still free on a box with about 31.5 GB usable.
+- CPU is the limit, and it is reached at 16 concurrent: 99.4 % there, and every level above it sits at 99.9 to 100 %. Throughput plateaus with it, 448 to 466 runs a minute from 16 clients up, so the concurrency past 16 buys latency rather than throughput: p50 goes from 2.2 s at 16 clients to 12.6 s at 100.
+- Memory was never close to being the constraint: the lowest figure in the whole run was 26,741 MB free at 100 concurrent, against 29,007 MB at 4.
+
+### The real model, same box
+
+`gpt-4o-mini`, the same mixed prompt, two levels.
+
+| Concurrent clients | Completed | Runs/min | p50 ms | p95 ms | Peak CPU % | Peak containers | Lowest free RAM (MB) | Failures |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 285 | 337.2 | 5229 | 8008 | 98.6 | 21 | 28,493 | 0 |
+| 100 | 369 | 371.9 | 14777 | 18565 | 99.9 | 69 | 25,311 | 0 |
+
+- 100 concurrent runs held with the real model as well: 369 runs in 59.5 s, 371.9 a minute, p50 14.8 s, p95 18.6 s, zero failures.
+- The real model is slower than the stub at the same concurrency, 371.9 against 466.2 runs a minute at 100, and that difference is the model call inside the run rather than the harness.
+
+### What the stub numbers do and do not measure
+
+The stub levels ran a benchmark-only patch that scripts a `run_command` call into the stub's answer, so every stub run takes the sandbox path instead of answering with text and stopping. That is what makes them comparable to a tool-heavy run, and it is also the limit of what they show: they measure the harness and the sandbox path with the model taken out of the picture, not a real agent. The real-model levels at 32 and 100 did not use that patch. Neither curve says anything about how a real agent behaves at 100 concurrent, where each tool call depends on what the model said before it.
+
+### Cold host
+
+- The first start on a box with no sandbox image took 90.3 s, most of it building that image. That figure is from the benchmark run's own log, not from the three result files here.
+- With the image in place, 8 sequential runs on that cold host measured admitted-to-sandbox-ready at a median of 399.5 ms, best 395 ms, worst 450 ms, and `sandbox_only_ms` at a median of 146.5 ms, best 142 ms, worst 159 ms. All 8 made a container.
