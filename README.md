@@ -89,6 +89,8 @@ Every route except `/health` needs a bearer token. `AuthVerifier` checks the HS5
 
 React + Vite in `web/`. It talks to the real API through the dev-server proxy (`/api` to `:8082`, `/auth` to `:8081`), so the runs list, a single run, and its live trace are real data, not fixtures.
 
+A tool call that changed files shows the change as a diff: `get_diff`'s own unified diff, and the `edit_file` and `write_file` arguments rebuilt as removed and added lines, per file, with a +/- count. `web/src/lib/diff.ts` reads the diff text and `web/src/lib/diffForEvent.ts` decides which tool calls have one; a call they cannot read keeps the plain key/value detail.
+
 ## Architecture
 
 ```mermaid
@@ -310,6 +312,8 @@ Fixed in code today: port `8082`, 64 KB request bodies, model `gpt-4o-mini`, 2 m
 | `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
 | `StubModelProviderTest` | The stub answering with no HTTP call at all, its fixed wait and token count, and a reply shaped like the real Responses API |
 | `NginxLimitsTest` | The per-IP limits in `deploy/nginx` staying above the harness's own cap, and sign-in keeping its tight bucket |
+
+The console has its own tests, with no framework and no network: `cd web && npm test` runs `node --test test/*.test.ts` over the diff reader and the tool-call mapping.
 
 What the suite does not do: start a real container. The git tools are the exception to the fakes: they run real `git` in a temp directory, and skip themselves when git is not on the PATH. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
 

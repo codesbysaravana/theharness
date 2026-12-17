@@ -1,6 +1,8 @@
 import { useState, type CSSProperties } from 'react';
 import type { TraceEvent } from '../lib/harness';
 import { fmtCost, fmtDuration } from '../lib/format';
+import { diffForEvent } from '../lib/diffForEvent';
+import DiffView from './DiffView';
 
 const svgProps = { width: 10, height: 10, viewBox: '0 0 10 10', 'aria-hidden': true } as const;
 
@@ -66,7 +68,8 @@ function Row({
   fresh: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const hasDetail = Boolean(event.detail?.length);
+  const diff = diffForEvent(event);
+  const hasDetail = Boolean(event.detail?.length) || Boolean(diff);
   const style = { '--depth': event.depth, '--i': index } as CSSProperties;
   const isError = event.kind === 'error';
 
@@ -121,12 +124,15 @@ function Row({
       {hasDetail && open ? (
         <div className="trow-detail" style={{ '--depth': event.depth + 1 } as CSSProperties}>
           <div className="trow-detail__box">
-            {event.detail?.map(([key, value]) => (
-              <dl className="kv" key={key}>
-                <dt>{key}</dt>
-                <dd>{value}</dd>
-              </dl>
-            ))}
+            {diff ? <DiffView diff={diff} /> : null}
+            {event.detail
+              ?.filter(([key]) => !diff || (key !== 'arguments' && key !== 'output'))
+              .map(([key, value]) => (
+                <dl className="kv" key={key}>
+                  <dt>{key}</dt>
+                  <dd>{value}</dd>
+                </dl>
+              ))}
           </div>
         </div>
       ) : null}
