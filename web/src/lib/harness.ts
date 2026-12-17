@@ -1,4 +1,5 @@
 import { authorizedFetch } from './auth';
+import { costOf } from './rates';
 
 export { signIn, signUp, signOut, useAuth, restoreSession, authorizedFetch, isAuthenticated } from './auth';
 
@@ -68,11 +69,6 @@ export interface RunSummary {
 export const MAX_TOOL_STEPS = 12;
 export const SERVER = ':8082';
 
-const RATE_IN_PER_M = 0.15;
-const RATE_OUT_PER_M = 0.6;
-const costOf = (tokensIn = 0, tokensOut = 0) =>
-  (tokensIn / 1_000_000) * RATE_IN_PER_M + (tokensOut / 1_000_000) * RATE_OUT_PER_M;
-
 interface BackendRunSummary {
   run_id: string;
   user_id?: string;
@@ -134,9 +130,9 @@ function titleFromPrompt(prompt: string | undefined, runId: string): string {
   return clean.length > 56 ? `${clean.slice(0, 56)}…` : clean;
 }
 
-function mapTraceEvent(ev: BackendTraceEvent): TraceEvent {
+function mapTraceEvent(ev: BackendTraceEvent, model: string): TraceEvent {
   const costUsd =
-    ev.cost_usd ?? (ev.tokens_in !== undefined || ev.tokens_out !== undefined ? costOf(ev.tokens_in, ev.tokens_out) : undefined);
+    ev.cost_usd ?? (ev.tokens_in !== undefined || ev.tokens_out !== undefined ? costOf(model, ev.tokens_in, ev.tokens_out) : undefined);
   return {
     id: ev.id,
     kind: ev.kind,
@@ -157,13 +153,14 @@ function mapTraceEvent(ev: BackendTraceEvent): TraceEvent {
  * The model a run actually called, read off its own trace. The console used to print a constant here,
  * which is a lie as soon as MODEL_NAME is set: the first request event carries the model that was used.
  */
-function modelOf(events: TraceEvent[]): string {
+function modelOf(events: BackendTraceEvent[]): string {
   const first = events.find((e) => e.kind === 'request' && e.meta && !e.meta.startsWith('previous_response_id'));
   return first?.meta ?? '';
 }
 
 function mapRunDetail(data: BackendRunDetail): Run {
-  let events: TraceEvent[] = (data.events ?? []).map(mapTraceEvent);
+  const model = modelOf(data.events ?? []);
+  let events: TraceEvent[] = (data.events ?? []).map((ev) => mapTraceEvent(ev, model));
   if (events.length === 0 && (data.step > 0 || (data.current_tool_calls?.length ?? 0) > 0 || data.final_response)) {
     events = [];
     if (data.step > 0) {
@@ -207,7 +204,7 @@ function mapRunDetail(data: BackendRunDetail): Run {
     title: titleFromPrompt(data.prompt, data.run_id),
     prompt: data.prompt ?? '',
     status: data.status,
-    model: modelOf(events),
+    model,
     maxSteps: MAX_TOOL_STEPS,
     startedAt,
     endedAt: data.ended_at,

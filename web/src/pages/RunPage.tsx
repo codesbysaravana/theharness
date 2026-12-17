@@ -85,7 +85,8 @@ export default function RunPage() {
   const events = run.events;
   const requests = events.filter((event) => event.kind === 'request' && !event.error);
   const tokens = requests.reduce((sum, event) => sum + (event.tokensIn ?? 0) + (event.tokensOut ?? 0), 0);
-  const cost = requests.reduce((sum, event) => sum + (event.costUsd ?? 0), 0);
+  const priced = requests.filter((event) => event.costUsd !== undefined);
+  const cost = priced.reduce((sum, event) => sum + (event.costUsd ?? 0), 0);
   const elapsed = (run.endedAt ?? now) - run.startedAt;
   const live = run.status === 'RUNNING' || run.status === 'IN_PROGRESS';
   const canResume =
@@ -242,10 +243,12 @@ export default function RunPage() {
               <span className="metric__k">tokens</span>
               <span className="metric__v">{fmtTokens(tokens)}</span>
             </span>
-            <span className="metric">
-              <span className="metric__k">cost</span>
-              <span className="metric__v">{fmtCost(cost) || '$0'}</span>
-            </span>
+            {priced.length > 0 ? (
+              <span className="metric">
+                <span className="metric__k">cost</span>
+                <span className="metric__v">{fmtCost(cost)}</span>
+              </span>
+            ) : null}
             <span className="metric">
               <span className="metric__k">elapsed</span>
               <span className="metric__v">{fmtDuration(elapsed)}</span>

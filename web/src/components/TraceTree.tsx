@@ -118,7 +118,7 @@ function Row({
           )}
         </div>
         <span className="trow__lat">{event.latencyMs ? fmtDuration(event.latencyMs) : ''}</span>
-        <span className="trow__cost">{fmtCost(event.costUsd)}</span>
+        <span className="trow__cost">{event.costUsd === undefined ? '' : fmtCost(event.costUsd)}</span>
       </div>
 
       {hasDetail && open ? (
