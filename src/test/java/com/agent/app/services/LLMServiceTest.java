@@ -858,6 +858,15 @@ class LLMServiceTest {
         LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
             @Override
             protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                // One run at a time, so the order the model is called in is the order the queue
+                // dispatched in. Completion order would be a race between two threads and is not
+                // what arrival order means.
+                String bodyText = body.toString();
+                if (bodyText.contains("queued-two")) {
+                    order.add("run-2");
+                } else if (bodyText.contains("queued-three")) {
+                    order.add("run-3");
+                }
                 entered.countDown();
                 assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
                 return mapper.readTree("""
@@ -868,17 +877,17 @@ class LLMServiceTest {
         };
         service.configureQueue(2, Duration.ofSeconds(10));
 
-        CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
+        CompletableFuture<RunResult> first = service.startAsync("run-1", "first-one");
         assertTrue(entered.await(5, TimeUnit.SECONDS));
         assertEquals(1, service.activeRuns());
         assertEquals(0, service.queueDepth());
 
-        CompletableFuture<RunResult> second = service.startAsync("run-2", "hi").whenComplete((r, e) -> order.add("run-2"));
-        CompletableFuture<RunResult> third = service.startAsync("run-3", "hi").whenComplete((r, e) -> order.add("run-3"));
+        CompletableFuture<RunResult> second = service.startAsync("run-2", "queued-two");
+        CompletableFuture<RunResult> third = service.startAsync("run-3", "queued-three");
         assertEquals(2, service.queueDepth());
         assertFalse(second.isDone());
 
-        CompletableFuture<RunResult> refused = service.startAsync("run-4", "hi");
+        CompletableFuture<RunResult> refused = service.startAsync("run-4", "refused");
         CompletionException full = assertThrows(CompletionException.class, refused::join);
         assertTrue(full.getCause() instanceof RunCapacityException);
         assertTrue(full.getCause().getMessage().contains("queue is full"), full.getCause().getMessage());
