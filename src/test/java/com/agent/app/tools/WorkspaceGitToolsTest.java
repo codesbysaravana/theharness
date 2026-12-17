@@ -378,6 +378,34 @@ class WorkspaceGitToolsTest {
     }
 
     @Test
+    void everyGitCommandIsAllowedToTouchAWorkspaceAnotherUserOwns() throws Exception {
+        List<List<String>> commands = new ArrayList<>();
+        WorkspaceGitTools.GitRunner runner = (command, environment, timeout) -> {
+            commands.add(command);
+            String joined = String.join(" ", command);
+            if (joined.contains("--show-toplevel")) {
+                return new ExecutionResult(0, tempDir.resolve("repo") + "\n", false);
+            }
+            if (joined.contains("--verify")) {
+                return new ExecutionResult(0, "abc123\n", false);
+            }
+            return new ExecutionResult(0, "", false);
+        };
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir);
+        Path workspace = tempDir.resolve("repo");
+        Files.createDirectories(workspace);
+        Tool tool = toolNamed(WorkspaceGitTools.createAll(workspaces, runner), WorkspaceGitTools.COMMIT_TOOL);
+
+        tool.handler().apply(new Tool.Context("run-owner", workspace),
+                mapper.createObjectNode().put("message", "a message"));
+
+        assertFalse(commands.isEmpty(), "the commit runs git");
+        for (List<String> command : commands) {
+            assertTrue(command.contains("safe.directory=*"), "git is told which tree it may touch: " + command);
+        }
+    }
+
+    @Test
     void pushRefusesWhenNoTokenIsConfigured() throws Exception {
         WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
         Path ws = workspaces.ensureWorkspace("run-push-1");

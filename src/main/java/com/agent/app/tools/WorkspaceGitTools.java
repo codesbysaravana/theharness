@@ -170,7 +170,7 @@ public final class WorkspaceGitTools {
             environment.put("GIT_PUSH_SECRET", token);
 
             ExecutionResult pushed = runner.run(
-                    List.of("git", "-C", repo.toString(), "push", "--set-upstream", remote, branch),
+                    safeDirectory(List.of("git", "-C", repo.toString(), "push", "--set-upstream", remote, branch)),
                     environment,
                     GIT_TIMEOUT);
             String output = cap(pushed.output()).replace(token, "***");
@@ -540,13 +540,30 @@ public final class WorkspaceGitTools {
 
     private static ExecutionResult run(GitRunner runner, List<String> command) {
         try {
-            return runner.run(command, gitEnvironment(), GIT_TIMEOUT);
+            return runner.run(safeDirectory(command), gitEnvironment(), GIT_TIMEOUT);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return null;
         } catch (IOException e) {
             return new ExecutionResult(-1, "could not run git: " + e.getMessage(), false);
         }
+    }
+
+    /**
+     * git refuses a repository owned by another user ("dubious ownership"). The workspace is handed to
+     * the sandbox uid so the container's git can work in it, and the harness still has to read and
+     * commit in the same tree, so every git command here says which tree it is allowed to touch.
+     */
+    static List<String> safeDirectory(List<String> command) {
+        if (command.isEmpty() || !"git".equals(command.get(0))) {
+            return command;
+        }
+        List<String> out = new ArrayList<>(command.size() + 2);
+        out.add("git");
+        out.add("-c");
+        out.add("safe.directory=*");
+        out.addAll(command.subList(1, command.size()));
+        return out;
     }
 
     /**
