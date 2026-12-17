@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.agent.app.tools.SandboxExecutor.ExecutionResult;
 import com.agent.app.workspace.WorkspaceManager;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -358,6 +359,44 @@ class DockerSandboxExecutorTest {
                 "--format", "{{.ID}} {{.Names}}"
         ), commands.get(0));
         assertEquals(List.of("docker", "rm", "-f", "bbb222"), commands.get(1));
+    }
+
+    /**
+     * docker exec hands back what the exec'd process produced before that process exits. docker makes
+     * that process a process group leader, and a bare {@code setsid} called by a leader forks and
+     * leaves its parent to exit 0 at once, so the process docker watches is gone while the command is
+     * still running: output printed after that point is dropped and the exit code is always 0. This
+     * runs the command the executor really builds, against a stand-in for docker that ends the stream
+     * the same way.
+     */
+    @Test
+    void keepsWhatACommandPrintsAfterItSleeps() throws Exception {
+        Path fakeDocker = tempDir.resolve("docker");
+        Files.writeString(fakeDocker, """
+                #!/bin/sh
+                # docker exec: the exec'd process starts as its own process-group leader, and the
+                # stream ends when that process exits, not when anything it left behind does.
+                shift 2
+                out=$(mktemp)
+                setsid "$@" > "$out" 2>&1 &
+                child=$!
+                wait $child
+                status=$?
+                cat "$out"
+                exit $status
+                """);
+        assertTrue(fakeDocker.toFile().setExecutable(true), "could not make the docker stand-in executable");
+
+        List<String> command = new ArrayList<>(DockerSandboxExecutor.execCommand(
+                "cid-1", tempDir.resolve("pgid").toString(), "sleep 2; echo late-marker; exit 3"));
+        command.set(0, fakeDocker.toString());
+
+        ExecutionResult result = DockerSandboxExecutor.runProcess(
+                command, Duration.ofSeconds(30), chunk -> {}, () -> {}, () -> false);
+
+        assertTrue(result.output().contains("late-marker"),
+                "a command's output printed after it slept was dropped, was:\n" + result.output());
+        assertEquals(3, result.exitCode(), "the command's own exit code, output was:\n" + result.output());
     }
 
     @Test

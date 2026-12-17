@@ -408,6 +408,26 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
         }
     }
 
+    /**
+     * The docker exec that runs one command in a process group of its own, so a timeout or a cancel
+     * can stop the command and everything it started.
+     *
+     * <p>{@code setsid -w} is load-bearing, not decoration. docker exec already starts the process as
+     * its own process group leader, and {@code setsid} forks when its caller is one: without
+     * {@code -w} the parent exits 0 the moment the command starts, docker exec reads that as the
+     * command's own result and closes the stream, and everything the command prints after that point
+     * is thrown away while the run is told exit_code 0. {@code -w} makes setsid wait for the command
+     * and hand back its real exit code.
+     */
+    static List<String> execCommand(String containerRef, String pgidFile, String shellCommand) {
+        return List.of(
+                "docker", "exec", containerRef,
+                "setsid", "-w", "sh", "-c",
+                "echo $$ > " + pgidFile + "; exec sh -c \"$1\"",
+                "_", shellCommand
+        );
+    }
+
     private ExecutionResult execInContainer(
             String containerRef,
             String shellCommand,
@@ -417,12 +437,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     ) throws IOException, InterruptedException {
         String execId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String pgidFile = "/tmp/.pgid-" + execId;
-        List<String> cmd = List.of(
-                "docker", "exec", containerRef,
-                "setsid", "sh", "-c",
-                "echo $$ > " + pgidFile + "; exec sh -c \"$1\"",
-                "_", shellCommand
-        );
+        List<String> cmd = execCommand(containerRef, pgidFile, shellCommand);
 
         AtomicBoolean killAttempted = new AtomicBoolean(false);
         Runnable killGroup = () -> {
