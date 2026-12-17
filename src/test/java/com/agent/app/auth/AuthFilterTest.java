@@ -9,6 +9,7 @@ import com.agent.app.handlers.OpenaiHandler;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
+import com.agent.app.services.CannedModelProvider;
 import com.agent.app.services.LLMService;
 import com.agent.app.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -148,19 +149,14 @@ class AuthFilterTest {
                     TEST_SECRET, validateUri, HttpClient.newHttpClient());
 
             FileRunStore runStore = new FileRunStore(tempDir);
-            LLMService llmService = new LLMService(null, "test-key", new ToolRegistry(), runStore) {
-                @Override
-                protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                    return MAPPER.readTree("""
+            LLMService llmService = new LLMService(new ToolRegistry(), runStore, new CannedModelProvider(body -> MAPPER.readTree("""
                             {
                               "id": "resp_1",
                               "output": [
                                 { "type": "message", "content": [ { "type": "output_text", "text": "hi owner" } ] }
                               ]
                             }
-                            """);
-                }
-            };
+                            """)));
 
             Router router = new Router();
             OpenaiHandler handler = new OpenaiHandler(llmService);
@@ -305,20 +301,17 @@ class AuthFilterTest {
             runStore.save(runB);
 
             AtomicInteger openAiCalls = new AtomicInteger(0);
-            LLMService llmService = new LLMService(null, "test-key", new ToolRegistry(), runStore) {
-                @Override
-                protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                    openAiCalls.incrementAndGet();
-                    return MAPPER.readTree("""
-                            {
-                              "id": "resp_resumed",
-                              "output": [
-                                { "type": "message", "content": [ { "type": "output_text", "text": "a resumed" } ] }
-                              ]
-                            }
-                            """);
-                }
-            };
+            LLMService llmService = new LLMService(new ToolRegistry(), runStore, new CannedModelProvider(body -> {
+                openAiCalls.incrementAndGet();
+                return MAPPER.readTree("""
+                        {
+                          "id": "resp_resumed",
+                          "output": [
+                            { "type": "message", "content": [ { "type": "output_text", "text": "a resumed" } ] }
+                          ]
+                        }
+                        """);
+            }));
 
             Router router = new Router();
             OpenaiHandler handler = new OpenaiHandler(llmService);

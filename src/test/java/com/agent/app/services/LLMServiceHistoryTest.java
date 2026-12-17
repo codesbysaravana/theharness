@@ -52,23 +52,18 @@ class LLMServiceHistoryTest {
         ToolRegistry registry = new ToolRegistry();
         registry.register(new Tool("note", "Pretends to do something.", null, (ctx, args) -> TOOL_MARKER));
 
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
         return new LLMService(
-                null,
-                "test-key",
                 registry,
                 new FileRunStore(tempDir.resolve("runs")),
                 new RunEventBus(),
                 new WorkspaceManager(tempDir.resolve("workspaces")),
                 null,
-                conversationStore
-        ) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
+                conversationStore,
+                new CannedModelProvider(body -> {
+                int call = calls.incrementAndGet();
                 requests.add(body);
-                if (calls % 2 == 1) {
+                if (call % 2 == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_tool_%d",
@@ -76,7 +71,7 @@ class LLMServiceHistoryTest {
                                 { "type": "function_call", "call_id": "call_%d", "name": "note", "arguments": "{}" }
                               ]
                             }
-                            """.formatted(calls, calls));
+                            """.formatted(call, call));
                 }
                 return mapper.readTree("""
                         {
@@ -85,9 +80,9 @@ class LLMServiceHistoryTest {
                             { "type": "message", "content": [ { "type": "output_text", "text": "%s" } ] }
                           ]
                         }
-                        """.formatted(calls, finalText));
-            }
-        };
+                        """.formatted(call, finalText));
+                })
+        );
     }
 
     @Test

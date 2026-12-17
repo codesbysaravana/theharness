@@ -89,29 +89,21 @@ class LLMServiceConversationTest {
                 }
         ));
 
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
         LLMService service = new LLMService(
-                null,
-                "test-key",
                 registry,
                 new FileRunStore(tempDir.resolve("runs")),
                 new RunEventBus(),
                 workspaces,
                 null,
-                conversationStore
-        ) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                return switch (calls) {
+                conversationStore,
+                new CannedModelProvider(body -> switch (calls.incrementAndGet()) {
                     case 1 -> toolCall(mapper, 1, "one");
                     case 2 -> finalMessage(mapper, 2);
                     case 3 -> toolCall(mapper, 3, "two");
                     default -> finalMessage(mapper, 4);
-                };
-            }
-        };
+                })
+        );
 
         RunResult firstTurn = service.start("run-turn-1", "append a note", "user-1", conversation.conversationId);
         RunResult secondTurn = service.start("run-turn-2", "append a note", "user-1", conversation.conversationId);
@@ -140,21 +132,7 @@ class LLMServiceConversationTest {
     @Test
     void aRunWithNoConversationGetsOneOfItsOwn(@TempDir Path tempDir) throws Exception {
         FileConversationStore conversationStore = new FileConversationStore(tempDir.resolve("conversations"));
-        LLMService service = new LLMService(
-                null,
-                "test-key",
-                new ToolRegistry(),
-                new FileRunStore(tempDir.resolve("runs")),
-                new RunEventBus(),
-                new WorkspaceManager(tempDir.resolve("workspaces")),
-                null,
-                conversationStore
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                return finalMessage(mapper, 1);
-            }
-        };
+        LLMService service = new LLMService(new ToolRegistry(), new FileRunStore(tempDir.resolve("runs")), new RunEventBus(), new WorkspaceManager(tempDir.resolve("workspaces")), null, conversationStore, new CannedModelProvider(body -> finalMessage(mapper, 1)));
 
         service.start("run-loose", "hello there", "user-1");
 
@@ -169,14 +147,15 @@ class LLMServiceConversationTest {
     @Test
     void startingInAConversationThatIsNotThereWritesNoRun(@TempDir Path tempDir) throws Exception {
         LLMService service = new LLMService(
-                null,
-                "test-key",
                 new ToolRegistry(),
                 new FileRunStore(tempDir.resolve("runs")),
                 new RunEventBus(),
                 new WorkspaceManager(tempDir.resolve("workspaces")),
                 null,
-                new FileConversationStore(tempDir.resolve("conversations"))
+                new FileConversationStore(tempDir.resolve("conversations")),
+                new CannedModelProvider(body -> {
+                    throw new IllegalStateException("no model call expected");
+                })
         );
 
         assertThrows(NoSuchElementException.class,

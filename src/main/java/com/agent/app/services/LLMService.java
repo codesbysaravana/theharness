@@ -23,15 +23,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -49,15 +40,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
-import java.util.function.DoubleSupplier;
 
 public class LLMService {
 
@@ -76,17 +64,10 @@ public class LLMService {
         }
     }
 
-    @FunctionalInterface
-    interface BackoffSleeper {
-        void sleep(long millis) throws InterruptedException;
-    }
-
     public static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
 
     /** How a failed tool call is handed back to the model, so it cannot read the result as success. */
     static final String FAILED_TOOL_OUTPUT_PREFIX = "TOOL FAILED\n";
-    private static final URI RESPONSES_URI = URI.create("https://api.openai.com/v1/responses");
-
     /**
      * The only standing guidance the model gets. Without it a run has no rule that says a fact has to
      * come from a tool, so a question about a repository it never read gets answered from memory in the
@@ -116,26 +97,6 @@ public class LLMService {
             Use get_diff to see what a run changed, and report that diff instead of describing what you meant to change.
             """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
-    private static final int MAX_HTTP_RETRIES = 3;
-    private static final long INITIAL_BACKOFF_MS = 500L;
-    private static final long MAX_RETRY_AFTER_MS = 10_000L;
-    private static final Set<Integer> RETRYABLE_STATUS_CODES = Set.of(429, 500, 502, 503);
-
-    /** What the stub provider says, so nobody mistakes a stubbed run for a real one in a trace. */
-    static final String STUB_RESPONSE_TEXT = "stub model response";
-
-    /** The stub provider's fixed cost per call: one wait, one input count, one output count. */
-    record StubModelSettings(long delayMs, int inputTokens, int outputTokens) {
-        StubModelSettings {
-            if (delayMs < 0L) {
-                throw new IllegalArgumentException("delayMs must not be negative");
-            }
-            if (inputTokens < 1 || outputTokens < 1) {
-                throw new IllegalArgumentException("token counts must be at least 1");
-            }
-        }
-    }
-
     private static final class ActiveRun {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         final AtomicReference<Runnable> cancelHook = new AtomicReference<>();
@@ -152,9 +113,8 @@ public class LLMService {
         }
     }
 
-    private final HttpClient httpClient;
     private final ObjectMapper mapper;
-    private final String apiKey;
+    private final ModelProvider provider;
     private final ToolRegistry toolRegistry;
     private final RunStore runStore;
     private final RunEventBus eventBus;
@@ -171,16 +131,10 @@ public class LLMService {
     private volatile int maxQueuedRuns = Config.getMaxQueuedRuns();
     private volatile Duration queueWait = Config.getRunQueueWait();
     private final AtomicInteger queuedRuns = new AtomicInteger();
-    private final StubModelSettings stubModel;
-    private final AtomicLong stubCalls = new AtomicLong();
-    private final BackoffSleeper sleeper;
-    private final DoubleSupplier jitterSource;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
-    private final ThreadLocal<Long> activeDeadlineMs = new ThreadLocal<>();
-    /** Where this thread's model call sends output as it streams: (kind, text). Null means do not stream. */
-    private final ThreadLocal<java.util.function.BiConsumer<String, String>> activeDeltaSink = new ThreadLocal<>();
     private volatile boolean streamModelOutput = false;
 
+    /** A service with everything defaulted and the model provider Config names. */
     public LLMService() {
         this(new ToolRegistry());
     }
@@ -190,294 +144,107 @@ public class LLMService {
     }
 
     public LLMService(ToolRegistry toolRegistry, RunStore runStore) {
-        this(toolRegistry, runStore, new WorkspaceManager(), noopSandboxExecutor());
+        this(toolRegistry, runStore, ModelProviders.fromConfig());
     }
 
-    public LLMService(
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor
-    ) {
-        this(toolRegistry, runStore, workspaceManager, sandboxExecutor, new InMemoryConversationStore());
+    public LLMService(ModelProvider provider) {
+        this(new ToolRegistry(), inMemoryRunStore(), provider);
     }
 
-    public LLMService(
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor,
-            ConversationStore conversationStore
-    ) {
-        this(HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build(),
-                Config.isStubModelProvider() ? null : Config.getOpenAiApiKey(),
-                toolRegistry,
-                runStore,
-                new RunEventBus(),
-                workspaceManager,
-                sandboxExecutor,
-                Config.getMaxConcurrentRuns(),
-                Config.getMaxToolSteps(),
-                Config.getRunWallClock(),
-                Clock.systemUTC(),
-                Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble(),
-                conversationStore,
-                Config.isStubModelProvider() ? stubSettingsFromConfig() : null);
+    public LLMService(ToolRegistry toolRegistry, ModelProvider provider) {
+        this(toolRegistry, inMemoryRunStore(), provider);
     }
 
-    private static StubModelSettings stubSettingsFromConfig() {
-        return new StubModelSettings(
-                Config.getStubModelDelayMs(),
-                Config.getStubModelInputTokens(),
-                Config.getStubModelOutputTokens()
-        );
+    public LLMService(ToolRegistry toolRegistry, RunStore runStore, ModelProvider provider) {
+        this(toolRegistry, runStore, new RunEventBus(), new WorkspaceManager(), noopSandboxExecutor(), provider);
     }
 
-    LLMService(HttpClient httpClient, String apiKey) {
-        this(httpClient, apiKey, new ToolRegistry(), inMemoryRunStore(), new RunEventBus());
-    }
-
-    LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry) {
-        this(httpClient, apiKey, toolRegistry, inMemoryRunStore(), new RunEventBus());
-    }
-
-    protected LLMService(HttpClient httpClient, String apiKey, ToolRegistry toolRegistry, RunStore runStore) {
-        this(httpClient, apiKey, toolRegistry, runStore, new RunEventBus());
-    }
-
-    protected LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            RunEventBus eventBus
-    ) {
-        this(httpClient, apiKey, toolRegistry, runStore, eventBus, new WorkspaceManager(), noopSandboxExecutor());
-    }
-
-    protected LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            RunEventBus eventBus,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor
-    ) {
+    public LLMService(ToolRegistry toolRegistry, RunStore runStore, int maxConcurrentRuns, ModelProvider provider) {
         this(
-                httpClient,
-                apiKey,
-                toolRegistry,
-                runStore,
-                eventBus,
-                workspaceManager,
-                sandboxExecutor,
-                new InMemoryConversationStore()
-        );
-    }
-
-    protected LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            RunEventBus eventBus,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor,
-            ConversationStore conversationStore
-    ) {
-        this(
-                httpClient,
-                apiKey,
-                toolRegistry,
-                runStore,
-                eventBus,
-                workspaceManager,
-                sandboxExecutor,
-                Config.getMaxConcurrentRuns(),
-                Config.getMaxToolSteps(),
-                Config.getRunWallClock(),
-                Clock.systemUTC(),
-                Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble(),
-                conversationStore
-        );
-    }
-
-    LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            int maxConcurrentRuns
-    ) {
-        this(
-                httpClient,
-                apiKey,
                 toolRegistry,
                 runStore,
                 new RunEventBus(),
                 new WorkspaceManager(),
                 noopSandboxExecutor(),
+                new InMemoryConversationStore(),
                 maxConcurrentRuns,
                 Config.getMaxToolSteps(),
                 Config.getRunWallClock(),
                 Clock.systemUTC(),
-                Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble()
+                provider
         );
     }
 
-    LLMService(
-            HttpClient httpClient,
-            String apiKey,
+    public LLMService(
             ToolRegistry toolRegistry,
             RunStore runStore,
             RunEventBus eventBus,
             WorkspaceManager workspaceManager,
             SandboxExecutor sandboxExecutor,
-            int maxConcurrentRuns,
-            int maxToolSteps,
-            BackoffSleeper sleeper,
-            DoubleSupplier jitterSource
+            ModelProvider provider
     ) {
         this(
-                httpClient,
-                apiKey,
                 toolRegistry,
                 runStore,
                 eventBus,
                 workspaceManager,
                 sandboxExecutor,
-                maxConcurrentRuns,
-                maxToolSteps,
-                Config.getRunWallClock(),
-                Clock.systemUTC(),
-                sleeper,
-                jitterSource
-        );
-    }
-
-    LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            RunEventBus eventBus,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor,
-            int maxConcurrentRuns,
-            int maxToolSteps,
-            Duration runWallClock,
-            Clock clock,
-            BackoffSleeper sleeper,
-            DoubleSupplier jitterSource
-    ) {
-        this(
-                httpClient,
-                apiKey,
-                toolRegistry,
-                runStore,
-                eventBus,
-                workspaceManager,
-                sandboxExecutor,
-                maxConcurrentRuns,
-                maxToolSteps,
-                runWallClock,
-                clock,
-                sleeper,
-                jitterSource,
-                new InMemoryConversationStore()
-        );
-    }
-
-    LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            RunEventBus eventBus,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor,
-            int maxConcurrentRuns,
-            int maxToolSteps,
-            Duration runWallClock,
-            Clock clock,
-            BackoffSleeper sleeper,
-            DoubleSupplier jitterSource,
-            ConversationStore conversationStore
-    ) {
-        this(
-                httpClient,
-                apiKey,
-                toolRegistry,
-                runStore,
-                eventBus,
-                workspaceManager,
-                sandboxExecutor,
-                maxConcurrentRuns,
-                maxToolSteps,
-                runWallClock,
-                clock,
-                sleeper,
-                jitterSource,
-                conversationStore,
-                null
-        );
-    }
-
-    LLMService(
-            HttpClient httpClient,
-            String apiKey,
-            ToolRegistry toolRegistry,
-            RunStore runStore,
-            RunEventBus eventBus,
-            WorkspaceManager workspaceManager,
-            SandboxExecutor sandboxExecutor,
-            int maxConcurrentRuns,
-            int maxToolSteps,
-            BackoffSleeper sleeper,
-            DoubleSupplier jitterSource,
-            StubModelSettings stubModel
-    ) {
-        this(
-                httpClient,
-                apiKey,
-                toolRegistry,
-                runStore,
-                eventBus,
-                workspaceManager,
-                sandboxExecutor,
-                maxConcurrentRuns,
-                maxToolSteps,
-                Config.getRunWallClock(),
-                Clock.systemUTC(),
-                sleeper,
-                jitterSource,
                 new InMemoryConversationStore(),
-                stubModel
+                provider
         );
     }
 
-    LLMService(
-            HttpClient httpClient,
-            String apiKey,
+    public LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
+            ModelProvider provider
+    ) {
+        this(toolRegistry, runStore, new RunEventBus(), workspaceManager, sandboxExecutor, conversationStore, provider);
+    }
+
+    public LLMService(
             ToolRegistry toolRegistry,
             RunStore runStore,
             RunEventBus eventBus,
             WorkspaceManager workspaceManager,
             SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
+            ModelProvider provider
+    ) {
+        this(
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                sandboxExecutor,
+                conversationStore,
+                Config.getMaxConcurrentRuns(),
+                Config.getMaxToolSteps(),
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
+                provider
+        );
+    }
+
+    /**
+     * Everything the service runs on, and the provider it calls. This is the one place the invariants
+     * are checked; every other constructor ends up here.
+     */
+    LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
             int maxConcurrentRuns,
             int maxToolSteps,
             Duration runWallClock,
             Clock clock,
-            BackoffSleeper sleeper,
-            DoubleSupplier jitterSource,
-            ConversationStore conversationStore,
-            StubModelSettings stubModel
+            ModelProvider provider
     ) {
         if (maxConcurrentRuns < 1) {
             throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
@@ -488,9 +255,11 @@ public class LLMService {
         if (runWallClock == null || runWallClock.isZero() || runWallClock.isNegative()) {
             throw new IllegalArgumentException("runWallClock must be positive");
         }
-        this.httpClient = httpClient;
+        if (provider == null) {
+            throw new IllegalArgumentException("modelProvider must not be null");
+        }
         this.mapper = new ObjectMapper();
-        this.apiKey = apiKey;
+        this.provider = provider;
         this.toolRegistry = toolRegistry;
         this.runStore = runStore;
         this.eventBus = eventBus;
@@ -506,9 +275,6 @@ public class LLMService {
         this.compactor = new ConversationCompactor(Config.getConversationHistoryTokenBudget());
         this.runSemaphore = new Semaphore(maxConcurrentRuns);
         this.maxConcurrentRuns = maxConcurrentRuns;
-        this.stubModel = stubModel;
-        this.sleeper = sleeper != null ? sleeper : Thread::sleep;
-        this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
     }
 
     /** Whether model calls stream their output to watchers. Off until the application turns it on. */
@@ -953,11 +719,9 @@ public class LLMService {
         ActiveRun active = new ActiveRun();
         activeRuns.put(record.runId, active);
         long deadlineMs = clock.millis() + runWallClock.toMillis();
-        activeDeadlineMs.set(deadlineMs);
-        if (streamModelOutput && stubModel == null) {
-            String streamRunId = record.runId;
-            activeDeltaSink.set((kind, text) -> eventBus.publishDelta(streamRunId, kind, text));
-        }
+        java.util.function.BiConsumer<String, String> deltaSink = streamModelOutput
+                ? (kind, text) -> eventBus.publishDelta(record.runId, kind, text)
+                : null;
         try {
             while (record.step < maxToolSteps) {
                 if (active.cancelled.get()) {
@@ -992,32 +756,30 @@ public class LLMService {
                         null
                 ));
 
-                ObjectNode body = mapper.createObjectNode();
-                body.put("model", modelName());
-                body.put("instructions", INSTRUCTIONS);
-                String effort = reasoningEffort();
-                if (effort != null && !effort.isBlank()) {
-                    ObjectNode reasoning = body.putObject("reasoning");
-                    reasoning.put("effort", effort.trim());
-                    reasoning.put("summary", "auto");
-                }
-                if (!toolRegistry.isEmpty()) {
-                    body.set("tools", toolRegistry.toToolsJson(mapper));
-                }
-                String reqMeta = modelName();
+                String reqMeta = provider.modelName();
+                JsonNode seedInput = null;
+                JsonNode toolOutputs = null;
                 if (record.lastResponseId == null) {
-                    setSeedInput(body, record);
+                    seedInput = seedInputFor(record);
                 } else {
-                    body.put("previous_response_id", record.lastResponseId);
-                    body.set("input", pendingOutputs);
+                    toolOutputs = pendingOutputs;
                     reqMeta = "previous_response_id " + record.lastResponseId;
                 }
+                ModelRequest modelRequest = new ModelRequest(
+                        INSTRUCTIONS,
+                        toolRegistry.isEmpty() ? null : toolRegistry.toToolsJson(mapper),
+                        seedInput,
+                        record.lastResponseId,
+                        toolOutputs,
+                        new ModelRequest.Deadline(deadlineMs, runWallClock.toSeconds(), clock::millis),
+                        deltaSink
+                );
 
                 long reqStart = clock.millis();
                 if (record.firstModelCallAt == 0L) {
                     record.firstModelCallAt = reqStart;
                 }
-                JsonNode root = sendResponsesRequest(body);
+                ModelReply reply = provider.call(modelRequest);
                 eventBus.clearPartial(record.runId);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
@@ -1025,9 +787,8 @@ public class LLMService {
                     return failCancelled(record);
                 }
 
-                JsonNode usage = root.path("usage");
-                Integer tokensIn = usage.has("input_tokens") ? usage.path("input_tokens").asInt() : null;
-                Integer tokensOut = usage.has("output_tokens") ? usage.path("output_tokens").asInt() : null;
+                Integer tokensIn = reply.inputTokens();
+                Integer tokensOut = reply.outputTokens();
                 if (tokensIn != null) {
                     record.totalTokens += tokensIn;
                 }
@@ -1050,10 +811,10 @@ public class LLMService {
                         null
                 ));
 
-                List<ToolCall> nextCalls = extractToolCalls(root);
+                List<ToolCall> nextCalls = reply.toolCalls();
 
                 if (nextCalls.isEmpty()) {
-                    record.finalResponse = extractOutputText(root);
+                    record.finalResponse = outputTextOrFail(reply.outputText());
                     record.currentToolCalls = new ArrayList<>();
                     emitEvent(record, new TraceEvent(
                             clock.millis(),
@@ -1078,7 +839,7 @@ public class LLMService {
                     return new RunResult(record.runId, record.finalResponse);
                 }
 
-                record.lastResponseId = root.path("id").asText();
+                record.lastResponseId = reply.responseId();
                 record.currentToolCalls = nextCalls;
                 for (ToolCall tc : nextCalls) {
                     emitEvent(record, buildToolTraceEvent(tc, null));
@@ -1118,8 +879,6 @@ public class LLMService {
             recordTurnOutcome(record);
             throw e;
         } finally {
-            activeDeadlineMs.remove();
-            activeDeltaSink.remove();
             eventBus.clearPartial(record.runId);
             activeRuns.remove(record.runId, active);
         }
@@ -1154,246 +913,6 @@ public class LLMService {
         saveState(record);
         recordTurnOutcome(record);
         throw new CancellationException("Run cancelled by user");
-    }
-
-    protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-        if (stubModel != null) {
-            return stubResponse();
-        }
-
-        java.util.function.BiConsumer<String, String> sink = activeDeltaSink.get();
-        if (sink != null) {
-            return streamResponsesRequest(body, sink);
-        }
-
-        Long deadline = activeDeadlineMs.get();
-        long remainingMs = deadline != null ? Math.max(1L, deadline - clock.millis()) : 60_000L;
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(RESPONSES_URI)
-                .timeout(Duration.ofMillis(Math.min(60_000L, Math.max(1_000L, remainingMs))))
-                .header("Authorization", "Bearer " + apiKey)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)))
-                .build();
-
-        for (int attempt = 0; ; attempt++) {
-            if (deadline != null && clock.millis() >= deadline) {
-                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
-            }
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            int status = response.statusCode();
-
-            if (status >= 200 && status < 300) {
-                return mapper.readTree(response.body());
-            }
-
-            if (!RETRYABLE_STATUS_CODES.contains(status) || attempt >= MAX_HTTP_RETRIES) {
-                throw new RuntimeException(
-                        "OpenAI API error (" + status + "): " + response.body()
-                );
-            }
-
-            long delayMs = computeBackoffMs(attempt, response);
-            if (deadline != null && clock.millis() + delayMs >= deadline) {
-                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
-            }
-            try {
-                sleeper.sleep(delayMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw e;
-            }
-        }
-    }
-
-    /**
-     * The same call with stream=true: the model's text and reasoning go to the sink as they arrive,
-     * and the finished response object (the same shape the plain call returns) is the result. A
-     * stream that ends without a finished response is an error, never a half answer.
-     */
-    private JsonNode streamResponsesRequest(ObjectNode body, java.util.function.BiConsumer<String, String> sink)
-            throws Exception {
-        ObjectNode streamBody = body.deepCopy();
-        streamBody.put("stream", true);
-
-        Long deadline = activeDeadlineMs.get();
-        long remainingMs = deadline != null ? Math.max(1L, deadline - clock.millis()) : 60_000L;
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(RESPONSES_URI)
-                .timeout(Duration.ofMillis(Math.min(60_000L, Math.max(1_000L, remainingMs))))
-                .header("Authorization", "Bearer " + apiKey)
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream")
-                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(streamBody)))
-                .build();
-
-        for (int attempt = 0; ; attempt++) {
-            if (deadline != null && clock.millis() >= deadline) {
-                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
-            }
-            HttpResponse<InputStream> response = sendStreamingRequest(request);
-            int status = response.statusCode();
-
-            if (status >= 200 && status < 300) {
-                try (InputStream in = response.body()) {
-                    return readResponseStream(in, sink, deadline);
-                }
-            }
-
-            String errorBody;
-            try (InputStream in = response.body()) {
-                errorBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            }
-            if (!RETRYABLE_STATUS_CODES.contains(status) || attempt >= MAX_HTTP_RETRIES) {
-                throw new RuntimeException("OpenAI API error (" + status + "): " + errorBody);
-            }
-            long delayMs = computeBackoffMs(attempt, response);
-            if (deadline != null && clock.millis() + delayMs >= deadline) {
-                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
-            }
-            try {
-                sleeper.sleep(delayMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw e;
-            }
-        }
-    }
-
-    /** The streaming send, separate so a test can hand back a canned event stream. */
-    protected HttpResponse<InputStream> sendStreamingRequest(HttpRequest request) throws Exception {
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-    }
-
-    /** Reads server-sent events from a Responses API stream and returns the finished response object. */
-    JsonNode readResponseStream(InputStream in, java.util.function.BiConsumer<String, String> sink, Long deadline)
-            throws IOException {
-        BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-        StringBuilder data = new StringBuilder();
-        JsonNode finished = null;
-        String line;
-        while ((line = reader.readLine()) != null) {
-            if (deadline != null && clock.millis() >= deadline) {
-                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
-            }
-            if (line.isEmpty()) {
-                JsonNode done = handleStreamEvent(data.toString(), sink);
-                data.setLength(0);
-                if (done != null) {
-                    finished = done;
-                }
-            } else if (line.startsWith("data:")) {
-                if (data.length() > 0) {
-                    data.append('\n');
-                }
-                data.append(line.substring(5).stripLeading());
-            }
-        }
-        if (data.length() > 0) {
-            JsonNode done = handleStreamEvent(data.toString(), sink);
-            if (done != null) {
-                finished = done;
-            }
-        }
-        if (finished == null) {
-            throw new RuntimeException("The model stream ended without a completed response");
-        }
-        return finished;
-    }
-
-    private JsonNode handleStreamEvent(String data, java.util.function.BiConsumer<String, String> sink)
-            throws IOException {
-        if (data.isBlank() || "[DONE]".equals(data.trim())) {
-            return null;
-        }
-        JsonNode event = mapper.readTree(data);
-        switch (event.path("type").asText()) {
-            case "response.output_text.delta" -> sink.accept("text", event.path("delta").asText(""));
-            case "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
-                    sink.accept("reasoning", event.path("delta").asText(""));
-            case "response.completed", "response.incomplete" -> {
-                return event.path("response");
-            }
-            case "response.failed" -> throw new RuntimeException(
-                    "OpenAI API error: " + event.path("response").path("error").path("message").asText("response failed"));
-            case "error" -> throw new RuntimeException(
-                    "OpenAI API error: " + event.path("message").asText(event.path("error").path("message").asText("stream error")));
-            default -> { }
-        }
-        return null;
-    }
-
-    /**
-     * The stub provider's answer: the shape the real Responses API returns, after a fixed wait, with
-     * a fixed token count, so a load test measures this service and nothing upstream of it.
-     */
-    private JsonNode stubResponse() throws InterruptedException {
-        try {
-            sleeper.sleep(stubModel.delayMs());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw e;
-        }
-
-        ObjectNode root = mapper.createObjectNode();
-        root.put("id", "resp_stub_" + stubCalls.incrementAndGet());
-        root.put("object", "response");
-        root.put("status", "completed");
-        ObjectNode message = root.putArray("output").addObject();
-        message.put("type", "message");
-        message.put("role", "assistant");
-        message.putArray("content").addObject()
-                .put("type", "output_text")
-                .put("text", STUB_RESPONSE_TEXT);
-        ObjectNode usage = root.putObject("usage");
-        usage.put("input_tokens", stubModel.inputTokens());
-        usage.put("output_tokens", stubModel.outputTokens());
-        usage.put("total_tokens", stubModel.inputTokens() + stubModel.outputTokens());
-        return root;
-    }
-
-    private long computeBackoffMs(int attempt, HttpResponse<?> response) {
-        long windowMs = INITIAL_BACKOFF_MS << attempt;
-        long halfWindowMs = windowMs / 2;
-        double sample = Math.max(0.0, Math.min(1.0, jitterSource.getAsDouble()));
-        long jitteredMs = halfWindowMs + Math.round(sample * (windowMs - halfWindowMs));
-
-        if (response.statusCode() == 429) {
-            long retryAfterMs = parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(null));
-            if (retryAfterMs > jitteredMs) {
-                return Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
-            }
-        }
-        return jitteredMs;
-    }
-
-    private static long parseRetryAfterMs(String headerValue) {
-        if (headerValue == null || headerValue.isBlank()) {
-            return 0L;
-        }
-        try {
-            long seconds = Long.parseLong(headerValue.trim());
-            return seconds > 0 ? seconds * 1000L : 0L;
-        } catch (NumberFormatException ignored) {
-            return 0L;
-        }
-    }
-
-    private List<ToolCall> extractToolCalls(JsonNode root) {
-        List<ToolCall> calls = new ArrayList<>();
-        for (JsonNode item : root.path("output")) {
-            if (!"function_call".equals(item.path("type").asText())) {
-                continue;
-            }
-            calls.add(new ToolCall(
-                    item.path("call_id").asText(),
-                    item.path("name").asText(),
-                    item.path("arguments").asText("{}"),
-                    ToolCallStatus.PENDING,
-                    null
-            ));
-        }
-        return calls;
     }
 
     private ArrayNode executeAndCheckpointToolCalls(
@@ -1544,10 +1063,9 @@ public class LLMService {
      * A conversation that will not load, or a turn with nothing behind it, falls back to the prompt on
      * its own rather than failing the run over history.
      */
-    private void setSeedInput(ObjectNode body, RunRecord record) {
+    private JsonNode seedInputFor(RunRecord record) {
         if (record.conversationId == null || record.turnId == null) {
-            body.put("input", record.prompt);
-            return;
+            return mapper.getNodeFactory().textNode(record.prompt);
         }
         List<Turn> prior;
         try {
@@ -1555,12 +1073,10 @@ public class LLMService {
         } catch (RuntimeException e) {
             System.err.println("Could not read the history of conversation " + record.conversationId
                     + ": " + e.getMessage());
-            body.put("input", record.prompt);
-            return;
+            return mapper.getNodeFactory().textNode(record.prompt);
         }
         if (prior.isEmpty()) {
-            body.put("input", record.prompt);
-            return;
+            return mapper.getNodeFactory().textNode(record.prompt);
         }
 
         ConversationCompactor.Compaction compaction = compactor.compact(prior);
@@ -1573,7 +1089,7 @@ public class LLMService {
             items.add(messageItem("assistant", turn.response()));
         }
         items.add(messageItem("user", record.prompt));
-        body.set("input", items);
+        return items;
     }
 
     private ObjectNode messageItem(String role, String text) {
@@ -1638,17 +1154,12 @@ public class LLMService {
         }
     }
 
-    private String extractOutputText(JsonNode root) {
-        for (JsonNode item : root.path("output")) {
-            if ("message".equals(item.path("type").asText())) {
-                for (JsonNode content : item.path("content")) {
-                    if ("output_text".equals(content.path("type").asText())) {
-                        return content.path("text").asText();
-                    }
-                }
-            }
+    /** A reply with no tool calls has to carry text; anything else is a failed run, not an empty one. */
+    private static String outputTextOrFail(String text) {
+        if (text == null) {
+            throw new RuntimeException("No text returned by OpenAI");
         }
-        throw new RuntimeException("No text returned by OpenAI");
+        return text;
     }
 
     /**
@@ -1668,19 +1179,6 @@ public class LLMService {
      * and answer questions about them, but a command that would need a container fails here instead
      * of reporting exit code 0 for work that never happened.
      */
-    /**
-     * The model a run calls. Configurable so a run can use a model that reasons, and overridable in a
-     * test so the request body can be checked without reaching the network.
-     */
-    protected String modelName() {
-        return Config.getModelName();
-    }
-
-    /** The reasoning effort the request asks for; null means the request says nothing about reasoning. */
-    protected String reasoningEffort() {
-        return Config.getReasoningEffort();
-    }
-
     static SandboxExecutor noopSandboxExecutor() {
         return new SandboxExecutor() {
             @Override

@@ -21,6 +21,7 @@ import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
+import com.agent.app.services.ModelProviders;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.DockerSandboxExecutor;
 import com.agent.app.tools.HostFetchTools;
@@ -89,7 +90,14 @@ public class App {
         reapOrphanedSandboxes(runStore, sandboxExecutor);
         migrateLegacyRuns(runStore, conversationStore, workspaces);
         pruneExpiredWorkspaces(runStore, workspaces);
-        LLMService llmService = new LLMService(tools, runStore, workspaces, sandboxExecutor, conversationStore);
+        LLMService llmService = new LLMService(
+                tools,
+                runStore,
+                workspaces,
+                sandboxExecutor,
+                conversationStore,
+                ModelProviders.fromConfig()
+        );
         llmService.enableModelStreaming(Config.isStreamModelOutput());
         Router router = new Router();
 

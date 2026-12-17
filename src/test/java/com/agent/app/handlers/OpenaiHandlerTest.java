@@ -10,7 +10,9 @@ import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
+import com.agent.app.services.CannedModelProvider;
 import com.agent.app.services.LLMService;
+import com.agent.app.services.OpenAiModelProvider;
 import com.agent.app.services.LLMService.RunCapacityException;
 import com.agent.app.services.LLMService.RunResult;
 import com.agent.app.tools.Tool;
@@ -235,13 +237,9 @@ class OpenaiHandlerTest {
         CountDownLatch step1Entered = new CountDownLatch(1);
         CountDownLatch allowProceed = new CountDownLatch(1);
 
-        LLMService service = new LLMService(null, "test-key", registry, store) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
+                if (calls.incrementAndGet() == 1) {
                     step1Entered.countDown();
                     assertTrue(allowProceed.await(5, TimeUnit.SECONDS));
                     return mapper.readTree("""
@@ -263,8 +261,7 @@ class OpenaiHandlerTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);
@@ -346,13 +343,14 @@ class OpenaiHandlerTest {
         java.io.PipedInputStream modelIn = new java.io.PipedInputStream(modelOut, 1 << 16);
         CountDownLatch streamOpened = new CountDownLatch(1);
 
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store) {
+        OpenAiModelProvider model = new OpenAiModelProvider(null, "test-key", "test-model", null, ms -> {}, () -> 0.5) {
             @Override
             protected java.net.http.HttpResponse<java.io.InputStream> sendStreamingRequest(java.net.http.HttpRequest request) {
                 streamOpened.countDown();
                 return new PipedStreamResponse(request, modelIn);
             }
         };
+        LLMService service = new LLMService(new ToolRegistry(), store, model);
         service.enableModelStreaming(true);
 
         Router router = new Router();
@@ -685,7 +683,7 @@ class OpenaiHandlerTest {
     @Test
     void aStreamWritesTheResponseHeadBeforeAnyFrame() throws Exception {
         com.agent.app.runs.RunRecord record = new com.agent.app.runs.RunRecord("run-head", "prompt");
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), new com.agent.app.runs.RunStore() {
+        LLMService service = new LLMService(new ToolRegistry(), new com.agent.app.runs.RunStore() {
             @Override
             public void save(com.agent.app.runs.RunRecord toSave) {}
 
@@ -693,7 +691,9 @@ class OpenaiHandlerTest {
             public java.util.Optional<com.agent.app.runs.RunRecord> load(String runId) {
                 return java.util.Optional.of(record);
             }
-        }) {
+        }, new CannedModelProvider(body -> {
+            throw new IllegalStateException("no model call expected");
+        })) {
             @Override
             public AutoCloseable subscribeRun(String runId, java.util.function.Consumer<com.agent.app.runs.RunRecord> listener) {
                 // The update lands the moment the stream subscribes, which is before the head is out.
@@ -748,7 +748,7 @@ class OpenaiHandlerTest {
 
     private static class StubLLMService extends LLMService {
         StubLLMService() {
-            super(null, "test-key", new ToolRegistry(), new com.agent.app.runs.RunStore() {
+            super(new ToolRegistry(), new com.agent.app.runs.RunStore() {
                 @Override
                 public void save(com.agent.app.runs.RunRecord record) {}
 
@@ -756,7 +756,9 @@ class OpenaiHandlerTest {
                 public java.util.Optional<com.agent.app.runs.RunRecord> load(String runId) {
                     return java.util.Optional.empty();
                 }
-            });
+            }, new CannedModelProvider(body -> {
+                throw new IllegalStateException("no model call expected");
+            }));
         }
     }
 }

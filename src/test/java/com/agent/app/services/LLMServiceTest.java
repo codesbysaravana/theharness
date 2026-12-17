@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.agent.app.conversations.InMemoryConversationStore;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
@@ -96,17 +97,7 @@ class LLMServiceTest {
         };
 
         List<ObjectNode> requests = new ArrayList<>();
-        LLMService service = new LLMService(
-                null,
-                "test-key",
-                registry,
-                new FileRunStore(tempDir.resolve("runs")),
-                new RunEventBus(),
-                workspaces,
-                fakeExecutor
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(registry, new FileRunStore(tempDir.resolve("runs")), new RunEventBus(), workspaces, fakeExecutor, new CannedModelProvider(body -> {
                 requests.add(body);
                 if (requests.size() == 1) {
                     return mapper.readTree("""
@@ -136,8 +127,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = service.start("run-1", "list the workspace");
 
@@ -148,7 +138,9 @@ class LLMServiceTest {
     @Test
     void generateAsyncRunsOnVirtualThread() {
         AtomicBoolean ranOnVirtualThread = new AtomicBoolean(false);
-        LLMService service = new LLMService(null, "test-key") {
+        LLMService service = new LLMService(new CannedModelProvider(body -> {
+            throw new IllegalStateException("this test overrides generate(), so no model call happens");
+        })) {
             @Override
             public String generate(String prompt) {
                 ranOnVirtualThread.set(Thread.currentThread().isVirtual());
@@ -164,7 +156,9 @@ class LLMServiceTest {
 
     @Test
     void generateAsyncWrapsFailuresInCompletionException() {
-        LLMService service = new LLMService(null, "test-key") {
+        LLMService service = new LLMService(new CannedModelProvider(body -> {
+            throw new IllegalStateException("this test overrides generate(), so no model call happens");
+        })) {
             @Override
             public String generate(String prompt) {
                 throw new IllegalArgumentException("bad prompt");
@@ -189,9 +183,7 @@ class LLMServiceTest {
         ));
 
         List<ObjectNode> capturedRequests = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", registry) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(registry, new CannedModelProvider(body -> {
                 capturedRequests.add(body);
                 if (capturedRequests.size() == 1) {
                     return mapper.readTree("""
@@ -221,8 +213,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         String reply = service.generate("What is 2 + 3?");
 
@@ -241,9 +232,7 @@ class LLMServiceTest {
         registry.register(new Tool("add", "Adds two numbers", null, args -> "5"));
 
         List<ObjectNode> capturedRequests = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", registry) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(registry, new CannedModelProvider(body -> {
                 capturedRequests.add(body);
                 if (capturedRequests.size() == 1) {
                     return mapper.readTree("""
@@ -263,8 +252,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         service.generate("What is in this repository?");
 
@@ -298,13 +286,9 @@ class LLMServiceTest {
                 }
         ));
 
-        LLMService service = new LLMService(null, "test-key", registry, store) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
+                if (calls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_1",
@@ -322,8 +306,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = service.start("ping");
 
@@ -346,14 +329,10 @@ class LLMServiceTest {
         ));
 
         List<ObjectNode> capturedRequests = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", registry, store) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
                 capturedRequests.add(body);
-                calls++;
-                if (calls == 1) {
+                if (calls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_1",
@@ -371,8 +350,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = service.start("What is in this repository?");
 
@@ -421,9 +399,7 @@ class LLMServiceTest {
         store.save(crashed);
 
         List<ObjectNode> capturedRequests = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", registry, store) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
                 capturedRequests.add(body);
                 return mapper.readTree("""
                         {
@@ -433,8 +409,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult resumed = service.resume("run-123");
 
@@ -459,13 +434,9 @@ class LLMServiceTest {
         store.save(done);
 
         AtomicInteger openAiCalls = new AtomicInteger(0);
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) {
+        LLMService service = new LLMService(new ToolRegistry(), store, new CannedModelProvider(body -> {
                 openAiCalls.incrementAndGet();
-                throw new AssertionError("Should not call OpenAI for completed run");
-            }
-        };
+                throw new AssertionError("Should not call OpenAI for completed run");}));
 
         RunResult result = service.resume("run-done");
 
@@ -495,7 +466,9 @@ class LLMServiceTest {
         );
         store.save(interrupted);
 
-        LLMService service = new LLMService(null, "test-key", registry, store);
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
+            throw new IllegalStateException("no model call expected: the run stops on the interrupted tool call");
+        }));
 
         assertThrows(IllegalStateException.class, () -> service.resume("run-interrupted"));
         assertEquals(0, toolRuns.get());
@@ -524,10 +497,9 @@ class LLMServiceTest {
         );
         store.save(interrupted);
 
-        LLMService service = new LLMService(null, "test-key", registry, store) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                return mapper.readTree("""
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
+                        return mapper.readTree("""
                         {
                           "id": "resp_2",
                           "output": [
@@ -535,8 +507,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = service.resume("run-retry", true);
 
@@ -555,13 +526,9 @@ class LLMServiceTest {
         }));
 
         FileRunStore storeBeforeRestart = new FileRunStore(tempDir);
-        LLMService crashedService = new LLMService(null, "test-key", registry, storeBeforeRestart) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        AtomicInteger calls = new AtomicInteger();
+        LLMService crashedService = new LLMService(registry, storeBeforeRestart, new CannedModelProvider(body -> {
+                if (calls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_1",
@@ -571,9 +538,7 @@ class LLMServiceTest {
                             }
                             """);
                 }
-                throw new RuntimeException("Simulated process crash before second OpenAI response");
-            }
-        };
+                throw new RuntimeException("Simulated process crash before second OpenAI response");}));
 
         assertThrows(RuntimeException.class, () -> crashedService.start("Add 2 and 3"));
         assertEquals(1, addCalls.get());
@@ -591,9 +556,7 @@ class LLMServiceTest {
                     .replace(".json", "");
         }
 
-        LLMService restartedService = new LLMService(null, "test-key", registry, storeAfterRestart) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService restartedService = new LLMService(registry, storeAfterRestart, new CannedModelProvider(body -> {
                 assertEquals("resp_1", body.path("previous_response_id").asText());
                 assertEquals("5", body.path("input").get(0).path("output").asText());
                 return mapper.readTree("""
@@ -604,8 +567,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult resumed = restartedService.resume(savedRunId);
 
@@ -623,13 +585,9 @@ class LLMServiceTest {
             return "ok";
         }));
 
-        LLMService service = new LLMService(null, "test-key", registry, testStore(new HashMap<>())) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(registry, testStore(new HashMap<>()), new CannedModelProvider(body -> {
+                if (calls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_1",
@@ -647,8 +605,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = service.start("run-ctx-99", "check context");
 
@@ -669,21 +626,9 @@ class LLMServiceTest {
         }));
 
         FileRunStore storeBeforeCrash = new FileRunStore(runsDir);
-        LLMService crashingService = new LLMService(
-                null,
-                "test-key",
-                registry,
-                storeBeforeCrash,
-                new RunEventBus(),
-                new WorkspaceManager(workspacesRoot),
-                null
-        ) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        AtomicInteger calls = new AtomicInteger();
+        LLMService crashingService = new LLMService(registry, storeBeforeCrash, new RunEventBus(), new WorkspaceManager(workspacesRoot), null, new CannedModelProvider(body -> {
+                if (calls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_1",
@@ -693,30 +638,16 @@ class LLMServiceTest {
                             }
                             """);
                 }
-                throw new RuntimeException("Crash before step 2");
-            }
-        };
+                throw new RuntimeException("Crash before step 2");}));
 
         assertThrows(RuntimeException.class, () -> crashingService.start("run-box", "create file"));
         assertEquals(null, storeBeforeCrash.load("run-box").orElseThrow().containerId,
                 "durable RunRecord should not depend on containerId");
 
         FileRunStore storeAfterRestart = new FileRunStore(runsDir);
-        LLMService resumedService = new LLMService(
-                null,
-                "test-key",
-                registry,
-                storeAfterRestart,
-                new RunEventBus(),
-                new WorkspaceManager(workspacesRoot),
-                null
-        ) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        AtomicInteger resumedCalls = new AtomicInteger();
+        LLMService resumedService = new LLMService(registry, storeAfterRestart, new RunEventBus(), new WorkspaceManager(workspacesRoot), null, new CannedModelProvider(body -> {
+                if (resumedCalls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_2",
@@ -734,8 +665,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = resumedService.resume("run-box");
 
@@ -774,11 +704,8 @@ class LLMServiceTest {
         CountDownLatch inFlight = new CountDownLatch(1);
         CountDownLatch allowFinish = new CountDownLatch(1);
 
-        LLMService service = new LLMService(null, "test-key", registry, store) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                inFlight.countDown();
-                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+        LLMService service = new LLMService(registry, store, new CannedModelProvider(body -> {
+                inFlight.countDown();assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
                 return mapper.readTree("""
                         {
                           "id": "resp_2",
@@ -787,8 +714,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         CompletableFuture<RunResult> first = service.resumeAsync("run-concurrent");
         assertTrue(inFlight.await(5, TimeUnit.SECONDS));
@@ -814,11 +740,8 @@ class LLMServiceTest {
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch allowFinish = new CountDownLatch(1);
 
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                entered.countDown();
-                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+        LLMService service = new LLMService(new ToolRegistry(), store, 1, new CannedModelProvider(body -> {
+                entered.countDown();assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
                 return mapper.readTree("""
                         {
                           "id": "resp_1",
@@ -827,8 +750,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         service.configureQueue(0, Duration.ofSeconds(1));
         CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
@@ -855,11 +777,8 @@ class LLMServiceTest {
         CountDownLatch allowFinish = new CountDownLatch(1);
         List<String> order = java.util.Collections.synchronizedList(new ArrayList<>());
 
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                // One run at a time, so the order the model is called in is the order the queue
-                // dispatched in. Completion order would be a race between two threads and is not
+        LLMService service = new LLMService(new ToolRegistry(), store, 1, new CannedModelProvider(body -> {
+                // One run at a time, so the order the model is called in is the order the queue// dispatched in. Completion order would be a race between two threads and is not
                 // what arrival order means.
                 String bodyText = body.toString();
                 if (bodyText.contains("queued-two")) {
@@ -873,8 +792,7 @@ class LLMServiceTest {
                         { "id": "resp_1", "output": [
                           { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
                         """);
-            }
-        };
+                }));
         service.configureQueue(2, Duration.ofSeconds(10));
 
         CompletableFuture<RunResult> first = service.startAsync("run-1", "first-one");
@@ -913,17 +831,13 @@ class LLMServiceTest {
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch allowFinish = new CountDownLatch(1);
 
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                entered.countDown();
-                assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
+        LLMService service = new LLMService(new ToolRegistry(), store, 1, new CannedModelProvider(body -> {
+                entered.countDown();assertTrue(allowFinish.await(5, TimeUnit.SECONDS));
                 return mapper.readTree("""
                         { "id": "resp_1", "output": [
                           { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
                         """);
-            }
-        };
+                }));
         service.configureQueue(4, Duration.ofMillis(300));
 
         CompletableFuture<RunResult> first = service.startAsync("run-1", "hi");
@@ -947,12 +861,13 @@ class LLMServiceTest {
     }
 
     private LLMService streamingService(RunStore store, String body, int status) {
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
+        OpenAiModelProvider model = new OpenAiModelProvider(null, "test-key", "test-model", null, millis -> {}, () -> 0.5) {
             @Override
             protected HttpResponse<InputStream> sendStreamingRequest(HttpRequest request) {
                 return new StubStreamResponse(request, status, body);
             }
         };
+        LLMService service = new LLMService(new ToolRegistry(), store, 1, model);
         service.enableModelStreaming(true);
         return service;
     }
@@ -1021,17 +936,17 @@ class LLMServiceTest {
         AtomicInteger attempts = new AtomicInteger(0);
 
         LLMService service = new LLMService(
-                new StubHttpClient(responses, attempts),
-                "test-key",
                 new ToolRegistry(),
                 testStore(new HashMap<>()),
                 new RunEventBus(),
                 null,
                 null,
+                new InMemoryConversationStore(),
                 2,
                 12,
-                sleeps::add,
-                () -> 0.5
+                Duration.ofMinutes(5),
+                Clock.systemUTC(),
+                new OpenAiModelProvider(new StubHttpClient(responses, attempts), "test-key", "test-model", null, sleeps::add, () -> 0.5)
         );
 
         RunResult result = service.start("run-retry", "hello");
@@ -1051,17 +966,17 @@ class LLMServiceTest {
         List<Long> sleeps = new ArrayList<>();
         AtomicInteger attempts503 = new AtomicInteger(0);
         LLMService retryExhaustedService = new LLMService(
-                new StubHttpClient(fiveOhThrees, attempts503),
-                "test-key",
                 new ToolRegistry(),
                 testStore(new HashMap<>()),
                 new RunEventBus(),
                 null,
                 null,
+                new InMemoryConversationStore(),
                 2,
                 12,
-                sleeps::add,
-                () -> 0.0
+                Duration.ofMinutes(5),
+                Clock.systemUTC(),
+                new OpenAiModelProvider(new StubHttpClient(fiveOhThrees, attempts503), "test-key", "test-model", null, sleeps::add, () -> 0.0)
         );
 
         RuntimeException err503 = assertThrows(RuntimeException.class,
@@ -1076,17 +991,17 @@ class LLMServiceTest {
         List<Long> noSleeps = new ArrayList<>();
         AtomicInteger attempts400 = new AtomicInteger(0);
         LLMService fastFailService = new LLMService(
-                new StubHttpClient(fourHundreds, attempts400),
-                "test-key",
                 new ToolRegistry(),
                 testStore(new HashMap<>()),
                 new RunEventBus(),
                 null,
                 null,
+                new InMemoryConversationStore(),
                 2,
                 12,
-                noSleeps::add,
-                () -> 0.5
+                Duration.ofMinutes(5),
+                Clock.systemUTC(),
+                new OpenAiModelProvider(new StubHttpClient(fourHundreds, attempts400), "test-key", "test-model", null, noSleeps::add, () -> 0.5)
         );
 
         RuntimeException err400 = assertThrows(RuntimeException.class,
@@ -1121,21 +1036,9 @@ class LLMServiceTest {
             return "exit_code: 0\nline 1\nline 2\n";
         }));
 
-        LLMService service = new LLMService(
-                null,
-                "test-key",
-                registry,
-                trackingStore,
-                new RunEventBus(),
-                new WorkspaceManager(tempDir.resolve("workspaces")),
-                null
-        ) {
-            int calls = 0;
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                calls++;
-                if (calls == 1) {
+        AtomicInteger calls = new AtomicInteger();
+        LLMService service = new LLMService(registry, trackingStore, new RunEventBus(), new WorkspaceManager(tempDir.resolve("workspaces")), null, new CannedModelProvider(body -> {
+                if (calls.incrementAndGet() == 1) {
                     return mapper.readTree("""
                             {
                               "id": "resp_1",
@@ -1155,8 +1058,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         RunResult result = service.start("run-stream", "stream please");
         assertEquals("done", result.response());
@@ -1196,18 +1098,8 @@ class LLMServiceTest {
             @Override public int sweepOrphans(java.util.Set<String> liveRunIds) { return 0; }
         };
 
-        LLMService service = new LLMService(
-                null,
-                "test-key",
-                registry,
-                store,
-                new RunEventBus(),
-                new WorkspaceManager(tempDir.resolve("workspaces")),
-                fakeExec
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                return mapper.readTree("""
+        LLMService service = new LLMService(registry, store, new RunEventBus(), new WorkspaceManager(tempDir.resolve("workspaces")), fakeExec, new CannedModelProvider(body -> {
+                        return mapper.readTree("""
                         {
                           "id": "resp_1",
                           "output": [
@@ -1215,8 +1107,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         CompletableFuture<RunResult> future = service.startAsync("run-cancel-1", "hang", "user-a");
         assertTrue(inTool.await(5, TimeUnit.SECONDS));
@@ -1258,18 +1149,8 @@ class LLMServiceTest {
             @Override public int sweepOrphans(java.util.Set<String> liveRunIds) { return 0; }
         };
 
-        LLMService service = new LLMService(
-                null,
-                "test-key",
-                registry,
-                store,
-                new RunEventBus(),
-                new WorkspaceManager(tempDir.resolve("workspaces")),
-                fakeExec
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
-                return mapper.readTree("""
+        LLMService service = new LLMService(registry, store, new RunEventBus(), new WorkspaceManager(tempDir.resolve("workspaces")), fakeExec, new CannedModelProvider(body -> {
+                        return mapper.readTree("""
                         {
                           "id": "resp_1",
                           "output": [
@@ -1277,8 +1158,7 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                }));
 
         CompletableFuture<RunResult> future = service.startAsync("run-cancel-2", "hang", "user-a");
         assertTrue(inTool.await(5, TimeUnit.SECONDS));
@@ -1298,21 +1178,13 @@ class LLMServiceTest {
     @Test
     void theModelNameComesFromConfigNotALiteral() throws Exception {
         List<String> models = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry()) {
-            @Override
-            protected String modelName() {
-                return "a-reasoning-model";
-            }
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(new ToolRegistry(), new CannedModelProvider("a-reasoning-model", null, body -> {
                 models.add(body.path("model").asText());
                 return mapper.readTree("""
                         { "id": "resp_1", "output": [
                           { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
                         """);
-            }
-        };
+                }));
 
         assertEquals("ok", service.startAsync("run-model", "hi", "user-a").get(5, TimeUnit.SECONDS).response());
         assertEquals(List.of("a-reasoning-model"), models, "the request carries the configured model, not a literal");
@@ -1321,21 +1193,13 @@ class LLMServiceTest {
     @Test
     void theRequestAsksForAReasoningSummaryWhenAnEffortIsSet() throws Exception {
         List<JsonNode> bodies = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry()) {
-            @Override
-            protected String reasoningEffort() {
-                return "low";
-            }
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(new ToolRegistry(), new CannedModelProvider("test-model", "low", body -> {
                 bodies.add(body.deepCopy());
                 return mapper.readTree("""
                         { "id": "resp_1", "output": [
                           { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
                         """);
-            }
-        };
+                }));
 
         assertEquals("ok", service.startAsync("run-reasoning", "hi", "user-a").get(5, TimeUnit.SECONDS).response());
         assertEquals("low", bodies.get(0).path("reasoning").path("effort").asText(),
@@ -1347,21 +1211,13 @@ class LLMServiceTest {
     @Test
     void theRequestSaysNothingAboutReasoningWhenNoEffortIsSet() throws Exception {
         List<JsonNode> bodies = new ArrayList<>();
-        LLMService service = new LLMService(null, "test-key", new ToolRegistry()) {
-            @Override
-            protected String reasoningEffort() {
-                return null;
-            }
-
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+        LLMService service = new LLMService(new ToolRegistry(), new CannedModelProvider("test-model", null, body -> {
                 bodies.add(body.deepCopy());
                 return mapper.readTree("""
                         { "id": "resp_1", "output": [
                           { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
                         """);
-            }
-        };
+                }));
 
         assertEquals("ok", service.startAsync("run-noreasoning", "hi", "user-a").get(5, TimeUnit.SECONDS).response());
         assertFalse(bodies.get(0).has("reasoning"),
@@ -1399,22 +1255,18 @@ class LLMServiceTest {
 
         FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
         LLMService service = new LLMService(
-                null,
-                "test-key",
                 registry,
                 store,
                 new RunEventBus(),
                 new WorkspaceManager(tempDir.resolve("workspaces")),
                 null,
+                new InMemoryConversationStore(),
                 2,
                 12,
                 Duration.ofSeconds(10),
                 mutableClock,
-                ms -> {},
-                () -> 0.5
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                new CannedModelProvider(body -> {
+
                 return mapper.readTree("""
                         {
                           "id": "resp_1",
@@ -1423,8 +1275,8 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                })
+        );
 
         RuntimeException err = assertThrows(RuntimeException.class, () -> service.start("run-wall", "loop"));
         assertTrue(err.getMessage().contains("wall-clock limit"));
@@ -1476,22 +1328,18 @@ class LLMServiceTest {
         FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
         AtomicInteger calls = new AtomicInteger();
         LLMService service = new LLMService(
-                null,
-                "test-key",
                 registry,
                 store,
                 new RunEventBus(),
                 workspaces,
                 fakeSandbox,
+                new InMemoryConversationStore(),
                 2,
                 12,
                 Duration.ofMinutes(5),
                 mutableClock,
-                ms -> {},
-                () -> 0.5
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                new CannedModelProvider(body -> {
+
                 now.addAndGet(100L);
                 return calls.incrementAndGet() == 1
                         ? mapper.readTree("""
@@ -1510,8 +1358,8 @@ class LLMServiceTest {
                                   ]
                                 }
                                 """);
-            }
-        };
+                })
+        );
 
         service.start("run-timed", "go");
 
@@ -1536,22 +1384,18 @@ class LLMServiceTest {
 
         FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
         LLMService service = new LLMService(
-                null,
-                "test-key",
                 new ToolRegistry(),
                 store,
                 new RunEventBus(),
                 new WorkspaceManager(tempDir.resolve("workspaces")),
                 null,
+                new InMemoryConversationStore(),
                 2,
                 12,
                 Duration.ofMinutes(5),
                 mutableClock,
-                ms -> {},
-                () -> 0.5
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                new CannedModelProvider(body -> {
+
                 now.addAndGet(40L);
                 return mapper.readTree("""
                         {
@@ -1561,8 +1405,8 @@ class LLMServiceTest {
                           ]
                         }
                         """);
-            }
-        };
+                })
+        );
 
         service.start("run-plain", "hi");
 
@@ -1592,22 +1436,18 @@ class LLMServiceTest {
         FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
         AtomicInteger calls = new AtomicInteger();
         LLMService service = new LLMService(
-                null,
-                "test-key",
                 registry,
                 store,
                 new RunEventBus(),
                 new WorkspaceManager(tempDir.resolve("workspaces")),
                 null,
+                new InMemoryConversationStore(),
                 2,
                 12,
                 Duration.ofMinutes(5),
                 mutableClock,
-                ms -> {},
-                () -> 0.5
-        ) {
-            @Override
-            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                new CannedModelProvider(body -> {
+
                 now.addAndGet(100L);
                 return calls.incrementAndGet() == 1
                         ? mapper.readTree("""
@@ -1626,8 +1466,8 @@ class LLMServiceTest {
                                   ]
                                 }
                                 """);
-            }
-        };
+                })
+        );
 
         service.start("run-timeline", "go");
 
