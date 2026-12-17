@@ -36,6 +36,15 @@ public class Config {
         return (url != null && !url.isBlank()) ? url.replaceAll("/+$", "") : DEFAULT_AUTH_SERVICE_URL;
     }
 
+    /**
+     * The token {@code git_push} uses. Unset means the tool refuses every push: a run never gets to
+     * reach a remote the harness holds no credential for.
+     */
+    public static String getGitPushToken() {
+        String token = get("GIT_PUSH_TOKEN");
+        return token == null || token.isBlank() ? null : token.trim();
+    }
+
     public static String getSandboxImage() {
         return getOrDefault("SANDBOX_IMAGE", "theharness-sandbox:latest");
     }

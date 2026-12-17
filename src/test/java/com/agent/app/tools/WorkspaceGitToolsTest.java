@@ -172,7 +172,7 @@ class WorkspaceGitToolsTest {
         WorkspaceManager workspaces = new WorkspaceManager(tempDir);
         Path workspace = tempDir.resolve("repo");
         Files.createDirectories(workspace);
-        Tool tool = WorkspaceGitTools.createAll(workspaces, runner).get(0);
+        Tool tool = toolNamed(WorkspaceGitTools.createAll(workspaces, runner), WorkspaceGitTools.COMMIT_TOOL);
 
         String out = tool.handler().apply(new Tool.Context("run-fake", workspace),
                 mapper.createObjectNode().put("message", "a message\n\nand a body"));
@@ -210,7 +210,7 @@ class WorkspaceGitToolsTest {
         WorkspaceManager workspaces = new WorkspaceManager(tempDir);
         Path workspace = tempDir.resolve("repo");
         Files.createDirectories(workspace);
-        Tool tool = WorkspaceGitTools.createAll(workspaces, runner).get(0);
+        Tool tool = toolNamed(WorkspaceGitTools.createAll(workspaces, runner), WorkspaceGitTools.COMMIT_TOOL);
 
         String out = tool.handler().apply(new Tool.Context("run-fail", workspace),
                 mapper.createObjectNode().put("message", "a message"));
@@ -356,7 +356,7 @@ class WorkspaceGitToolsTest {
         WorkspaceManager workspaces = new WorkspaceManager(tempDir);
         Path workspace = tempDir.resolve("repo");
         Files.createDirectories(workspace);
-        Tool tool = WorkspaceGitTools.createAll(workspaces, runner).get(1);
+        Tool tool = toolNamed(WorkspaceGitTools.createAll(workspaces, runner), WorkspaceGitTools.DIFF_TOOL);
 
         String out = tool.handler().apply(new Tool.Context("run-huge", workspace), mapper.createObjectNode());
 
@@ -377,7 +377,49 @@ class WorkspaceGitToolsTest {
         return registry.get(WorkspaceGitTools.COMMIT_TOOL);
     }
 
+    @Test
+    void pushRefusesWhenNoTokenIsConfigured() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-push-1");
+        List<List<String>> commands = new ArrayList<>();
+        WorkspaceGitTools.GitRunner runner = (command, environment, timeout) -> {
+            commands.add(command);
+            return new ExecutionResult(0, "", false);
+        };
+        Tool push = toolNamed(WorkspaceGitTools.createAll(workspaces, runner, () -> null), WorkspaceGitTools.PUSH_TOOL);
+
+        String out = push.handler().apply(new Tool.Context("run-push-1", ws), mapper.createObjectNode());
+
+        assertTrue(out.contains("GIT_PUSH_TOKEN"), out);
+        assertTrue(commands.isEmpty(), "no git command runs when the harness holds no push token");
+    }
+
+    @Test
+    void pushSendsTheBranchToARemote() throws Exception {
+        assumeTrue(gitAvailable(), "git is not on the PATH here");
+        Path bare = tempDir.resolve("remote.git");
+        git(tempDir, "init", "-q", "--bare", bare.toString());
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-push-2");
+        git(ws, "init", "-q", "-b", "main");
+        Files.writeString(ws.resolve("a.txt"), "one\n");
+        git(ws, "add", "a.txt");
+        git(ws, "commit", "-q", "-m", "first");
+        git(ws, "remote", "add", "origin", bare.toUri().toString());
+
+        Tool push = toolNamed(WorkspaceGitTools.createAll(workspaces, () -> "test-token"), WorkspaceGitTools.PUSH_TOOL);
+        String out = push.handler().apply(new Tool.Context("run-push-2", ws), mapper.createObjectNode());
+
+        assertTrue(out.startsWith("Pushed main to origin"), out);
+        assertTrue(git(bare, "rev-parse", "--verify", "main").trim().length() > 0,
+                "the branch is on the remote after the push");
+    }
+
     /** Runs git in {@code dir} with a fixed identity, and fails the test when it does not exit 0. */
+    private static Tool toolNamed(List<Tool> tools, String name) {
+        return tools.stream().filter(tool -> name.equals(tool.name())).findFirst().orElseThrow();
+    }
+
     private static String git(Path dir, String... args) throws Exception {
         List<String> command = new ArrayList<>(List.of(
                 "git", "-C", dir.toString(),

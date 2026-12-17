@@ -1,5 +1,6 @@
 package com.agent.app.tools;
 
+import com.agent.app.config.Config;
 import com.agent.app.tools.SandboxExecutor.ExecutionResult;
 import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -19,13 +20,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.concurrent.TimeUnit;
 
 /**
  * The git tools that run on the harness host against the repository inside the run workspace:
- * {@code git_commit} turns what the run staged into one commit, and {@code get_diff} shows what the
- * run changed. Both work offline, both stay inside the workspace, and neither pushes: a push needs
- * credentials the harness does not hold, so that stays a thing a person does.
+ * {@code git_commit} turns what the run staged into one commit, {@code get_diff} shows what the run
+ * changed, and {@code git_push} sends a branch to a remote. All three stay inside the workspace.
+ * {@code git_push} is the only one that leaves the host: it uses the token the harness is configured
+ * with ({@code GIT_PUSH_TOKEN}), refuses when there is none, and hands the token to git through a
+ * temporary askpass helper so it never appears on a command line or in a remote URL.
  *
  * <p>The commit is always attributed to {@value #AUTHOR_NAME} &lt;{@value #AUTHOR_EMAIL}&gt;, set on
  * the command line rather than read from whatever git configuration the host happens to have, so a
@@ -35,6 +39,7 @@ public final class WorkspaceGitTools {
 
     public static final String COMMIT_TOOL = "git_commit";
     public static final String DIFF_TOOL = "get_diff";
+    public static final String PUSH_TOOL = "git_push";
 
     /** Who a commit made by a run belongs to, whatever the host's git config says. */
     public static final String AUTHOR_NAME = "Saravana Priyan";
@@ -57,14 +62,23 @@ public final class WorkspaceGitTools {
     }
 
     public static List<Tool> createAll(WorkspaceManager workspaces) {
-        return createAll(workspaces, WorkspaceGitTools::runGit);
+        return createAll(workspaces, WorkspaceGitTools::runGit, Config::getGitPushToken);
+    }
+
+    static List<Tool> createAll(WorkspaceManager workspaces, Supplier<String> tokenSource) {
+        return createAll(workspaces, WorkspaceGitTools::runGit, tokenSource);
     }
 
     static List<Tool> createAll(WorkspaceManager workspaces, GitRunner runner) {
+        return createAll(workspaces, runner, Config::getGitPushToken);
+    }
+
+    static List<Tool> createAll(WorkspaceManager workspaces, GitRunner runner, Supplier<String> tokenSource) {
         Objects.requireNonNull(workspaces, "workspaces must not be null");
         Objects.requireNonNull(runner, "runner must not be null");
         return List.of(
                 commitTool(workspaces, runner),
+                pushTool(workspaces, runner, tokenSource),
                 diffTool(workspaces, runner)
         );
     }
@@ -72,6 +86,114 @@ public final class WorkspaceGitTools {
     public static void registerAll(ToolRegistry registry, WorkspaceManager workspaces) {
         for (Tool tool : createAll(workspaces)) {
             registry.register(tool);
+        }
+    }
+
+    private static Tool pushTool(WorkspaceManager workspaces, GitRunner runner, Supplier<String> tokenSource) {
+        ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("remote")
+                .put("type", "string")
+                .put("description", "Remote to push to. Defaults to origin.");
+        props.putObject("branch")
+                .put("type", "string")
+                .put("description", "Branch to push. Defaults to the branch the workspace has checked out.");
+        props.putObject("path")
+                .put("type", "string")
+                .put("description", "A directory inside the workspace that sits in the repository to push. "
+                        + "Defaults to the workspace root.");
+        schema.put("additionalProperties", false);
+
+        return new Tool(
+                PUSH_TOOL,
+                "Pushes one branch of the workspace repository to a remote, using the push token the harness "
+                        + "is configured with. Refuses when no token is configured, so a run cannot reach a remote "
+                        + "the harness has no credential for. The token is handed to git through a temporary "
+                        + "askpass helper: never on the command line, never in the remote URL, and removed "
+                        + "after the push.",
+                schema,
+                (ctx, args) -> handlePush(workspaces, runner, tokenSource, ctx, args)
+        );
+    }
+
+    static String handlePush(
+            WorkspaceManager workspaces,
+            GitRunner runner,
+            Supplier<String> tokenSource,
+            Tool.Context ctx,
+            JsonNode args
+    ) {
+        String token = tokenSource == null ? null : tokenSource.get();
+        if (token == null || token.isBlank()) {
+            return "Error: git_push needs GIT_PUSH_TOKEN set in the harness environment, and it is not set; "
+                    + "nothing was pushed";
+        }
+
+        Path repo;
+        try {
+            repo = repositoryRoot(workspaces, runner, ctx, args);
+        } catch (RuntimeException e) {
+            return "Error: " + e.getMessage();
+        }
+
+        String remote = args.path("remote").asText("").trim();
+        if (remote.isEmpty()) {
+            remote = "origin";
+        }
+        String branch = args.path("branch").asText("").trim();
+        if (branch.isEmpty()) {
+            ExecutionResult head = run(runner, List.of("git", "-C", repo.toString(), "rev-parse", "--abbrev-ref", "HEAD"));
+            if (head.exitCode() != 0) {
+                return "Error: could not tell which branch to push: " + firstLine(head.output());
+            }
+            branch = head.output().trim();
+        }
+
+        Path askpass = null;
+        try {
+            askpass = Files.createTempFile("theharness-askpass-", ".sh");
+            Files.writeString(askpass,
+                    "#!/bin/sh\n"
+                            + "case \"$1\" in\n"
+                            + "  Username*) echo x-access-token ;;\n"
+                            + "  *) printf '%s' \"$GIT_PUSH_SECRET\" ;;\n"
+                            + "esac\n",
+                    StandardCharsets.UTF_8);
+            if (!askpass.toFile().setExecutable(true, true)) {
+                return "Error: could not make the askpass helper executable; nothing was pushed";
+            }
+
+            Map<String, String> environment = new LinkedHashMap<>(gitEnvironment());
+            environment.put("GIT_ASKPASS", askpass.toString());
+            environment.put("GIT_TERMINAL_PROMPT", "0");
+            environment.put("GIT_PUSH_SECRET", token);
+
+            ExecutionResult pushed = runner.run(
+                    List.of("git", "-C", repo.toString(), "push", "--set-upstream", remote, branch),
+                    environment,
+                    GIT_TIMEOUT);
+            String output = cap(pushed.output()).replace(token, "***");
+            if (pushed.timedOut()) {
+                return "Error: git push timed out after " + GIT_TIMEOUT.toSeconds() + "s" + tail(output);
+            }
+            if (pushed.exitCode() != 0) {
+                return "Error: git push failed (exit " + pushed.exitCode() + ")" + tail(output);
+            }
+            return "Pushed " + branch + " to " + remote + " from the workspace repository." + tail(output);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Error: git push interrupted";
+        } catch (IOException e) {
+            return "Error: could not run git on the harness host: " + e.getMessage();
+        } finally {
+            if (askpass != null) {
+                try {
+                    Files.deleteIfExists(askpass);
+                } catch (IOException ignored) {
+                    // a leftover helper holds no secret: the token came from the environment
+                }
+            }
         }
     }
 
