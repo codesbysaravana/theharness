@@ -45,6 +45,11 @@ public class Config {
         return token == null || token.isBlank() ? null : token.trim();
     }
 
+    /** The model every run calls. Anything the Responses API accepts works here. */
+    public static String getModelName() {
+        return getOrDefault("MODEL_NAME", "gpt-4o-mini");
+    }
+
     public static String getSandboxImage() {
         return getOrDefault("SANDBOX_IMAGE", "theharness-sandbox:latest");
     }

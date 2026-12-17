@@ -993,12 +993,12 @@ public class LLMService {
                 ));
 
                 ObjectNode body = mapper.createObjectNode();
-                body.put("model", "gpt-4o-mini");
+                body.put("model", modelName());
                 body.put("instructions", INSTRUCTIONS);
                 if (!toolRegistry.isEmpty()) {
                     body.set("tools", toolRegistry.toToolsJson(mapper));
                 }
-                String reqMeta = "gpt-4o-mini";
+                String reqMeta = modelName();
                 if (record.lastResponseId == null) {
                     setSeedInput(body, record);
                 } else {
@@ -1662,6 +1662,14 @@ public class LLMService {
      * and answer questions about them, but a command that would need a container fails here instead
      * of reporting exit code 0 for work that never happened.
      */
+    /**
+     * The model a run calls. Configurable so a run can use a model that reasons, and overridable in a
+     * test so the request body can be checked without reaching the network.
+     */
+    protected String modelName() {
+        return Config.getModelName();
+    }
+
     static SandboxExecutor noopSandboxExecutor() {
         return new SandboxExecutor() {
             @Override

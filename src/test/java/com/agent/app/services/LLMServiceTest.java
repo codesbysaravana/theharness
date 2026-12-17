@@ -1296,6 +1296,29 @@ class LLMServiceTest {
     }
 
     @Test
+    void theModelNameComesFromConfigNotALiteral() throws Exception {
+        List<String> models = new ArrayList<>();
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry()) {
+            @Override
+            protected String modelName() {
+                return "a-reasoning-model";
+            }
+
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                models.add(body.path("model").asText());
+                return mapper.readTree("""
+                        { "id": "resp_1", "output": [
+                          { "type": "message", "content": [ { "type": "output_text", "text": "ok" } ] } ] }
+                        """);
+            }
+        };
+
+        assertEquals("ok", service.startAsync("run-model", "hi", "user-a").get(5, TimeUnit.SECONDS).response());
+        assertEquals(List.of("a-reasoning-model"), models, "the request carries the configured model, not a literal");
+    }
+
+    @Test
     void theSandboxThatRunsNothingFailsACommandInsteadOfReportingSuccess() {
         SandboxExecutor noop = LLMService.noopSandboxExecutor();
 
