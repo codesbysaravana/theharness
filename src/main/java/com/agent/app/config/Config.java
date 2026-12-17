@@ -111,6 +111,15 @@ public class Config {
         );
     }
 
+    /**
+     * Whether the model call streams its output as it is produced. On by default; set
+     * STREAM_MODEL_OUTPUT=false to get one response per call as before. Ignored by the stub provider.
+     */
+    public static boolean isStreamModelOutput() {
+        String raw = get("STREAM_MODEL_OUTPUT");
+        return raw == null || raw.isBlank() || !"false".equalsIgnoreCase(raw.trim());
+    }
+
     public static final String MODEL_PROVIDER_OPENAI = "openai";
     public static final String MODEL_PROVIDER_STUB = "stub";
 

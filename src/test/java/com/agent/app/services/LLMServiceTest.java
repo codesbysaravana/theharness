@@ -26,6 +26,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.Authenticator;
 import java.net.CookieHandler;
 import java.net.ProxySelector;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
@@ -931,6 +933,66 @@ class LLMServiceTest {
         assertEquals("ok", first.get(5, TimeUnit.SECONDS).response());
     }
 
+    private static String sse(String type, String json) {
+        return "event: " + type + "\ndata: " + json + "\n\n";
+    }
+
+    private LLMService streamingService(RunStore store, String body, int status) {
+        LLMService service = new LLMService(null, "test-key", new ToolRegistry(), store, 1) {
+            @Override
+            protected HttpResponse<InputStream> sendStreamingRequest(HttpRequest request) {
+                return new StubStreamResponse(request, status, body);
+            }
+        };
+        service.enableModelStreaming(true);
+        return service;
+    }
+
+    @Test
+    void streamsTextAndReasoningAsTheyArriveAndReturnsTheFinishedResponse() throws Exception {
+        String stream = sse("response.created", "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}")
+                + sse("response.reasoning_summary_text.delta", "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"checking\"}")
+                + sse("response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}")
+                + sse("response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}")
+                + sse("response.completed", "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}");
+        RunStore store = testStore(new HashMap<>());
+        LLMService service = streamingService(store, stream, 200);
+        List<String> seen = java.util.Collections.synchronizedList(new ArrayList<>());
+        service.subscribeDeltas("run-s", (kind, text) -> seen.add(kind + ":" + text));
+
+        RunResult result = service.start("run-s", "hi");
+
+        assertEquals("Hello", result.response());
+        assertEquals(List.of("reasoning:checking", "text:Hel", "text:lo"), seen);
+        assertEquals(RunStatus.COMPLETED, store.load("run-s").orElseThrow().status);
+    }
+
+    @Test
+    void aStreamThatFailsOrEndsEarlyFailsTheRunInsteadOfReturningAHalfAnswer() {
+        String failed = sse("response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"delta\":\"par\"}")
+                + sse("response.failed", "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"server had an error\"}}}");
+        RunStore failedStore = testStore(new HashMap<>());
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> streamingService(failedStore, failed, 200).start("run-f", "hi"));
+        assertTrue(failure.getMessage().contains("server had an error"), failure.getMessage());
+        assertEquals(RunStatus.FAILED, failedStore.load("run-f").orElseThrow().status);
+
+        String cutOff = sse("response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"delta\":\"par\"}");
+        RunStore cutStore = testStore(new HashMap<>());
+        RuntimeException ended = assertThrows(RuntimeException.class,
+                () -> streamingService(cutStore, cutOff, 200).start("run-c", "hi"));
+        assertTrue(ended.getMessage().contains("ended without a completed response"), ended.getMessage());
+        assertEquals(RunStatus.FAILED, cutStore.load("run-c").orElseThrow().status);
+    }
+
+    @Test
+    void aNonRetryableErrorStatusOnAStreamIsReportedWithItsBody() {
+        RunStore store = testStore(new HashMap<>());
+        RuntimeException error = assertThrows(RuntimeException.class,
+                () -> streamingService(store, "{\"error\":{\"message\":\"bad key\"}}", 401).start("run-e", "hi"));
+        assertTrue(error.getMessage().contains("401") && error.getMessage().contains("bad key"), error.getMessage());
+    }
+
     @Test
     void retriesTransientStatusesWithJitteredBackoffAndHonorsRetryAfter() throws Exception {
         Queue<StubResponseSpec> responses = new ArrayDeque<>(List.of(
@@ -1455,6 +1517,27 @@ class LLMServiceTest {
         @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest r, HttpResponse.BodyHandler<T> h, HttpResponse.PushPromiseHandler<T> p) {
             throw new UnsupportedOperationException();
         }
+    }
+
+    private static final class StubStreamResponse implements HttpResponse<InputStream> {
+        private final HttpRequest request;
+        private final int statusCode;
+        private final byte[] body;
+
+        StubStreamResponse(HttpRequest request, int statusCode, String body) {
+            this.request = request;
+            this.statusCode = statusCode;
+            this.body = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        @Override public int statusCode() { return statusCode; }
+        @Override public HttpRequest request() { return request; }
+        @Override public Optional<HttpResponse<InputStream>> previousResponse() { return Optional.empty(); }
+        @Override public HttpHeaders headers() { return HttpHeaders.of(Map.of(), (k, v) -> true); }
+        @Override public InputStream body() { return new ByteArrayInputStream(body); }
+        @Override public Optional<SSLSession> sslSession() { return Optional.empty(); }
+        @Override public URI uri() { return request.uri(); }
+        @Override public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
     }
 
     private static final class StubHttpResponse implements HttpResponse<String> {

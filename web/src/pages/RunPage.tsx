@@ -6,7 +6,7 @@ import StatusMark from '../components/reactbits/StatusMark';
 import TraceTree from '../components/TraceTree';
 import { ResumeConflictError, SERVER, cancelRun, resumeRun } from '../lib/harness';
 import { STATUS_LABEL, STATUS_MARK, fmtClock, fmtCost, fmtDate, fmtDuration, fmtTokens, shortId } from '../lib/format';
-import { useDocumentTitle, useNow, useRun } from '../lib/hooks';
+import { useDocumentTitle, useNow, useRunStream } from '../lib/hooks';
 import { useScrollProgress, useSpringPointer } from '../lib/motion';
 
 function RunSkeleton() {
@@ -51,7 +51,7 @@ export default function RunPage() {
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [needsRetryFlag, setNeedsRetryFlag] = useState(false);
 
-  const run = useRun(runId, streamKey);
+  const { run, text: streamText, reasoning: streamReasoning } = useRunStream(runId, streamKey);
   const now = useNow(1000);
   const headRef = useSpringPointer<HTMLElement>({ spotlight: true });
   const { ref: traceRef, progress } = useScrollProgress<HTMLElement>();
@@ -254,6 +254,22 @@ export default function RunPage() {
 
           <span className="trace-bar__read" style={{ transform: `scaleX(${progress})` }} aria-hidden="true" />
         </div>
+
+        {live && (streamText || streamReasoning) ? (
+          <div className="live-output" aria-live="polite">
+            <span className="live-output__label">
+              <span className="pulse" />
+              {streamText ? 'Model output, as it arrives' : 'Model reasoning, as it arrives'}
+            </span>
+            {streamReasoning ? <p className="live-output__reasoning">{streamReasoning}</p> : null}
+            {streamText ? (
+              <p className="live-output__text">
+                {streamText}
+                <span className="live-output__caret" aria-hidden="true" />
+              </p>
+            ) : null}
+          </div>
+        ) : null}
 
         <TraceTree events={events} response={run.finalResponse} error={run.error} live={live} />
       </section>

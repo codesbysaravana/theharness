@@ -268,6 +268,7 @@ public class OpenaiHandler implements RouteHandler {
         String userId = callerUserId(ctx);
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicReference<AutoCloseable> subscriptionRef = new AtomicReference<>();
+        AtomicReference<AutoCloseable> deltaSubscriptionRef = new AtomicReference<>();
 
         AutoCloseable sub = llmService.subscribeRun(runId, snapshot ->
                 ctx.executor().execute(() -> {
@@ -278,6 +279,7 @@ public class OpenaiHandler implements RouteHandler {
                     sendSseEvent(ctx, terminal ? "done" : "update", runDetailJson(snapshot));
                     if (terminal && closed.compareAndSet(false, true)) {
                         closeQuietly(subscriptionRef.get());
+                        closeQuietly(deltaSubscriptionRef.get());
                         ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(ChannelFutureListener.CLOSE);
                     }
                 })
@@ -286,17 +288,20 @@ public class OpenaiHandler implements RouteHandler {
         ctx.channel().closeFuture().addListener(f -> {
             closed.set(true);
             closeQuietly(subscriptionRef.get());
+                        closeQuietly(deltaSubscriptionRef.get());
         });
 
         llmService.getRunAsync(runId, userId).whenComplete((record, err) ->
                 ctx.executor().execute(() -> {
                     if (closed.get() || !ctx.channel().isActive()) {
                         closeQuietly(subscriptionRef.get());
+                        closeQuietly(deltaSubscriptionRef.get());
                         return;
                     }
                     if (err != null) {
                         closed.set(true);
                         closeQuietly(subscriptionRef.get());
+                        closeQuietly(deltaSubscriptionRef.get());
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
                         sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
                         return;
@@ -311,8 +316,24 @@ public class OpenaiHandler implements RouteHandler {
 
                     boolean terminal = isTerminal(record.status);
                     sendSseEvent(ctx, terminal ? "done" : "snapshot", runDetailJson(record));
+                    if (!terminal) {
+                        // Model output as it streams. Subscribed after the headers and snapshot so a
+                        // delta never arrives before them; what the current call has produced so far
+                        // is replayed first.
+                        deltaSubscriptionRef.set(llmService.subscribeDeltas(runId, (kind, text) ->
+                                ctx.executor().execute(() -> {
+                                    if (closed.get() || !ctx.channel().isActive()) {
+                                        return;
+                                    }
+                                    ObjectNode delta = mapper.createObjectNode();
+                                    delta.put("kind", kind);
+                                    delta.put("text", text);
+                                    sendSseEvent(ctx, "delta", delta.toString());
+                                })));
+                    }
                     if (terminal && closed.compareAndSet(false, true)) {
                         closeQuietly(subscriptionRef.get());
+                        closeQuietly(deltaSubscriptionRef.get());
                         ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(ChannelFutureListener.CLOSE);
                     }
                 })

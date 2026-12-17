@@ -299,7 +299,20 @@ export async function cancelRun(runId: string): Promise<void> {
  * Streams live run updates over SSE (`GET /api/runs/:id/events`) via authorizedFetch
  * so Bearer JWT headers and 401 refresh-retry work natively.
  */
-export function subscribeRun(runId: string, onUpdate: (run: Run | null) => void): () => void {
+export interface StreamDelta {
+  kind: 'text' | 'reasoning';
+  text: string;
+}
+
+/**
+ * `onDelta` gets each piece of model output as it streams (`event: delta`), and `null` whenever a
+ * snapshot, update or done event arrives, because by then the finished call is in the run itself.
+ */
+export function subscribeRun(
+  runId: string,
+  onUpdate: (run: Run | null) => void,
+  onDelta?: (delta: StreamDelta | null) => void
+): () => void {
   const controller = new AbortController();
   let cancelled = false;
 
@@ -329,12 +342,12 @@ export function subscribeRun(runId: string, onUpdate: (run: Run | null) => void)
         while (boundary !== -1) {
           const rawBlock = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
-          handleSseBlock(rawBlock, onUpdate);
+          handleSseBlock(rawBlock, onUpdate, onDelta);
           boundary = buffer.indexOf('\n\n');
         }
       }
       if (buffer.trim()) {
-        handleSseBlock(buffer, onUpdate);
+        handleSseBlock(buffer, onUpdate, onDelta);
       }
     } catch {
       if (!cancelled && !controller.signal.aborted) {
@@ -355,16 +368,31 @@ export function subscribeRun(runId: string, onUpdate: (run: Run | null) => void)
   };
 }
 
-function handleSseBlock(block: string, onUpdate: (run: Run | null) => void) {
-  let dataLines: string[] = [];
+function handleSseBlock(
+  block: string,
+  onUpdate: (run: Run | null) => void,
+  onDelta?: (delta: StreamDelta | null) => void
+) {
+  let eventName = '';
+  const dataLines: string[] = [];
   for (const rawLine of block.split(/\r?\n/)) {
-    if (rawLine.startsWith('data:')) {
+    if (rawLine.startsWith('event:')) {
+      eventName = rawLine.slice(6).trim();
+    } else if (rawLine.startsWith('data:')) {
       dataLines.push(rawLine.slice(5).trimStart());
     }
   }
   if (dataLines.length === 0) return;
   try {
+    if (eventName === 'delta') {
+      const delta = JSON.parse(dataLines.join('\n')) as { kind?: string; text?: string };
+      if (typeof delta.text === 'string' && delta.text) {
+        onDelta?.({ kind: delta.kind === 'reasoning' ? 'reasoning' : 'text', text: delta.text });
+      }
+      return;
+    }
     const parsed = JSON.parse(dataLines.join('\n')) as BackendRunDetail;
+    onDelta?.(null);
     onUpdate(mapRunDetail(parsed));
   } catch {
     // Ignore malformed partial frame
