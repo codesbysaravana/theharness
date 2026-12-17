@@ -63,6 +63,31 @@ public class Config {
     }
 
     /**
+     * Where {@code git_clone} keeps one bare mirror per repository it has already fetched. A second run
+     * that reads the same repository clones it from here instead of over the network.
+     */
+    public static java.nio.file.Path getCloneCacheDir() {
+        String configured = get("CLONE_CACHE_DIR");
+        if (configured != null && !configured.isBlank()) {
+            return java.nio.file.Path.of(configured.trim());
+        }
+        return java.nio.file.Path.of(System.getProperty("user.home"), ".cache", "theharness", "repos");
+    }
+
+    /**
+     * How long a mirror may serve clones before it asks the remote again. The default trades a few
+     * minutes of staleness for not paying for the same repository twice inside one working session.
+     */
+    public static int getCloneCacheTtlSeconds() {
+        return getPositiveInt("CLONE_CACHE_TTL_SECONDS", 300);
+    }
+
+    /** {@code false} clones every repository straight from the remote, as before the cache existed. */
+    public static boolean isCloneCacheEnabled() {
+        return !"false".equalsIgnoreCase(getOrDefault("CLONE_CACHE_ENABLED", "true"));
+    }
+
+    /**
      * {@code none} by default: a shell driven by a model does not get a network unless someone says so.
      * Set {@code SANDBOX_NETWORK=bridge} when a run has to install packages.
      */

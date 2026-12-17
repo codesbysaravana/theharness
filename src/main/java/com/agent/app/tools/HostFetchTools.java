@@ -18,6 +18,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -82,7 +83,14 @@ public final class HostFetchTools {
     record Body(String text, boolean truncated) {}
 
     public static List<Tool> createAll(WorkspaceManager workspaces) {
-        return createAll(Config.getFetchAllowedHosts(), HostFetchTools::fetchOverHttp, HostFetchTools::runGit, workspaces);
+        RepoCache cache = Config.isCloneCacheEnabled()
+                ? new RepoCache(
+                        Config.getCloneCacheDir(),
+                        Duration.ofSeconds(Config.getCloneCacheTtlSeconds()),
+                        Clock.systemUTC(),
+                        HostFetchTools::runGit)
+                : null;
+        return createAll(Config.getFetchAllowedHosts(), HostFetchTools::fetchOverHttp, HostFetchTools::runGit, workspaces, cache);
     }
 
     static List<Tool> createAll(
@@ -91,11 +99,21 @@ public final class HostFetchTools {
             CommandRunner runner,
             WorkspaceManager workspaces
     ) {
+        return createAll(allowedHosts, fetcher, runner, workspaces, null);
+    }
+
+    static List<Tool> createAll(
+            List<String> allowedHosts,
+            Fetcher fetcher,
+            CommandRunner runner,
+            WorkspaceManager workspaces,
+            RepoCache cache
+    ) {
         Objects.requireNonNull(workspaces, "workspaces must not be null");
         List<String> allowed = allowedHosts == null || allowedHosts.isEmpty() ? DEFAULT_HOSTS : List.copyOf(allowedHosts);
         return List.of(
                 fetchTool(allowed, fetcher),
-                cloneTool(allowed, runner, workspaces)
+                cloneTool(allowed, runner, workspaces, cache)
         );
     }
 
@@ -111,14 +129,15 @@ public final class HostFetchTools {
         );
     }
 
-    private static Tool cloneTool(List<String> allowed, CommandRunner runner, WorkspaceManager workspaces) {
+    private static Tool cloneTool(List<String> allowed, CommandRunner runner, WorkspaceManager workspaces, RepoCache cache) {
         return new Tool(
                 CLONE_TOOL,
                 "Clones one public repository over HTTPS on the harness host into the run workspace, so it shows up "
                         + "at /workspace/<path> in the sandbox. Shallow: depth 1, single branch, no tags, no "
-                        + "submodules. Allowed hosts: " + String.join(", ", allowed) + ".",
+                        + "submodules. A repository this host has cloned recently comes from its local mirror "
+                        + "instead of the network. Allowed hosts: " + String.join(", ", allowed) + ".",
                 cloneSchema(),
-                (ctx, args) -> handleClone(allowed, runner, workspaces, ctx, args)
+                (ctx, args) -> handleClone(allowed, runner, workspaces, cache, ctx, args)
         );
     }
 
@@ -215,6 +234,7 @@ public final class HostFetchTools {
             List<String> allowed,
             CommandRunner runner,
             WorkspaceManager workspaces,
+            RepoCache cache,
             Tool.Context ctx,
             JsonNode args
     ) {
@@ -248,10 +268,28 @@ public final class HostFetchTools {
             return "Error: could not prepare " + directory + " in the workspace: " + e.getMessage();
         }
 
+        String source = rawUrl;
+        String from = "github.com";
+        if (cache != null) {
+            try {
+                Path mirror = cache.ensure(rawUrl);
+                source = "file://" + mirror;
+                long ageMs = cache.ageMs(mirror);
+                from = "the local mirror" + (ageMs >= 0 ? " (" + (ageMs / 1000) + "s old)" : "");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return "Error: git clone interrupted";
+            } catch (IOException | RuntimeException e) {
+                // A cache that cannot be made or refreshed must not cost the clone.
+                source = rawUrl;
+                from = "github.com, after the local mirror failed: " + e.getMessage();
+            }
+        }
+
         List<String> command = List.of(
                 "git", "-c", "credential.helper=", "-c", "protocol.version=2",
                 "clone", "--depth", "1", "--single-branch", "--no-tags", "--no-recurse-submodules",
-                "--", rawUrl, target.toString()
+                "--", source, target.toString()
         );
         ExecutionResult result;
         try {
@@ -270,8 +308,20 @@ public final class HostFetchTools {
         if (result.exitCode() != 0) {
             return "Error: git clone failed (exit " + result.exitCode() + ")" + tail(output);
         }
+        if (cache != null && !source.equals(rawUrl)) {
+            // The clone's origin is the mirror; point it back at the real repository so a later fetch
+            // or push in the workspace goes where the run asked for.
+            try {
+                runner.run(List.of("git", "-C", target.toString(), "remote", "set-url", "origin", rawUrl),
+                        Duration.ofSeconds(30));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException ignored) {
+                // the clone itself is done; origin only matters for the run's own git commands
+            }
+        }
         return "Cloned " + rawUrl + " into " + directory
-                + ", which is /workspace/" + directory + " inside the sandbox." + tail(output);
+                + ", which is /workspace/" + directory + " inside the sandbox, from " + from + "." + tail(output);
     }
 
     /**

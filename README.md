@@ -60,6 +60,8 @@ A run made before conversations existed is migrated at startup: it gets a conver
 
 The image is `theharness-sandbox:latest` (`SANDBOX_IMAGE`). `sandbox/build.sh` builds it ahead of time and tags it by the content of `sandbox/`, so an unchanged Dockerfile is a no-op and a changed one is a new tag; `--save` also writes the tarball the harness loads. At startup the harness looks for the image once: if it is missing it loads `$SANDBOX_IMAGE_STORE/<image>.tar`, and only when there is no tarball does it build from `sandbox/`. What each path costs is in BENCHMARKS.md, step 9.
 
+`git_clone` keeps one bare mirror per repository under `CLONE_CACHE_DIR` and clones into the workspace from that mirror, so a second run that reads the same repository does not fetch it again. The mirror is refreshed when it is older than `CLONE_CACHE_TTL_SECONDS`, so a clone can lag the remote by up to that long; a mirror that cannot be made or refreshed falls back to a direct clone, which is what happened before the cache existed.
+
 `run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. One host directory per conversation is bind-mounted at `/workspace`, so files the agent writes outlive the container, and the next turn of the conversation comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
 
 ### Startup
@@ -268,6 +270,9 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_IMAGE_ENSURE` | `true` | `false` skips the image check at startup |
 | `SANDBOX_NETWORK` | `none` | `none` or `bridge`; anything else is passed to Docker as a network name |
 | `FETCH_ALLOWED_HOSTS` | the public GitHub hosts | Comma-separated hosts `fetch_url` and `git_clone` may read from; `*.example.com` matches subdomains |
+| `CLONE_CACHE_DIR` | `~/.cache/theharness/repos` | One bare mirror per repository `git_clone` has fetched |
+| `CLONE_CACHE_TTL_SECONDS` | `300` | How long a mirror serves clones before it asks the remote again |
+| `CLONE_CACHE_ENABLED` | `true` | `false` clones every repository straight from the remote |
 | `SANDBOX_MEMORY` | `1g` | `--memory` and `--memory-swap` |
 | `SANDBOX_CPUS` | `1.0` | `--cpus` |
 | `SANDBOX_PIDS_LIMIT` | `256` | `--pids-limit` |
