@@ -1223,6 +1223,70 @@ class LLMServiceTest {
     }
 
     @Test
+    void aCancelledRunIsOnDiskBeforeTheResponse(@TempDir Path tempDir) throws Exception {
+        FileRunStore store = new FileRunStore(tempDir.resolve("runs"));
+        CountDownLatch inTool = new CountDownLatch(1);
+        CountDownLatch letGo = new CountDownLatch(1);
+
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new Tool("run_command", "Ignores cancellation", null, (ctx, args) -> {
+            // No cancel hook: this tool keeps running whatever the cancel flag says, so the run
+            // thread cannot reach a checkpoint and cannot save anything of its own.
+            inTool.countDown();
+            try {
+                assertTrue(letGo.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return "Command finished anyway";
+        }));
+
+        SandboxExecutor fakeExec = new SandboxExecutor() {
+            @Override public ExecutionResult execute(String runId, Path ws, String cmd, Duration t) {
+                return new ExecutionResult(0, "", false);
+            }
+            @Override public void release(String runId) {}
+            @Override public int sweepOrphans(java.util.Set<String> liveRunIds) { return 0; }
+        };
+
+        LLMService service = new LLMService(
+                null,
+                "test-key",
+                registry,
+                store,
+                new RunEventBus(),
+                new WorkspaceManager(tempDir.resolve("workspaces")),
+                fakeExec
+        ) {
+            @Override
+            protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
+                return mapper.readTree("""
+                        {
+                          "id": "resp_1",
+                          "output": [
+                            { "type": "function_call", "call_id": "c1", "name": "run_command", "arguments": "{\\"command\\":\\"sleep 60\\"}" }
+                          ]
+                        }
+                        """);
+            }
+        };
+
+        CompletableFuture<RunResult> future = service.startAsync("run-cancel-2", "hang", "user-a");
+        assertTrue(inTool.await(5, TimeUnit.SECONDS));
+
+        RunRecord cancelAck = service.cancelRun("run-cancel-2", "user-a");
+
+        assertEquals(RunStatus.CANCELLED, cancelAck.status);
+        RunRecord stored = store.load("run-cancel-2").orElseThrow();
+        assertEquals(RunStatus.CANCELLED, stored.status,
+                "the answer must not say cancelled while the disk still says running");
+        assertTrue(stored.endedAt > 0, "a cancelled record carries when it ended");
+
+        letGo.countDown();
+        assertThrows(CompletionException.class, future::join);
+    }
+
+    @Test
     void failsWhenWallClockBudgetExpires(@TempDir Path tempDir) throws Exception {
         AtomicLong now = new AtomicLong(10_000L);
         Clock mutableClock = new Clock() {

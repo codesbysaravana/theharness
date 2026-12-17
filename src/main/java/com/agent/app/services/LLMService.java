@@ -777,38 +777,53 @@ public class LLMService {
 
     public RunRecord cancelRun(String runId, String userId) {
         RunRecord existing = getRun(runId, userId);
-        if (existing.status == RunStatus.COMPLETED || existing.status == RunStatus.CANCELLED) {
+        if (isFinished(existing)) {
             return existing;
         }
         ActiveRun active = activeRuns.get(runId);
         if (active != null) {
+            // Stop the work first, then write the cancellation down before answering. The run thread
+            // writes its own ending when it notices the flag, but it can be inside a tool or a model
+            // call for as long as that takes, and an answer that says cancelled while the disk still
+            // says running is a lie about the one thing the caller asked about.
             active.cancel();
-            existing.status = RunStatus.CANCELLED;
-            existing.error = "Run cancelled by user";
-            return existing;
+            return recordCancellation(existing);
         }
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             RunRecord reloaded = getRun(runId, userId);
-            if (reloaded.status == RunStatus.COMPLETED || reloaded.status == RunStatus.CANCELLED) {
+            if (isFinished(reloaded)) {
                 return reloaded;
             }
-            reloaded.status = RunStatus.CANCELLED;
-            reloaded.error = "Run cancelled by user";
-            reloaded.endedAt = clock.millis();
-            releaseSandbox(reloaded);
-            emitEvent(reloaded, new TraceEvent(
-                    clock.millis(),
-                    "ev-err-" + System.nanoTime(),
-                    "error",
-                    0,
-                    "run cancelled",
-                    null, null, null, null, null, null, null,
-                    reloaded.error
-            ));
-            saveState(reloaded);
-            recordTurnOutcome(reloaded);
-            return reloaded;
+            return recordCancellation(reloaded);
         }
+    }
+
+    private static boolean isFinished(RunRecord record) {
+        return record.status == RunStatus.COMPLETED || record.status == RunStatus.CANCELLED;
+    }
+
+    /**
+     * Marks a run cancelled and writes that down: state, sandbox, the event a reader sees, and the
+     * turn's outcome. Both the in-flight and the idle path go through here, so a cancelled answer
+     * always has a cancelled record behind it.
+     */
+    private RunRecord recordCancellation(RunRecord record) {
+        record.status = RunStatus.CANCELLED;
+        record.error = "Run cancelled by user";
+        record.endedAt = clock.millis();
+        releaseSandbox(record);
+        emitEvent(record, new TraceEvent(
+                clock.millis(),
+                "ev-err-" + System.nanoTime(),
+                "error",
+                0,
+                "run cancelled",
+                null, null, null, null, null, null, null,
+                record.error
+        ));
+        saveState(record);
+        recordTurnOutcome(record);
+        return record;
     }
 
     public RunRecord getRun(String runId, String userId) {
