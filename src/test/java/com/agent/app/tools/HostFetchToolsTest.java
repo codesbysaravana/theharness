@@ -165,6 +165,49 @@ class HostFetchToolsTest {
     }
 
     @Test
+    void cloneHandsTheRepositoryToTheSandboxUid(@TempDir Path tempDir) throws Exception {
+        List<List<String>> commands = new ArrayList<>();
+        HostFetchTools.CommandRunner runner = (command, timeout) -> {
+            commands.add(command);
+            return new ExecutionResult(0, "", false);
+        };
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path workspace = workspaces.ensureWorkspace("run-1");
+        Tool clone = tool(HostFetchTools.createAll(ALLOWED, new FakeFetcher(), runner, workspaces),
+                HostFetchTools.CLONE_TOOL);
+
+        clone.handler().apply(new Tool.Context("run-1", workspace),
+                args("url", "https://github.com/owner/name"));
+
+        List<String> chown = commands.get(commands.size() - 1);
+        assertEquals("chown", chown.get(0), "the clone is handed to the sandbox user, not left with the host's");
+        assertEquals("-R", chown.get(1));
+        int uid = com.agent.app.config.Config.getSandboxUid();
+        assertEquals(uid + ":" + uid, chown.get(2));
+        assertEquals(workspace.resolve("name").toString(), chown.get(3));
+    }
+
+    @Test
+    void aFailedCloneIsNotHandedToAnyone(@TempDir Path tempDir) throws Exception {
+        List<List<String>> commands = new ArrayList<>();
+        HostFetchTools.CommandRunner runner = (command, timeout) -> {
+            commands.add(command);
+            return new ExecutionResult(128, "fatal: repository not found", false);
+        };
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path workspace = workspaces.ensureWorkspace("run-1");
+        Tool clone = tool(HostFetchTools.createAll(ALLOWED, new FakeFetcher(), runner, workspaces),
+                HostFetchTools.CLONE_TOOL);
+
+        String output = clone.handler().apply(new Tool.Context("run-1", workspace),
+                args("url", "https://github.com/owner/name"));
+
+        assertTrue(output.contains("git clone failed"), output);
+        assertTrue(commands.stream().noneMatch(c -> "chown".equals(c.get(0))),
+                "nothing was cloned, so there is nothing to hand over");
+    }
+
+    @Test
     void cloneUsesTheRequestedPath(@TempDir Path tempDir) throws Exception {
         HostFetchTools.CommandRunner runner = (command, timeout) -> new ExecutionResult(0, "", false);
         WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));

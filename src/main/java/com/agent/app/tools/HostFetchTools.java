@@ -230,6 +230,30 @@ public final class HostFetchTools {
         return "Error: " + rawUrl + " redirected more than " + MAX_REDIRECTS + " times";
     }
 
+    /**
+     * A clone made on the host belongs to whoever the harness runs as. The sandbox runs as its own uid,
+     * and git refuses a repository it does not own with "dubious ownership", so the clone is handed over
+     * before the run touches it. A host that cannot do it says so instead of pretending.
+     */
+    private static String handToSandboxUid(CommandRunner runner, Path target) {
+        int uid = Config.getSandboxUid();
+        try {
+            ExecutionResult result = runner.run(
+                    List.of("chown", "-R", uid + ":" + uid, target.toString()), Duration.ofSeconds(60));
+            if (result.exitCode() == 0) {
+                return "";
+            }
+            return " The host could not hand it to uid " + uid + " (chown exited "
+                    + result.exitCode() + "), so git inside the sandbox may refuse it as another user's.";
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "";
+        } catch (IOException e) {
+            return " The host could not hand it to uid " + uid + " (" + e.getMessage()
+                    + "), so git inside the sandbox may refuse it as another user's.";
+        }
+    }
+
     static String handleClone(
             List<String> allowed,
             CommandRunner runner,
@@ -320,8 +344,10 @@ public final class HostFetchTools {
                 // the clone itself is done; origin only matters for the run's own git commands
             }
         }
+        String owned = handToSandboxUid(runner, target);
         return "Cloned " + rawUrl + " into " + directory
-                + ", which is /workspace/" + directory + " inside the sandbox, from " + from + "." + tail(output);
+                + ", which is /workspace/" + directory + " inside the sandbox, from " + from + "." + owned
+                + tail(output);
     }
 
     /**

@@ -60,6 +60,14 @@ public class Config {
         return getOrDefault("MODEL_NAME", "gpt-4o-mini");
     }
 
+    /**
+     * The uid the sandbox runs as. A repository cloned on the host belongs to whoever the harness runs
+     * as, so the clone is handed to this uid; git inside the sandbox refuses a repository it does not own.
+     */
+    public static int getSandboxUid() {
+        return getPositiveInt("SANDBOX_UID", 1000);
+    }
+
     public static String getSandboxImage() {
         return getOrDefault("SANDBOX_IMAGE", "theharness-sandbox:latest");
     }
