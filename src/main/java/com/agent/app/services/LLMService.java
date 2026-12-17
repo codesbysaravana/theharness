@@ -110,6 +110,7 @@ public class LLMService {
     private final Duration runWallClock;
     private final Clock clock;
     private final RunAdmission admission;
+    private final TraceRecorder trace;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
     private volatile boolean streamModelOutput = false;
 
@@ -253,6 +254,7 @@ public class LLMService {
         );
         this.compactor = new ConversationCompactor(Config.getConversationHistoryTokenBudget());
         this.admission = new RunAdmission(maxConcurrentRuns, VIRTUAL_EXECUTOR);
+        this.trace = new TraceRecorder(runStore, eventBus, this.clock);
     }
 
     /** Whether model calls stream their output to watchers. Off until the application turns it on. */
@@ -476,16 +478,8 @@ public class LLMService {
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
         releaseSandbox(record);
-        emitEvent(record, new TraceEvent(
-                clock.millis(),
-                "ev-err-" + System.nanoTime(),
-                "error",
-                0,
-                "run cancelled",
-                null, null, null, null, null, null, null,
-                record.error
-        ));
-        saveState(record);
+        trace.emit(record, trace.error("run cancelled", record.error));
+        trace.save(record);
         recordTurnOutcome(record);
         return record;
     }
@@ -550,7 +544,7 @@ public class LLMService {
             record.userId = userId;
             record.conversationId = conversation.conversationId;
             record.turnId = turn.turnId();
-            saveState(record);
+            trace.save(record);
             return continueRun(record, false);
         }
     }
@@ -623,21 +617,7 @@ public class LLMService {
                 checkWallClock(deadlineMs);
 
                 int stepNumber = record.step + 1;
-                emitEvent(record, new TraceEvent(
-                        clock.millis(),
-                        "ev-step-" + stepNumber + "-" + System.nanoTime(),
-                        "step",
-                        0,
-                        "step " + stepNumber,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null
-                ));
+                trace.emit(record, trace.step(stepNumber));
 
                 String reqMeta = provider.modelName();
                 JsonNode seedInput = null;
@@ -663,7 +643,7 @@ public class LLMService {
                     record.firstModelCallAt = reqStart;
                 }
                 ModelReply reply = provider.call(modelRequest);
-                eventBus.clearPartial(record.runId);
+                trace.clearPartial(record.runId);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
                 if (active.cancelled.get()) {
@@ -678,46 +658,18 @@ public class LLMService {
                 if (tokensOut != null) {
                     record.totalTokens += tokensOut;
                 }
-                emitEvent(record, new TraceEvent(
-                        clock.millis(),
-                        "ev-req-" + stepNumber + "-" + System.nanoTime(),
-                        "request",
-                        1,
-                        "POST /v1/responses",
-                        reqMeta,
-                        null,
-                        reqLatencyMs,
-                        tokensIn,
-                        tokensOut,
-                        null,
-                        null,
-                        null
-                ));
+                trace.emit(record, trace.request(stepNumber, reqMeta, reqLatencyMs, tokensIn, tokensOut));
 
                 List<ToolCall> nextCalls = reply.toolCalls();
 
                 if (nextCalls.isEmpty()) {
                     record.finalResponse = outputTextOrFail(reply.outputText());
                     record.currentToolCalls = new ArrayList<>();
-                    emitEvent(record, new TraceEvent(
-                            clock.millis(),
-                            "ev-msg-" + stepNumber + "-" + System.nanoTime(),
-                            "message",
-                            2,
-                            "output_text",
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null
-                    ));
+                    trace.emit(record, trace.message(stepNumber));
                     record.status = RunStatus.COMPLETED;
                     record.endedAt = clock.millis();
                     releaseSandbox(record);
-                    saveState(record);
+                    trace.save(record);
                     recordTurnOutcome(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
@@ -725,11 +677,11 @@ public class LLMService {
                 record.lastResponseId = reply.responseId();
                 record.currentToolCalls = nextCalls;
                 for (ToolCall tc : nextCalls) {
-                    emitEvent(record, buildToolTraceEvent(tc, null));
+                    trace.emit(record, trace.tool(tc, null));
                 }
                 record.step++;
                 record.status = RunStatus.RUNNING;
-                saveState(record);
+                trace.save(record);
             }
 
             throw new RuntimeException("Exceeded max tool call steps (" + maxToolSteps + ")");
@@ -743,26 +695,12 @@ public class LLMService {
             record.error = e.getMessage();
             record.endedAt = clock.millis();
             releaseSandbox(record);
-            emitEvent(record, new TraceEvent(
-                    clock.millis(),
-                    "ev-err-" + System.nanoTime(),
-                    "error",
-                    0,
-                    "run failed",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    e.getMessage()
-            ));
-            saveState(record);
+            trace.emit(record, trace.error("run failed", e.getMessage()));
+            trace.save(record);
             recordTurnOutcome(record);
             throw e;
         } finally {
-            eventBus.clearPartial(record.runId);
+            trace.clearPartial(record.runId);
             activeRuns.remove(record.runId, active);
         }
     }
@@ -775,25 +713,11 @@ public class LLMService {
 
     private RunResult failCancelled(RunRecord record) {
         releaseSandbox(record);
-        emitEvent(record, new TraceEvent(
-                clock.millis(),
-                "ev-err-" + System.nanoTime(),
-                "error",
-                0,
-                "run cancelled",
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                "Run cancelled by user"
-        ));
+        trace.emit(record, trace.error("run cancelled", "Run cancelled by user"));
         record.status = RunStatus.CANCELLED;
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
-        saveState(record);
+        trace.save(record);
         recordTurnOutcome(record);
         throw new CancellationException("Run cancelled by user");
     }
@@ -833,8 +757,8 @@ public class LLMService {
                         call.output()
                 );
                 record.currentToolCalls.set(i, running);
-                saveState(record);
-                emitEvent(record, buildToolTraceEvent(running, null));
+                trace.save(record);
+                trace.emit(record, trace.tool(running, null));
 
                 long toolStart = clock.millis();
                 if (record.firstToolCallAt == 0L) {
@@ -856,8 +780,8 @@ public class LLMService {
                         result
                 );
                 record.currentToolCalls.set(i, finished);
-                emitEvent(record, buildToolTraceEvent(finished, toolLatencyMs));
-                saveState(record);
+                trace.emit(record, trace.tool(finished, toolLatencyMs));
+                trace.save(record);
                 if (active.cancelled.get()) {
                     return outputs;
                 }
@@ -877,7 +801,7 @@ public class LLMService {
         if (tool == null) {
             return new ToolOutcome("Unknown tool: " + name, true);
         }
-        StdoutBatcher stdoutBatcher = new StdoutBatcher(record);
+        TraceRecorder.StdoutBatcher stdoutBatcher = trace.stdoutBatcher(record);
         try {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
@@ -988,55 +912,6 @@ public class LLMService {
     /** What one tool call produced, and whether the tool says that was a failure. */
     private record ToolOutcome(String output, boolean failed) {}
 
-    private final class StdoutBatcher {
-        private final RunRecord record;
-        private final StringBuilder pending = new StringBuilder();
-        private long lastFlushMs = 0L;
-
-        StdoutBatcher(RunRecord record) {
-            this.record = record;
-        }
-
-        void append(String chunk) {
-            if (chunk == null || chunk.isEmpty()) {
-                return;
-            }
-            pending.append(chunk);
-            long now = clock.millis();
-            if (now - lastFlushMs >= 250L || pending.length() >= 1024) {
-                flushAt(now);
-            }
-        }
-
-        void flush() {
-            flushAt(clock.millis());
-        }
-
-        private void flushAt(long now) {
-            if (pending.isEmpty()) {
-                return;
-            }
-            String text = pending.toString();
-            pending.setLength(0);
-            lastFlushMs = now;
-            emitEvent(record, new TraceEvent(
-                    clock.millis(),
-                    "ev-stdout-" + System.nanoTime(),
-                    "stdout",
-                    3,
-                    "stdout",
-                    text,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null
-            ));
-        }
-    }
-
     /** A reply with no tool calls has to carry text; anything else is a failed run, not an empty one. */
     private static String outputTextOrFail(String text) {
         if (text == null) {
@@ -1078,59 +953,6 @@ public class LLMService {
                 return 0;
             }
         };
-    }
-
-    private void saveState(RunRecord record) {
-        record.lastHeartbeatAt = clock.millis();
-        runStore.save(record);
-        eventBus.publish(snapshotOf(record));
-    }
-
-    private void emitEvent(RunRecord record, TraceEvent event) {
-        if (record.events == null) {
-            record.events = new ArrayList<>();
-        }
-        upsertInMemory(record.events, event);
-        runStore.appendEvent(record.runId, event);
-        eventBus.publish(snapshotOf(record));
-    }
-
-    private TraceEvent buildToolTraceEvent(ToolCall call, Long latencyMs) {
-        return new TraceEvent(
-                clock.millis(),
-                "ev-tool-" + call.callId(),
-                "tool",
-                2,
-                call.name(),
-                call.arguments(),
-                List.of(
-                        List.of("call_id", call.callId() != null ? call.callId() : ""),
-                        List.of("arguments", call.arguments() != null ? call.arguments() : "{}"),
-                        List.of("output", call.output() != null ? call.output() : "— not returned —")
-                ),
-                latencyMs,
-                null,
-                null,
-                null,
-                call.status(),
-                null
-        );
-    }
-
-    private static void upsertInMemory(List<TraceEvent> events, TraceEvent event) {
-        if (event.id() != null && !event.id().isBlank()) {
-            for (int idx = 0; idx < events.size(); idx++) {
-                if (event.id().equals(events.get(idx).id())) {
-                    events.set(idx, event);
-                    return;
-                }
-            }
-        }
-        events.add(event);
-    }
-
-    private static RunRecord snapshotOf(RunRecord source) {
-        return source.copy();
     }
 
     private static RunStore inMemoryRunStore() {
@@ -1208,7 +1030,7 @@ public class LLMService {
             }
 
             private RunRecord copyOf(RunRecord source) {
-                return snapshotOf(source);
+                return source.copy();
             }
         };
     }
