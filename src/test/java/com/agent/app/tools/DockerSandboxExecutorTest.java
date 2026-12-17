@@ -173,13 +173,18 @@ class DockerSandboxExecutorTest {
             }
         });
         t.start();
-        Thread.sleep(300);
+        awaitParked(t);
+        // Parked in the permit wait, so the wait it reports is already far past the millisecond the
+        // number is rounded to. The old shape slept a fixed 300 ms and then asserted the measured
+        // wait was at least 250 ms, which a runner that started the thread late turned into a
+        // failure about the runner.
+        Thread.sleep(50L);
         assertEquals(null, waiter.get(), "still waiting while the only slot is taken");
         executor.release("run-a");
         t.join(5_000);
         assertEquals(0, waiter.get().exitCode());
         assertEquals(1, executor.liveContainers());
-        assertTrue(waitedMs.get() >= 250, "the wait is reported, got " + waitedMs.get() + " ms");
+        assertTrue(waitedMs.get() > 0L, "the wait is reported, got " + waitedMs.get() + " ms");
     }
 
     @Test
@@ -438,5 +443,17 @@ class DockerSandboxExecutorTest {
         @Override public Clock withZone(ZoneId zone) { return this; }
         @Override public Instant instant() { return Instant.ofEpochMilli(millis.get()); }
         @Override public long millis() { return millis.get(); }
+    }
+
+    /** Waits until the thread is parked on something, so no test has to guess how long that takes. */
+    private static void awaitParked(Thread thread) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (thread.isAlive() && System.currentTimeMillis() < deadline) {
+            Thread.State state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                return;
+            }
+            Thread.sleep(5L);
+        }
     }
 }

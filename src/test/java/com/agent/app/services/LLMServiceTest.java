@@ -812,6 +812,10 @@ class LLMServiceTest {
         assertEquals(2, service.queueDepth(), "a refused run does not take a queue place");
         assertTrue(store.load("run-4").isEmpty());
 
+        // The slot is held a moment longer before it is handed over, so the wait the queued runs
+        // report is well clear of the millisecond the figure is rounded to. This is what makes the
+        // two assertions below about the queue and not about how fast the assertions above ran.
+        Thread.sleep(20L);
         allowFinish.countDown();
         assertEquals("ok", first.get(5, TimeUnit.SECONDS).response());
         assertEquals("ok", second.get(5, TimeUnit.SECONDS).response());
@@ -819,10 +823,15 @@ class LLMServiceTest {
         assertEquals(0, service.queueDepth());
         assertEquals(0, service.activeRuns());
         assertEquals(List.of("run-2", "run-3"), order, "queued runs start in arrival order");
+        // What the queue promises: the run that was admitted at once did not wait, and the runs that
+        // queued behind it did. The two queued waits are not compared against each other: which of
+        // them the semaphore wakes first is the scheduler's call, so that comparison was a test of
+        // the machine rather than of the queue.
         assertEquals(0L, store.load("run-1").orElseThrow().queueWaitMs, "a run that started at once did not wait");
-        assertTrue(store.load("run-2").orElseThrow().queueWaitMs >= 0L);
-        assertTrue(store.load("run-3").orElseThrow().queueWaitMs >= store.load("run-2").orElseThrow().queueWaitMs,
-                "the run behind waited at least as long as the one in front");
+        assertTrue(store.load("run-2").orElseThrow().queueWaitMs > 0L,
+                "the first run behind the slot reports the wait it did");
+        assertTrue(store.load("run-3").orElseThrow().queueWaitMs > 0L,
+                "the second run behind the slot reports the wait it did");
     }
 
     @Test
@@ -1549,56 +1558,23 @@ class LLMServiceTest {
         @Override public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
     }
 
+    /**
+     * A store that keeps a copy of each record in a map. The copy is RunRecord.copy(), not a list of
+     * fields written out again here: the hand-written version dropped every field it had not been
+     * taught about, queueWaitMs among them, so a test could assert about a wait and be reading a zero
+     * that never came from the queue.
+     */
     private RunStore testStore(Map<String, RunRecord> backing) {
         return new RunStore() {
             @Override
             public void save(RunRecord record) {
-                RunRecord copy = new RunRecord();
-                copy.runId = record.runId;
-                copy.userId = record.userId;
-                copy.status = record.status;
-                copy.step = record.step;
-                copy.lastResponseId = record.lastResponseId;
-                copy.containerId = record.containerId;
-                copy.currentToolCalls = record.currentToolCalls == null
-                        ? new ArrayList<>()
-                        : new ArrayList<>(record.currentToolCalls);
-                copy.events = record.events == null
-                        ? new ArrayList<>()
-                        : new ArrayList<>(record.events);
-                copy.prompt = record.prompt;
-                copy.finalResponse = record.finalResponse;
-                copy.error = record.error;
-                copy.startedAt = record.startedAt;
-                copy.lastHeartbeatAt = record.lastHeartbeatAt;
-                copy.endedAt = record.endedAt;
-                backing.put(record.runId, copy);
+                backing.put(record.runId, record.copy());
             }
 
             @Override
             public Optional<RunRecord> load(String runId) {
                 RunRecord stored = backing.get(runId);
-                if (stored == null) {
-                    return Optional.empty();
-                }
-                RunRecord copy = new RunRecord();
-                copy.runId = stored.runId;
-                copy.userId = stored.userId;
-                copy.status = stored.status;
-                copy.step = stored.step;
-                copy.lastResponseId = stored.lastResponseId;
-                copy.containerId = stored.containerId;
-                copy.currentToolCalls = new ArrayList<>(stored.currentToolCalls);
-                copy.events = stored.events == null
-                        ? new ArrayList<>()
-                        : new ArrayList<>(stored.events);
-                copy.prompt = stored.prompt;
-                copy.finalResponse = stored.finalResponse;
-                copy.error = stored.error;
-                copy.startedAt = stored.startedAt;
-                copy.lastHeartbeatAt = stored.lastHeartbeatAt;
-                copy.endedAt = stored.endedAt;
-                return Optional.of(copy);
+                return stored == null ? Optional.empty() : Optional.of(stored.copy());
             }
         };
     }

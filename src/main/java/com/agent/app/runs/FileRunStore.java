@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -39,6 +40,13 @@ public class FileRunStore implements RunStore {
 
     private final Path baseDir;
     private final ObjectMapper mapper;
+    /**
+     * How many run files this store has parsed. A page is cheap because it parses the records it
+     * returns, so the count is the cost of a listing and a test can assert on it instead of timing
+     * one: a wall-clock comparison of twenty reads against five thousand says as much about the
+     * machine as about the code.
+     */
+    private final AtomicLong parsedRecords = new AtomicLong();
 
     public FileRunStore() {
         this(Path.of("runs"));
@@ -236,6 +244,16 @@ public class FileRunStore implements RunStore {
         }
     }
 
+    /** Run files parsed since the count was last reset, so a test can count a page's work. */
+    long parsedRecordCount() {
+        return parsedRecords.get();
+    }
+
+    /** Starts the count again, so a test can measure one listing rather than everything before it. */
+    void resetParsedRecordCount() {
+        parsedRecords.set(0L);
+    }
+
     int activeLockCount() {
         int count = 0;
         for (Path key : LOCKS.keySet()) {
@@ -359,6 +377,7 @@ public class FileRunStore implements RunStore {
         if (!Files.exists(target)) {
             return Optional.empty();
         }
+        parsedRecords.incrementAndGet();
         try {
             return Optional.of(mapper.readValue(target.toFile(), RunRecord.class));
         } catch (IOException e) {

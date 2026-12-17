@@ -27,7 +27,7 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` runs 199 tests, all passing on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
+- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` runs 220 tests, all passing on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
 - **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. Nothing builds the image automatically.
 - **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain and no TLS, and it is a benchmark instance that gets terminated, not a service. CI runs the test suite on every push and pull request.
 - **No test starts a container.** The Docker command lines are still asserted against a fake executor, so a broken image or a Docker version that rejects a flag only shows up on a machine with Docker. See [Testing](#testing).
@@ -308,7 +308,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, 2 minutes to create a co
 
 ## Testing
 
-`mvn test`, 201 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
+`mvn test`, 220 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
 changed: Maven recompiles only the sources whose timestamps moved, so an incremental build can pass while a
 test file no longer compiles, and the first clean build is CI's.
 

@@ -10,21 +10,20 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
-import java.nio.file.FileVisitOption;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.EnumSet;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
+import java.util.stream.Stream;
 
 /**
  * Read-only views of the run workspace that run on the harness host, so the model can find its way
@@ -197,39 +196,31 @@ public final class WorkspaceScanTools {
         }
         int maxResults = intArg(args, "max_results", DEFAULT_MAX_RESULTS, 1, HARD_MAX_RESULTS);
 
-        List<String> matches = new ArrayList<>();
+        List<Match> matches = new ArrayList<>();
         int[] unreadable = {0};
         boolean[] truncated = {false};
         int[] chars = {0};
         try {
-            Files.walkFileTree(start, EnumSet.noneOf(FileVisitOption.class), HARD_MAX_DEPTH, new SimpleFileVisitor<>() {
+            walkSorted(start, HARD_MAX_DEPTH, new SortedVisitor() {
                 @Override
-                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                    if (!dir.equals(start) && SKIPPED_DIRECTORIES.contains(dir.getFileName().toString())) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                public Walk file(Path file, BasicFileAttributes attrs) {
                     if (!attrs.isRegularFile()) {
-                        return FileVisitResult.CONTINUE;
+                        return Walk.CONTINUE;
                     }
                     String relative = relative(start, file);
                     if (filter != null && !filter.test(relative)) {
-                        return FileVisitResult.CONTINUE;
+                        return Walk.CONTINUE;
                     }
                     if (attrs.size() > MAX_SEARCH_FILE_BYTES) {
-                        return FileVisitResult.CONTINUE;
+                        return Walk.CONTINUE;
                     }
                     try {
                         if (WorkspaceFileTools.looksBinary(file)) {
-                            return FileVisitResult.CONTINUE;
+                            return Walk.CONTINUE;
                         }
                     } catch (IOException e) {
                         unreadable[0]++;
-                        return FileVisitResult.CONTINUE;
+                        return Walk.CONTINUE;
                     }
                     try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
                         String line;
@@ -239,29 +230,33 @@ public final class WorkspaceScanTools {
                             if (!pattern.matcher(line).find()) {
                                 continue;
                             }
-                            String match = relative + ":" + lineNumber + ": " + clip(line);
+                            Match match = new Match(relative, lineNumber, clip(line));
                             matches.add(match);
-                            chars[0] += match.length() + 1;
+                            chars[0] += match.rendered().length() + 1;
                             if (matches.size() > maxResults || chars[0] > MAX_SEARCH_OUTPUT_CHARS) {
                                 truncated[0] = true;
-                                return FileVisitResult.TERMINATE;
+                                return Walk.STOP;
                             }
                         }
                     } catch (IOException e) {
                         unreadable[0]++;
                     }
-                    return FileVisitResult.CONTINUE;
+                    return Walk.CONTINUE;
                 }
 
                 @Override
-                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                public void failed(Path path, IOException e) {
                     unreadable[0]++;
-                    return FileVisitResult.CONTINUE;
                 }
             });
         } catch (IOException e) {
             return "Error: could not search " + rawPath + ": " + e.getMessage();
         }
+
+        // The walk is in name order, but the answer is sorted on the path as well: the order the
+        // file system hands entries back in is not the same on every machine, and a result list
+        // that follows it is a result list that changes when the tree moves to another disk.
+        matches.sort(Comparator.comparing(Match::path).thenComparingInt(Match::lineNumber));
 
         String where = filter == null ? rawPath : rawPath + " (glob '" + glob + "')";
         if (matches.isEmpty()) {
@@ -271,12 +266,12 @@ public final class WorkspaceScanTools {
 
         StringBuilder out = new StringBuilder();
         int written = 0;
-        for (String match : matches) {
+        for (Match match : matches) {
             if (written == maxResults) {
                 truncated[0] = true;
                 break;
             }
-            out.append(match).append('\n');
+            out.append(match.rendered()).append('\n');
             written++;
         }
         if (truncated[0]) {
@@ -335,51 +330,48 @@ public final class WorkspaceScanTools {
         // and capped so a huge tree cannot fill memory before the cap is reached.
         int collectCap = Math.min(20_000, Math.max(5_000, maxEntries * 10));
         List<String> entries = new ArrayList<>();
+        boolean[] capped = {false};
         boolean[] truncated = {false};
         try {
-            Files.walkFileTree(start, EnumSet.noneOf(FileVisitOption.class), maxDepth, new SimpleFileVisitor<>() {
+            walkSorted(start, maxDepth, new SortedVisitor() {
                 @Override
-                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                    if (dir.equals(start)) {
-                        return FileVisitResult.CONTINUE;
+                public Walk directory(Path dir, int depth) {
+                    if (filter != null) {
+                        return Walk.CONTINUE;
                     }
-                    if (SKIPPED_DIRECTORIES.contains(dir.getFileName().toString())) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    if (filter == null) {
-                        entries.add(relative(start, dir) + "/");
-                        if (entries.size() > collectCap) {
-                            truncated[0] = true;
-                            return FileVisitResult.TERMINATE;
-                        }
-                    }
-                    return FileVisitResult.CONTINUE;
+                    entries.add(relative(start, dir) + "/");
+                    return addCapped();
                 }
 
                 @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    // A directory sitting exactly on the depth limit arrives here instead of in
-                    // preVisitDirectory, so it still gets listed, with its slash, and is not walked.
-                    boolean directory = attrs.isDirectory();
+                public Walk file(Path file, BasicFileAttributes attrs) {
+                    // A directory sitting exactly on the depth limit arrives here through
+                    // directory(): it is listed with its slash and is not walked into.
                     String relative = relative(start, file);
-                    if (directory ? filter == null : filter == null || filter.test(relative)) {
-                        entries.add(directory ? relative + "/" : relative);
-                        if (entries.size() > collectCap) {
-                            truncated[0] = true;
-                            return FileVisitResult.TERMINATE;
-                        }
+                    if (filter != null && !filter.test(relative)) {
+                        return Walk.CONTINUE;
                     }
-                    return FileVisitResult.CONTINUE;
+                    entries.add(relative);
+                    return addCapped();
                 }
 
                 @Override
-                public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                    return FileVisitResult.CONTINUE;
+                public void failed(Path path, IOException e) {
+                    // An entry that cannot be read is left out of the listing, as it always was.
+                }
+
+                private Walk addCapped() {
+                    if (entries.size() > collectCap) {
+                        capped[0] = true;
+                        return Walk.STOP;
+                    }
+                    return Walk.CONTINUE;
                 }
             });
         } catch (IOException e) {
             return "Error: could not walk " + rawPath + ": " + e.getMessage();
         }
+        truncated[0] = capped[0];
 
         if (entries.isEmpty()) {
             return filter == null
@@ -403,6 +395,83 @@ public final class WorkspaceScanTools {
                     .append(" entries; narrow path, glob or max_depth to see the rest]");
         }
         return trimTrailingNewline(out);
+    }
+
+    /** One matching line: the file it was found in, the line number and the clipped text. */
+    private record Match(String path, int lineNumber, String text) {
+        String rendered() {
+            return path + ":" + lineNumber + ": " + text;
+        }
+    }
+
+    /** What a walk should do with an entry once the visitor has looked at it. */
+    private enum Walk { CONTINUE, STOP }
+
+    private interface SortedVisitor {
+        /** A directory that is about to be walked, at {@code depth}. */
+        default Walk directory(Path dir, int depth) {
+            return Walk.CONTINUE;
+        }
+
+        /** A non-directory entry. */
+        Walk file(Path file, BasicFileAttributes attrs) throws IOException;
+
+        /** An entry that could not be read. */
+        default void failed(Path path, IOException e) {}
+    }
+
+    /**
+     * Walks {@code start} one directory at a time, in name order, and never follows a symlink.
+     *
+     * <p>{@link Files#walkFileTree} hands back directory entries in whatever order the file system
+     * keeps them: alphabetical on ext4, allocation order on APFS, and not the same twice on a
+     * runner. A listing or a search that keeps that order answers differently on different machines
+     * and, when a result is cut at a limit, cuts a different set. Sorting each directory by name
+     * makes the walk, the answer and the cut the same everywhere.
+     */
+    private static void walkSorted(Path start, int maxDepth, SortedVisitor visitor) throws IOException {
+        walkSorted(start, 0, maxDepth, visitor);
+    }
+
+    /** @return false when the visitor asked for the whole walk to stop */
+    private static boolean walkSorted(Path dir, int depth, int maxDepth, SortedVisitor visitor)
+            throws IOException {
+        List<Path> children;
+        try (Stream<Path> stream = Files.list(dir)) {
+            children = stream
+                    .sorted(Comparator.comparing(path -> path.getFileName().toString()))
+                    .toList();
+        } catch (IOException e) {
+            visitor.failed(dir, e);
+            return true;
+        }
+        for (Path child : children) {
+            BasicFileAttributes attrs;
+            try {
+                attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            } catch (IOException e) {
+                visitor.failed(child, e);
+                continue;
+            }
+            if (attrs.isDirectory()) {
+                if (SKIPPED_DIRECTORIES.contains(child.getFileName().toString())) {
+                    continue;
+                }
+                Walk next = visitor.directory(child, depth + 1);
+                if (next == Walk.STOP) {
+                    return false;
+                }
+                if (next == Walk.CONTINUE && depth + 1 < maxDepth
+                        && !walkSorted(child, depth + 1, maxDepth, visitor)) {
+                    return false;
+                }
+            } else {
+                if (visitor.file(child, attrs) == Walk.STOP) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /** Resolves {@code rawPath} inside the run workspace, exactly like the file tools do. */

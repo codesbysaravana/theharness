@@ -221,8 +221,10 @@ class WorkspaceScanToolsTest {
     void searchSkipsBinaryFilesBuildOutputAndHonoursAGlob() throws Exception {
         WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
         Path ws = workspaces.ensureWorkspace("run-skip");
-        Files.writeString(ws.resolve("a.java"), "needle\n");
+        // b.txt is written first, so a result in the order the directory happens to hold these files
+        // is not a result in the order this asserts: only sorting on the path gives a.java first.
         Files.writeString(ws.resolve("b.txt"), "needle\n");
+        Files.writeString(ws.resolve("a.java"), "needle\n");
         Files.createDirectories(ws.resolve("node_modules/pkg"));
         Files.writeString(ws.resolve("node_modules/pkg/index.js"), "needle\n");
         Files.createDirectories(ws.resolve("target"));
@@ -237,6 +239,27 @@ class WorkspaceScanToolsTest {
         String filtered = tool.handler().apply(ctx,
                 mapper.createObjectNode().put("query", "needle").put("glob", "*.java"));
         assertEquals("a.java:1: needle", filtered);
+    }
+
+    @Test
+    void searchAnswersInPathOrderWhateverOrderTheFilesWereMadeIn() throws Exception {
+        WorkspaceManager workspaces = new WorkspaceManager(tempDir.resolve("workspaces"));
+        Path ws = workspaces.ensureWorkspace("run-order");
+        Files.createDirectories(ws.resolve("src"));
+        Files.writeString(ws.resolve("src/zeta.java"), "needle\n");
+        Files.writeString(ws.resolve("middle.txt"), "needle\n");
+        Files.writeString(ws.resolve("src/alpha.java"), "needle\nneedle again\n");
+        Files.writeString(ws.resolve("another.txt"), "needle\n");
+
+        String out = searchTool(workspaces).handler().apply(
+                new Tool.Context("run-order", ws), mapper.createObjectNode().put("query", "needle"));
+
+        assertEquals(List.of(
+                "another.txt:1: needle",
+                "middle.txt:1: needle",
+                "src/alpha.java:1: needle",
+                "src/alpha.java:2: needle again",
+                "src/zeta.java:1: needle"), out.lines().toList(), out);
     }
 
     @Test

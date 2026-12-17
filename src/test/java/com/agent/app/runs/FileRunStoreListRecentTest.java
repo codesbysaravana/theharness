@@ -15,6 +15,12 @@ import org.junit.jupiter.api.io.TempDir;
  * A run list asks for a page. These tests are about what that page costs on a directory that has
  * grown, not about the JSON: the old shape parsed every record and applied the limit afterwards, so
  * twenty of five thousand cost five thousand reads.
+ *
+ * <p>The cost is counted, not timed. An earlier version of this test compared how long the page
+ * took against how long reading everything took and called a page that was not three times faster a
+ * page that read the whole directory; on a CI runner the two measurements came out 182 ms against
+ * 491 ms and the test failed on a page that was doing exactly the right thing. A count of the
+ * records parsed says the same thing about the code and nothing about the machine.
  */
 class FileRunStoreListRecentTest {
 
@@ -23,27 +29,25 @@ class FileRunStoreListRecentTest {
     private static final int PROMPT_CHARS = 4_000;
 
     @Test
-    void aPageOfTheNewestRunsDoesNotReadEveryRecordOnDisk(@TempDir Path dir) throws Exception {
+    void aPageOfTheNewestRunsParsesOnlyTheRecordsItReturns(@TempDir Path dir) throws Exception {
         seedRuns(dir, RUNS, "user-1");
         FileRunStore store = new FileRunStore(dir);
 
-        long allStart = System.nanoTime();
+        store.resetParsedRecordCount();
         List<RunRecord> all = store.listAll();
-        long allMillis = (System.nanoTime() - allStart) / 1_000_000L;
+        long allParses = store.parsedRecordCount();
 
-        long pageStart = System.nanoTime();
+        store.resetParsedRecordCount();
         List<RunRecord> page = store.listRecent("user-1", 20);
-        long pageMillis = (System.nanoTime() - pageStart) / 1_000_000L;
+        long pageParses = store.parsedRecordCount();
 
         assertEquals(RUNS, all.size(), "the reading-everything list is the one being compared against");
+        assertEquals(RUNS, allParses, "the full list parses every record on disk");
         assertEquals(20, page.size());
         assertEquals("run-" + RUNS, page.get(0).runId, "newest modified first");
         assertEquals("run-" + (RUNS - 19), page.get(19).runId);
-
-        assertTrue(pageMillis < 500,
-                "a page of 20 of " + RUNS + " runs took " + pageMillis + " ms");
-        assertTrue(pageMillis * 3 <= allMillis,
-                "a page of 20 took " + pageMillis + " ms against " + allMillis + " ms for every run:"
+        assertEquals(20, pageParses,
+                "a page of 20 of " + RUNS + " runs parsed " + pageParses + " records:"
                         + " the page is reading the whole directory");
     }
 
@@ -52,11 +56,14 @@ class FileRunStoreListRecentTest {
         seedAlternatingRuns(dir, 40);
         FileRunStore store = new FileRunStore(dir);
 
+        store.resetParsedRecordCount();
         List<RunRecord> mine = store.listRecent("user-1", 5);
 
         assertEquals(List.of("run-39", "run-37", "run-35", "run-33", "run-31"),
                 mine.stream().map(record -> record.runId).toList());
         assertTrue(mine.stream().allMatch(record -> "user-1".equals(record.userId)));
+        assertEquals(10, store.parsedRecordCount(),
+                "five of somebody else's runs are read past and no more: ten files for five results");
     }
 
     @Test
@@ -125,9 +132,12 @@ class FileRunStoreListRecentTest {
         }
         FileRunStore store = new FileRunStore(dir);
 
+        store.resetParsedRecordCount();
         List<RunRecord> page = store.listRecent("user-1", 20);
 
         assertEquals(20, page.size());
         assertEquals("run-" + RUNS, page.get(0).runId);
+        assertEquals(20, store.parsedRecordCount(),
+                "the twenty newest are all that is read: an older file that cannot be parsed is not a page's problem");
     }
 }
