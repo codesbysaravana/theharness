@@ -645,6 +645,43 @@ class OpenaiHandlerTest {
         }
     }
 
+    @Test
+    void aBodyThatCouldNotBeBuiltAnswers500NotA200() throws Exception {
+        ObjectMapper failing = new ObjectMapper() {
+            @Override
+            public String writeValueAsString(Object value) throws com.fasterxml.jackson.core.JsonProcessingException {
+                throw new com.fasterxml.jackson.core.JsonProcessingException("boom") {};
+            }
+        };
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(new StubLLMService(), failing);
+        router.addRoute(HttpMethod.GET, "/runs", handler::listRuns);
+
+        EmbeddedChannel channel = new EmbeddedChannel(new DispatcherHandler(router));
+        channel.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                "/runs",
+                Unpooled.copiedBuffer("", CharsetUtil.UTF_8)
+        ));
+
+        FullHttpResponse res = null;
+        for (int attempt = 0; attempt < 100 && res == null; attempt++) {
+            channel.runPendingTasks();
+            res = channel.readOutbound();
+            if (res == null) {
+                Thread.sleep(10);
+            }
+        }
+        assertTrue(res != null, "the handler answered with something");
+        try {
+            assertEquals(500, res.status().code(), "a body that could not be built is a server error, not a 200");
+        } finally {
+            res.release();
+        }
+    }
+
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);

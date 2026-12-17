@@ -47,9 +47,15 @@ import java.util.concurrent.atomic.AtomicReference;
 public class OpenaiHandler implements RouteHandler {
 
     private final LLMService llmService;
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper;
 
     public OpenaiHandler(LLMService llmService) {
+        this(llmService, new ObjectMapper());
+    }
+
+    /** The mapper is a seam: a test hands in one that fails, to prove a failure is not a 200. */
+    OpenaiHandler(LLMService llmService, ObjectMapper mapper) {
+        this.mapper = mapper != null ? mapper : new ObjectMapper();
         this.llmService = llmService;
     }
 
@@ -105,7 +111,7 @@ public class OpenaiHandler implements RouteHandler {
                 completeRunAsync(ctx, keepAlive, runId, future);
                 return;
             }
-            sendJson(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
+            sendBody(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
             return;
         }
         completeRunAsync(ctx, keepAlive, runId, future);
@@ -144,7 +150,7 @@ public class OpenaiHandler implements RouteHandler {
                         return;
                     }
                     if (record.status == RunStatus.COMPLETED) {
-                        sendJson(ctx, HttpResponseStatus.OK, runResultJson(new RunResult(record.runId, record.finalResponse)), keepAlive);
+                        sendBody(ctx, HttpResponseStatus.OK, runResultJson(new RunResult(record.runId, record.finalResponse)), keepAlive);
                         return;
                     }
                     if (!retryRunning && hasRunningTool(record)) {
@@ -161,7 +167,7 @@ public class OpenaiHandler implements RouteHandler {
                         completeRunAsync(ctx, keepAlive, runId, future);
                         return;
                     }
-                    sendJson(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
+                    sendBody(ctx, HttpResponseStatus.ACCEPTED, acceptedJson(runId), keepAlive);
                 })
         );
     }
@@ -185,7 +191,7 @@ public class OpenaiHandler implements RouteHandler {
                         sendJson(ctx, mapErrorStatus(cause), errorJson(null, cause.getMessage()), keepAlive);
                         return;
                     }
-                    sendJson(ctx, HttpResponseStatus.OK, runsListJson(runs), keepAlive);
+                    sendBody(ctx, HttpResponseStatus.OK, runsListJson(runs), keepAlive);
                 })
         );
     }
@@ -208,7 +214,7 @@ public class OpenaiHandler implements RouteHandler {
                         sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
                         return;
                     }
-                    sendJson(ctx, HttpResponseStatus.OK, runDetailJson(record), keepAlive);
+                    sendBody(ctx, HttpResponseStatus.OK, runDetailJson(record), keepAlive);
                 })
         );
     }
@@ -252,7 +258,7 @@ public class OpenaiHandler implements RouteHandler {
                         sendJson(ctx, mapErrorStatus(cause), errorJson(runId, cause.getMessage()), keepAlive);
                         return;
                     }
-                    sendJson(ctx, HttpResponseStatus.OK, runDetailJson(record), keepAlive);
+                    sendBody(ctx, HttpResponseStatus.OK, runDetailJson(record), keepAlive);
                 })
         );
     }
@@ -421,7 +427,7 @@ public class OpenaiHandler implements RouteHandler {
                         sendJson(ctx, status, errorJson(runId, cause.getMessage()), keepAlive, retryAfter);
                         return;
                     }
-                    sendJson(ctx, HttpResponseStatus.OK, runResultJson(result), keepAlive);
+                    sendBody(ctx, HttpResponseStatus.OK, runResultJson(result), keepAlive);
                 })
         );
     }
@@ -452,7 +458,7 @@ public class OpenaiHandler implements RouteHandler {
             node.put("status", RunStatus.IN_PROGRESS.name());
             return mapper.writeValueAsString(node);
         } catch (Exception e) {
-            return "{\"error\":\"Failed to serialize response\"}";
+            return null;
         }
     }
 
@@ -463,7 +469,7 @@ public class OpenaiHandler implements RouteHandler {
             node.put("response", result.response());
             return mapper.writeValueAsString(node);
         } catch (Exception e) {
-            return "{\"error\":\"Failed to serialize response\"}";
+            return null;
         }
     }
 
@@ -477,7 +483,7 @@ public class OpenaiHandler implements RouteHandler {
             }
             return mapper.writeValueAsString(root);
         } catch (Exception e) {
-            return "{\"error\":\"Failed to serialize runs\"}";
+            return null;
         }
     }
 
@@ -548,7 +554,7 @@ public class OpenaiHandler implements RouteHandler {
             }
             return mapper.writeValueAsString(node);
         } catch (Exception e) {
-            return "{\"error\":\"Failed to serialize run\"}";
+            return null;
         }
     }
 
@@ -646,6 +652,19 @@ public class OpenaiHandler implements RouteHandler {
 
     private void sendJson(ChannelHandlerContext ctx, HttpResponseStatus status, String body, boolean keepAlive) {
         sendJson(ctx, status, body, keepAlive, null);
+    }
+
+    /**
+     * The one way a body leaves this handler. A body that could not be built is null, and null is a
+     * server error: answering the status the caller asked for would put a 200 on a failure.
+     */
+    private void sendBody(ChannelHandlerContext ctx, HttpResponseStatus status, String body, boolean keepAlive) {
+        if (body == null) {
+            sendJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR,
+                    "{\"error\":\"Internal server error\"}", false);
+            return;
+        }
+        sendJson(ctx, status, body, keepAlive);
     }
 
     private void sendJson(
