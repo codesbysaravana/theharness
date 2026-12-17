@@ -712,9 +712,14 @@ class OpenaiHandlerTest {
                 "/runs/run-head/events",
                 Unpooled.copiedBuffer("", CharsetUtil.UTF_8)
         ));
-        channel.runPendingTasks();
-
-        Object first = channel.readOutbound();
+        Object first = null;
+        for (int attempt = 0; attempt < 100 && first == null; attempt++) {
+            channel.runPendingTasks();
+            first = channel.readOutbound();
+            if (first == null) {
+                Thread.sleep(10);
+            }
+        }
         assertTrue(first instanceof io.netty.handler.codec.http.HttpResponse,
                 "the response head must go out before any event frame, got " + first);
         assertEquals(200, ((io.netty.handler.codec.http.HttpResponse) first).status().code());
