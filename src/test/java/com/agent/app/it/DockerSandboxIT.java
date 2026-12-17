@@ -1,6 +1,7 @@
 package com.agent.app.it;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.agent.app.tools.DockerSandboxExecutor;
@@ -69,6 +70,34 @@ class DockerSandboxIT {
                             .orElse(""),
                     "the container must run as the uid the workspace mount is set up for, output was:\n"
                             + result.output());
+        }
+    }
+
+    /**
+     * A command that is still running when the process docker watches exits loses everything it prints
+     * after that point, and its exit code, without saying so. That is what a bare {@code setsid} did
+     * here: docker exec starts the process as a process group leader, setsid forked, the parent exited
+     * 0 at once, and the tool reported success while the command ran on. The marker below is printed
+     * after the sleep, which is past the point the old command line gave up on, and the command's own
+     * exit code has to survive the same trip.
+     */
+    @Test
+    void keepsWhatACommandPrintsAfterItSleepsInARealContainer(@TempDir Path workspaceRoot) throws Exception {
+        Files.createDirectories(workspaceRoot);
+        SandboxSpec spec = new SandboxSpec(IMAGE, "none", "512m", "1.0", 128, workspaceRoot);
+        try (DockerSandboxExecutor executor = new DockerSandboxExecutor(spec, Duration.ofSeconds(30))) {
+            SandboxExecutor.ExecutionResult result = executor.execute(SandboxExecutor.Request.of(
+                    "run-it-slow",
+                    workspaceRoot,
+                    "sleep 4; echo late-marker; exit 3",
+                    Duration.ofSeconds(60)
+            ));
+
+            assertFalse(result.timedOut(), "the harness's own timeout fired, output was:\n" + result.output());
+            assertTrue(result.output().contains("late-marker"),
+                    "output printed after the command slept was dropped, output was:\n" + result.output());
+            assertEquals(3, result.exitCode(),
+                    "the command's own exit code, output was:\n" + result.output());
         }
     }
 
