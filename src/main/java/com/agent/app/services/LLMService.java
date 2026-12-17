@@ -7,6 +7,7 @@ import com.agent.app.conversations.ConversationService;
 import com.agent.app.conversations.ConversationStore;
 import com.agent.app.conversations.InMemoryConversationStore;
 import com.agent.app.conversations.Turn;
+import com.agent.app.runs.InMemoryRunStore;
 import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCall;
@@ -28,9 +29,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -39,11 +38,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 public class LLMService {
@@ -120,7 +116,7 @@ public class LLMService {
     }
 
     public LLMService(ToolRegistry toolRegistry) {
-        this(toolRegistry, inMemoryRunStore());
+        this(toolRegistry, new InMemoryRunStore());
     }
 
     public LLMService(ToolRegistry toolRegistry, RunStore runStore) {
@@ -128,11 +124,11 @@ public class LLMService {
     }
 
     public LLMService(ModelProvider provider) {
-        this(new ToolRegistry(), inMemoryRunStore(), provider);
+        this(new ToolRegistry(), new InMemoryRunStore(), provider);
     }
 
     public LLMService(ToolRegistry toolRegistry, ModelProvider provider) {
-        this(toolRegistry, inMemoryRunStore(), provider);
+        this(toolRegistry, new InMemoryRunStore(), provider);
     }
 
     public LLMService(ToolRegistry toolRegistry, RunStore runStore, ModelProvider provider) {
@@ -951,86 +947,6 @@ public class LLMService {
             @Override
             public int sweepOrphans(Set<String> liveRunIds) {
                 return 0;
-            }
-        };
-    }
-
-    private static RunStore inMemoryRunStore() {
-        final class LockEntry {
-            final ReentrantLock reentrantLock = new ReentrantLock();
-            int refs = 0;
-        }
-
-        Map<String, RunRecord> store = new ConcurrentHashMap<>();
-        ConcurrentHashMap<String, LockEntry> locks = new ConcurrentHashMap<>();
-        return new RunStore() {
-            @Override
-            public void save(RunRecord record) {
-                LockEntry entry = pin(record.runId);
-                entry.reentrantLock.lock();
-                try {
-                    store.put(record.runId, copyOf(record));
-                } finally {
-                    entry.reentrantLock.unlock();
-                    unpin(record.runId, entry);
-                }
-            }
-
-            @Override
-            public Optional<RunRecord> load(String runId) {
-                LockEntry entry = pin(runId);
-                entry.reentrantLock.lock();
-                try {
-                    RunRecord stored = store.get(runId);
-                    return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
-                } finally {
-                    entry.reentrantLock.unlock();
-                    unpin(runId, entry);
-                }
-            }
-
-            @Override
-            public List<RunRecord> listAll() {
-                List<RunRecord> all = new ArrayList<>(store.size());
-                for (RunRecord stored : store.values()) {
-                    all.add(copyOf(stored));
-                }
-                return all;
-            }
-
-            @Override
-            public RunLock acquireLock(String runId) {
-                LockEntry entry = pin(runId);
-                if (entry.reentrantLock.isHeldByCurrentThread() || !entry.reentrantLock.tryLock()) {
-                    unpin(runId, entry);
-                    throw new IllegalStateException("Run is already locked: " + runId);
-                }
-                return () -> {
-                    entry.reentrantLock.unlock();
-                    unpin(runId, entry);
-                };
-            }
-
-            private LockEntry pin(String runId) {
-                return locks.compute(runId, (k, existing) -> {
-                    LockEntry entry = existing != null ? existing : new LockEntry();
-                    entry.refs++;
-                    return entry;
-                });
-            }
-
-            private void unpin(String runId, LockEntry entry) {
-                locks.computeIfPresent(runId, (k, existing) -> {
-                    if (existing != entry) {
-                        return existing;
-                    }
-                    existing.refs--;
-                    return existing.refs == 0 ? null : existing;
-                });
-            }
-
-            private RunRecord copyOf(RunRecord source) {
-                return source.copy();
             }
         };
     }
