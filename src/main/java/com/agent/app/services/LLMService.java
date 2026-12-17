@@ -23,10 +23,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -172,6 +177,9 @@ public class LLMService {
     private final DoubleSupplier jitterSource;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
     private final ThreadLocal<Long> activeDeadlineMs = new ThreadLocal<>();
+    /** Where this thread's model call sends output as it streams: (kind, text). Null means do not stream. */
+    private final ThreadLocal<java.util.function.BiConsumer<String, String>> activeDeltaSink = new ThreadLocal<>();
+    private volatile boolean streamModelOutput = false;
 
     public LLMService() {
         this(new ToolRegistry());
@@ -501,6 +509,15 @@ public class LLMService {
         this.stubModel = stubModel;
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
+    }
+
+    /** Whether model calls stream their output to watchers. Off until the application turns it on. */
+    public void enableModelStreaming(boolean enabled) {
+        this.streamModelOutput = enabled;
+    }
+
+    public AutoCloseable subscribeDeltas(String runId, RunEventBus.DeltaListener listener) {
+        return eventBus.subscribeDeltas(runId, listener);
     }
 
     public AutoCloseable subscribeRun(String runId, Consumer<RunRecord> listener) {
@@ -922,6 +939,10 @@ public class LLMService {
         activeRuns.put(record.runId, active);
         long deadlineMs = clock.millis() + runWallClock.toMillis();
         activeDeadlineMs.set(deadlineMs);
+        if (streamModelOutput && stubModel == null) {
+            String streamRunId = record.runId;
+            activeDeltaSink.set((kind, text) -> eventBus.publishDelta(streamRunId, kind, text));
+        }
         try {
             while (record.step < maxToolSteps) {
                 if (active.cancelled.get()) {
@@ -976,6 +997,7 @@ public class LLMService {
                     record.firstModelCallAt = reqStart;
                 }
                 JsonNode root = sendResponsesRequest(body);
+                eventBus.clearPartial(record.runId);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
                 if (active.cancelled.get()) {
@@ -1076,6 +1098,8 @@ public class LLMService {
             throw e;
         } finally {
             activeDeadlineMs.remove();
+            activeDeltaSink.remove();
+            eventBus.clearPartial(record.runId);
             activeRuns.remove(record.runId, active);
         }
     }
@@ -1114,6 +1138,11 @@ public class LLMService {
     protected JsonNode sendResponsesRequest(ObjectNode body) throws Exception {
         if (stubModel != null) {
             return stubResponse();
+        }
+
+        java.util.function.BiConsumer<String, String> sink = activeDeltaSink.get();
+        if (sink != null) {
+            return streamResponsesRequest(body, sink);
         }
 
         Long deadline = activeDeadlineMs.get();
@@ -1157,6 +1186,123 @@ public class LLMService {
     }
 
     /**
+     * The same call with stream=true: the model's text and reasoning go to the sink as they arrive,
+     * and the finished response object (the same shape the plain call returns) is the result. A
+     * stream that ends without a finished response is an error, never a half answer.
+     */
+    private JsonNode streamResponsesRequest(ObjectNode body, java.util.function.BiConsumer<String, String> sink)
+            throws Exception {
+        ObjectNode streamBody = body.deepCopy();
+        streamBody.put("stream", true);
+
+        Long deadline = activeDeadlineMs.get();
+        long remainingMs = deadline != null ? Math.max(1L, deadline - clock.millis()) : 60_000L;
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(RESPONSES_URI)
+                .timeout(Duration.ofMillis(Math.min(60_000L, Math.max(1_000L, remainingMs))))
+                .header("Authorization", "Bearer " + apiKey)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(streamBody)))
+                .build();
+
+        for (int attempt = 0; ; attempt++) {
+            if (deadline != null && clock.millis() >= deadline) {
+                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
+            }
+            HttpResponse<InputStream> response = sendStreamingRequest(request);
+            int status = response.statusCode();
+
+            if (status >= 200 && status < 300) {
+                try (InputStream in = response.body()) {
+                    return readResponseStream(in, sink, deadline);
+                }
+            }
+
+            String errorBody;
+            try (InputStream in = response.body()) {
+                errorBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            if (!RETRYABLE_STATUS_CODES.contains(status) || attempt >= MAX_HTTP_RETRIES) {
+                throw new RuntimeException("OpenAI API error (" + status + "): " + errorBody);
+            }
+            long delayMs = computeBackoffMs(attempt, response);
+            if (deadline != null && clock.millis() + delayMs >= deadline) {
+                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
+            }
+            try {
+                sleeper.sleep(delayMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+        }
+    }
+
+    /** The streaming send, separate so a test can hand back a canned event stream. */
+    protected HttpResponse<InputStream> sendStreamingRequest(HttpRequest request) throws Exception {
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+    }
+
+    /** Reads server-sent events from a Responses API stream and returns the finished response object. */
+    JsonNode readResponseStream(InputStream in, java.util.function.BiConsumer<String, String> sink, Long deadline)
+            throws IOException {
+        BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+        StringBuilder data = new StringBuilder();
+        JsonNode finished = null;
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (deadline != null && clock.millis() >= deadline) {
+                throw new RuntimeException("Run exceeded wall-clock limit (" + runWallClock.toSeconds() + "s)");
+            }
+            if (line.isEmpty()) {
+                JsonNode done = handleStreamEvent(data.toString(), sink);
+                data.setLength(0);
+                if (done != null) {
+                    finished = done;
+                }
+            } else if (line.startsWith("data:")) {
+                if (data.length() > 0) {
+                    data.append('\n');
+                }
+                data.append(line.substring(5).stripLeading());
+            }
+        }
+        if (data.length() > 0) {
+            JsonNode done = handleStreamEvent(data.toString(), sink);
+            if (done != null) {
+                finished = done;
+            }
+        }
+        if (finished == null) {
+            throw new RuntimeException("The model stream ended without a completed response");
+        }
+        return finished;
+    }
+
+    private JsonNode handleStreamEvent(String data, java.util.function.BiConsumer<String, String> sink)
+            throws IOException {
+        if (data.isBlank() || "[DONE]".equals(data.trim())) {
+            return null;
+        }
+        JsonNode event = mapper.readTree(data);
+        switch (event.path("type").asText()) {
+            case "response.output_text.delta" -> sink.accept("text", event.path("delta").asText(""));
+            case "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
+                    sink.accept("reasoning", event.path("delta").asText(""));
+            case "response.completed", "response.incomplete" -> {
+                return event.path("response");
+            }
+            case "response.failed" -> throw new RuntimeException(
+                    "OpenAI API error: " + event.path("response").path("error").path("message").asText("response failed"));
+            case "error" -> throw new RuntimeException(
+                    "OpenAI API error: " + event.path("message").asText(event.path("error").path("message").asText("stream error")));
+            default -> { }
+        }
+        return null;
+    }
+
+    /**
      * The stub provider's answer: the shape the real Responses API returns, after a fixed wait, with
      * a fixed token count, so a load test measures this service and nothing upstream of it.
      */
@@ -1185,7 +1331,7 @@ public class LLMService {
         return root;
     }
 
-    private long computeBackoffMs(int attempt, HttpResponse<String> response) {
+    private long computeBackoffMs(int attempt, HttpResponse<?> response) {
         long windowMs = INITIAL_BACKOFF_MS << attempt;
         long halfWindowMs = windowMs / 2;
         double sample = Math.max(0.0, Math.min(1.0, jitterSource.getAsDouble()));

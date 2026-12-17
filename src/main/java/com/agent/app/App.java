@@ -88,6 +88,7 @@ public class App {
         migrateLegacyRuns(runStore, conversationStore, workspaces);
         pruneExpiredWorkspaces(runStore, workspaces);
         LLMService llmService = new LLMService(tools, runStore, workspaces, sandboxExecutor, conversationStore);
+        llmService.enableModelStreaming(Config.isStreamModelOutput());
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {

@@ -27,6 +27,35 @@ class RunEventBusTest {
     }
 
     @Test
+    void deltasReachWatchersOfThatRunAndALateWatcherCatchesUpUntilTheCallIsCleared() throws Exception {
+        RunEventBus bus = new RunEventBus();
+        List<String> early = new ArrayList<>();
+        List<String> late = new ArrayList<>();
+
+        AutoCloseable first = bus.subscribeDeltas("run-1", (kind, text) -> early.add(kind + ":" + text));
+        bus.subscribeDeltas("run-2", (kind, text) -> early.add("wrong run"));
+        bus.publishDelta("run-1", "text", "Hel");
+        bus.publishDelta("run-1", "text", "lo");
+        bus.publishDelta("run-1", "reasoning", "thinking");
+        bus.publishDelta("run-1", "text", "");
+
+        bus.subscribeDeltas("run-1", (kind, text) -> late.add(kind + ":" + text));
+        assertEquals(List.of("text:Hel", "text:lo", "reasoning:thinking"), early);
+        assertEquals(List.of("text:Hello", "reasoning:thinking"), late, "the late watcher gets what came before in one piece per kind");
+
+        bus.publishDelta("run-1", "text", "!");
+        assertEquals("text:!", late.get(late.size() - 1));
+
+        bus.clearPartial("run-1");
+        List<String> afterClear = new ArrayList<>();
+        bus.subscribeDeltas("run-1", (kind, text) -> afterClear.add(kind + ":" + text));
+        assertEquals(List.of(), afterClear, "nothing is replayed once the call is over");
+
+        first.close();
+        assertEquals(2, bus.deltaSubscriberCount("run-1"));
+    }
+
+    @Test
     void closingASubscriptionRemovesItFromTheCount() throws Exception {
         RunEventBus bus = new RunEventBus();
         assertEquals(0, bus.subscriberCount("run-1"));
