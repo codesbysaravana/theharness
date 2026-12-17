@@ -177,3 +177,26 @@ Queue on (`MAX_QUEUED_RUNS=64`, `RUN_QUEUE_WAIT_SECONDS=30`):
 - At 128 clients the queue is full (32 running, 64 waiting), so the clients over the limit are refused with `Run queue is full (64 waiting)`: 960 refusals in 30 s, against 2880 with no queue.
 - The queue is a wait, not extra capacity. With a real model a run holds its slot for seconds, and the same arithmetic applies.
 - `GET /health` returns `active_runs`, `max_concurrent_runs`, `queued_runs` and `max_queued_runs`. Read once a second under 96 clients it showed 32 active and 64 queued on all six reads. A run that waited carries `queue_wait_ms` on `GET /runs/{id}`.
+
+
+## Step 8: Streaming the model's output
+
+- **Date:** 2026-12-17. Same t3.large, real model (`gpt-4o-mini`), `STREAM_MODEL_OUTPUT` on. One prompt (a 120 word description), 10 runs one after another, an SSE client on the same box timing `POST /chat` (async) to the first `delta` event and to `done`.
+
+| Run | First delta s | Done s | Delta events |
+| ---: | ---: | ---: | ---: |
+| 1 | 4.38 | 6.64 | 134 |
+| 2 | 1.01 | 3.25 | 135 |
+| 3 | 0.54 | 2.81 | 122 |
+| 4 | 0.61 | 2.82 | 124 |
+| 5 | 0.70 | 3.10 | 126 |
+| 6 | 0.52 | 2.76 | 129 |
+| 7 | 0.59 | 2.93 | 125 |
+| 8 | 0.71 | 3.14 | 134 |
+| 9 | 0.51 | 2.51 | 123 |
+| 10 | 0.90 | 3.01 | 124 |
+
+- First delta: median 0.66 s, worst 4.38 s. Done: median 2.97 s, worst 6.64 s. Run 1 was the slow one on both, 4.38 s to the first delta, and the box had just restarted; I did not drop it.
+- Without streaming the text shows up at the "done" time, so for this prompt a reader sees the first words about 2.3 s sooner at the median (2.31 s between the median first delta and the median done). That gap is the length of the answer, so it grows with longer answers and a slower model.
+- The model is `gpt-4o-mini`, which does not send a reasoning summary, so only `text` deltas were observed; the `reasoning` path is covered by a unit test on a canned stream, not by a real model.
+- Not measured: the cost of streaming on the harness under 32 concurrent runs.

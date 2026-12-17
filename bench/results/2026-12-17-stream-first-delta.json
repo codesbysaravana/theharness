@@ -1,0 +1,56 @@
+{
+  "what": "time from POST /chat (async) to the first delta event and to the done event, 10 sequential runs of one prompt, real model gpt-4o-mini, streaming on, client on the same box",
+  "unit": "seconds",
+  "runs": [
+    {
+      "first_delta_s": 4.381,
+      "done_s": 6.64,
+      "delta_events": 134
+    },
+    {
+      "first_delta_s": 1.008,
+      "done_s": 3.251,
+      "delta_events": 135
+    },
+    {
+      "first_delta_s": 0.537,
+      "done_s": 2.807,
+      "delta_events": 122
+    },
+    {
+      "first_delta_s": 0.607,
+      "done_s": 2.821,
+      "delta_events": 124
+    },
+    {
+      "first_delta_s": 0.704,
+      "done_s": 3.099,
+      "delta_events": 126
+    },
+    {
+      "first_delta_s": 0.521,
+      "done_s": 2.763,
+      "delta_events": 129
+    },
+    {
+      "first_delta_s": 0.593,
+      "done_s": 2.926,
+      "delta_events": 125
+    },
+    {
+      "first_delta_s": 0.705,
+      "done_s": 3.136,
+      "delta_events": 134
+    },
+    {
+      "first_delta_s": 0.512,
+      "done_s": 2.507,
+      "delta_events": 123
+    },
+    {
+      "first_delta_s": 0.901,
+      "done_s": 3.011,
+      "delta_events": 124
+    }
+  ]
+}
