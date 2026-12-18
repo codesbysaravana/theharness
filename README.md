@@ -19,7 +19,7 @@ A coding-agent harness in Java 21. One prompt goes in; a loop of OpenAI Response
   <img alt="Docker sandbox" src="https://img.shields.io/badge/sandbox-Docker-2496ED?style=flat-square&logo=docker&logoColor=white">
 </p>
 
-Most chat applications hide the loop: you send a prompt, text comes back, and you never see what the model tried. This is the other half, the part underneath. The harness takes a prompt, asks the model what to do, runs the tool it asks for inside a container, feeds the result back, and repeats until the model answers. Every step is written to `runs/<runId>.json` as it happens, and the console streams those steps back while they are still running.
+Most chat applications hide the loop: you send a prompt, text comes back, and you never see what the model tried. This is the other half, the part underneath. The harness takes a prompt, asks the model what to do, runs the tool it asks for inside a container, feeds the result back, and repeats until the model answers. Every step is written down as it happens, the run record to `runs/<runId>.json` and each trace event appended to `runs/<runId>.events.jsonl`, and the console streams those steps back while they are still running.
 
 It is built on Netty, Jackson and `java.net.http`, with no framework in between. The agent loop runs on virtual threads so the event loop never blocks on model latency.
 
@@ -27,10 +27,10 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` passed on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The suite is 234 tests as of this commit. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
-- **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. Nothing builds the image automatically.
-- **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain and no TLS, and it is a benchmark instance that gets terminated, not a service. CI runs the test suite on every push and pull request.
-- **No test starts a container.** The Docker command lines are still asserted against a fake executor, so a broken image or a Docker version that rejects a flag only shows up on a machine with Docker. See [Testing](#testing).
+- **It has run on a real machine.** Last checked on `main`, 18 December 2026: `mvn clean test` passed on JDK 21 (Temurin 21.0.13.1) with Maven 3.9.9 on a box with no Docker. The suite is 234 tests as of this commit. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
+- **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. At startup the harness looks for the image once and builds it from `sandbox/` when neither the image nor a saved tarball is on the box.
+- **One box runs the whole thing.** The harness on `8082`, the authentication service on `8081`, and the console served by nginx, which redirects `80` to `443` behind a self-signed certificate until there is a domain pointing at it. `deploy/nginx/` holds that config and `deploy/alert/` the health timer. `deploy/eks/README.md` treats this box as the deployment that keeps serving and the EKS cluster as the same build running beside it. CI runs `mvn test`, the `docker-it` profile and the console's node tests on every push and pull request.
+- **`mvn test` starts no container.** The Docker command lines are asserted against a fake executor there. One test does start a real container, `DockerSandboxIT`, which only runs under the `docker-it` profile (`mvn -Pdocker-it verify`), and CI runs that profile on every push and pull request. See [Testing](#testing).
 
 ## What it does
 
@@ -38,7 +38,7 @@ This README describes what the code does today, including what does not work yet
 
 `POST /chat` starts a run. `LLMService` asks the configured model provider for the next step with the registered tools attached; `ModelProviders` picks `OpenAiModelProvider` (`POST /v1/responses`) unless `MODEL_PROVIDER=stub`. If the model returns `function_call`s, the harness runs each one, sends the outputs back as `function_call_output` alongside `previous_response_id`, and asks again. It stops when the model returns text instead of a tool call, or after `MAX_TOOL_STEPS` tool calls (12 by default), whichever comes first.
 
-Every transition is saved before the next network call: step count, `previous_response_id`, the pending tool calls and their statuses, and the trace events the console renders. That file is the run.
+Every transition is saved before the next network call: step count, `previous_response_id`, the pending tool calls and their statuses go into `runs/<runId>.json`, and every trace event the console renders is appended to `runs/<runId>.events.jsonl`. Reading a run back merges the two, so those two files are the run.
 
 `POST /resume` picks a run up from that file. A tool call that was left `RUNNING` because the process died mid-command is not re-run silently: `resume` returns `409` and only re-executes it when the caller passes `retry_running: true`, because some commands are safe to run twice and some of them are `rm -rf`.
 
@@ -62,7 +62,7 @@ The image is `theharness-sandbox:latest` (`SANDBOX_IMAGE`). `sandbox/build.sh` b
 
 `git_clone` keeps one bare mirror per repository under `CLONE_CACHE_DIR` and clones into the workspace from that mirror, so a second run that reads the same repository does not fetch it again. The mirror is refreshed when it is older than `CLONE_CACHE_TTL_SECONDS`, so a clone can lag the remote by up to that long; a mirror that cannot be made or refreshed falls back to a direct clone, which is what happened before the cache existed.
 
-`run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. One host directory per conversation is bind-mounted at `/workspace`, so files the agent writes outlive the container, and the next turn of the conversation comes back to the same files instead of an empty disk. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
+`run_command` gives the model one shell inside one container per run. The container is disposable; the workspace is not. One host directory per conversation is bind-mounted at `/workspace`, so files the agent writes outlive the container, and the next turn of the conversation comes back to the same files instead of an empty disk. Each command runs as `setsid -w sh -c ...`, in a process group of its own, so a timeout or a cancel stops the command and everything it started, and the tool reports the command's own exit code with what it printed. See [The sandbox](#the-sandbox) for the limits and the lifecycle.
 
 ### Startup
 
@@ -73,7 +73,7 @@ Startup is the gap between the run being admitted and its sandbox being ready fo
 
 A container is made on the first `run_command`, not at admission, so a run that never calls a tool has no startup figure at all, and what it does have is model latency rather than environment setup. Admission is stamped once, when the run first starts; a resumed run keeps the original admission.
 
-`GET /runs/{id}` reports the four timestamps and the gaps between them: `admitted_at`, `sandbox_ready_at`, `startup_ms`, `time_to_first_model_call_ms`, `time_to_first_tool_call_ms`, `total_ms`. Every trace event also carries `ts`, epoch millis from the harness clock, so a run's timeline can be read off its own record without a log line.
+`GET /runs/{id}` reports the timestamps and the gaps between them: `admitted_at`, `first_model_call_at`, `first_tool_call_at`, `sandbox_ready_at`, `startup_ms`, `time_to_first_model_call_ms`, `time_to_first_tool_call_ms`, `total_ms`. Every trace event also carries `ts`, epoch millis from the harness clock, so a run's timeline can be read off its own record without a log line.
 
 `queue_wait_ms` appears on a run that had to wait in the run queue for a slot (see `MAX_QUEUED_RUNS`). It is not part of `startup_ms`: that clock starts when the run is admitted, which is when it gets its slot.
 
@@ -87,7 +87,7 @@ Keep the two numbers apart: `startup_ms` is the environment, and `time_to_first_
 
 ### Auth
 
-Every route except `/health` needs a bearer token. `AuthVerifier` checks the HS512 signature locally with `JWT_SECRET`, then asks the authentication service (`GET /validate`) whether the session is still alive in Redis on every request, with no cache in front of it, so a logout or a deleted account takes effect on the very next request. The authentication service and the harness have to share the same `JWT_SECRET`.
+Every route except `/health` needs a bearer token. `AuthVerifier` checks the HS512 signature locally with `JWT_SECRET`, then asks the authentication service (`GET /validate`) whether the session is still alive in Redis on every request, with no cache in front of it, so a logout or an account deleted through `DELETE /account` takes effect on the very next request. An account row deleted straight in the database instead ends its sessions within `AUTH_RECONCILE_SECONDS` (60 by default, `0` turns the sweep off), because nothing in Postgres can reach into Redis and the auth service sweeps for those accounts on that interval. The authentication service and the harness have to share the same `JWT_SECRET`.
 
 ### The console
 
@@ -268,6 +268,28 @@ place in a queue that only moves when that user's own runs end. The count lives 
 restart starts at zero and a run a dead process left behind holds nothing; the slot goes back when the
 run stops, which is the same moment it gives its global slot back.
 
+## Kubernetes
+
+`deploy/` carries a second way to run the same services, on EKS, next to the one-box setup above. `deploy/eks/README.md` is the operator's document for it: the cluster, the box it was built beside, and the day-to-day commands.
+
+- `deploy/eks/cluster.yaml` is the eksctl cluster spec: cluster `theharness` in `ap-south-1`, a VPC with no NAT gateway and nodes in public subnets, one managed node group of two `t3.large`, the EBS CSI driver, and a Pod Identity role that lets the collector write to X-Ray.
+- `deploy/eks/storageclass.yaml` is the default encrypted `gp3` class.
+- `deploy/helm/theharness` is the chart for the two services: one harness pod with a privileged `dind` sidecar, in which the sandboxes run (the harness reaches that daemon through a Unix socket inside the pod, and the sandbox bind mounts name paths in the sidecar's view of the volume), two auth pods, a ServiceMonitor that scrapes `/metrics` every 15s, and the Grafana dashboard.
+- `deploy/helm/observability/*.yaml` are values files for kube-prometheus-stack, Tempo and the OpenTelemetry collector.
+- `deploy/eks/trace-probe.yaml` is a Job that calls `GET /runs` three times with a token signed for a session that does not exist, so the harness asks auth to validate it and auth answers `401`: three traces that span both services.
+
+**There is no console in the chart.** The harness image is built from `pom.xml`, `src/` and `sandbox/` only (`.dockerignore` excludes everything else), so `web/` is not in it, and the chart has no nginx and no static files. What the EKS path serves is the API on `8082` and the metrics endpoint on `9091`, both reached with `kubectl port-forward`; nothing in it is exposed to the internet.
+
+The images come from `deploy/eks/box-build.sh`, which exports the committed tree with `git archive` so no `.env` or untracked file reaches the image, copies the Dockerfiles in, and pushes `theharness/app` and `theharness/auth` to ECR tagged with the short commit. It expects the auth pair in its input directory as `auth.Dockerfile` and `auth.dockerignore`, and the repo stores them as `authentication/Dockerfile` and `authentication/.dockerignore`, so they have to be copied under those names first. `deploy/eks/box-secret.sh` copies the box's `/srv/theharness/.env` into the `theharness-env` secret the chart reads.
+
+Two loose ends in that path, named here so nobody follows a command that cannot run: `deploy/helm/theharness/values.yaml` says `deploy/eks/make-secret.sh` creates that secret, and the script is `box-secret.sh`; and `deploy/helm/observability/kube-prometheus-stack.yaml` expects an existing `grafana-admin` secret (its comment names an `install.ps1` that is not in the repo), which has to exist before that release starts.
+
+## Test-case tracer
+
+`tracer/` is a proof of concept and not part of the build: no Maven profile, CI job or test refers to it, it has no tests of its own, and its runner `tracer/run.ps1` is PowerShell, so CI on Ubuntu cannot run it. `tracer/README.md` describes it in full.
+
+It takes test cases from `tracer/testcases/` (Gherkin `.feature` files, or a Jira/Xray/TestRail/Zephyr CSV export) and reports which classes and methods each step can reach, with call-site lines, plus what actually ran when the linked JUnit test executed. `StaticCallGraph.java` compiles `src/main/java` and `src/test/java` through the javac API and records the resolved calls; `RuntimeTracer.java` runs one JUnit test in a child JVM under the debugger to record what ran; `trace.py` maps each step to an entry point, walks the graph, compares the two and writes `tracer/build/report.html`. It needs JDK 21, Python 3 and Maven, and its runner is written for PowerShell (`tracer/run.ps1`, `mvn.cmd`), so the Linux CI job cannot run it as it stands.
+
 ## Metrics and alerts
 
 Everything below is exported by the process on `http://127.0.0.1:9091/metrics`, in Prometheus text
@@ -355,7 +377,7 @@ Read from the environment first, then from a `.env` at the repo root.
 | `JWT_SECRET` | none, required | HS512 signing key, at least 32 bytes, shared with the authentication service |
 | `AUTH_SERVICE_URL` | `http://localhost:8081` | Where `GET /validate` lives |
 | `GIT_PUSH_TOKEN` | none | The token `git_push` authenticates with. Unset means every push is refused |
-| `GIT_PUSH_ALLOWED_REMOTES` | none | Where `git_push` may push, comma separated. An entry is `host` (any repository on that host), `host/owner` (any repository of that owner), `host/owner/repo` (that repository), or `*.host` for subdomains, for example `github.com/codesbysaravana/theharness`. **Unset refuses every push**, even with `GIT_PUSH_TOKEN` set: a token with no allowlist is one `git remote add` away from a run handing it to whatever host a cloned repository names |
+| `GIT_PUSH_ALLOWED_REMOTES` | none | Where `git_push` may push, comma separated. An entry is `host` (any repository on that host), `host/owner` (any repository of that owner), `host/owner/repo` (that repository), `*.host` for subdomains, for example `github.com/codesbysaravana/theharness`, or a literal prefix such as a `file:` URL for a remote that is not on the network. **Unset refuses every push**, even with `GIT_PUSH_TOKEN` set: a token with no allowlist is one `git remote add` away from a run handing it to whatever host a cloned repository names |
 | `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
 | `SANDBOX_IMAGE_STORE` | `~/.cache/theharness/images` | Where `sandbox/build.sh --save` writes the image tarball, and where startup loads it from when the image is missing |
 | `SANDBOX_BUILD_DIR` | `sandbox` | The directory holding the Dockerfile, used only when the image is missing and no tarball exists |
@@ -383,8 +405,9 @@ Read from the environment first, then from a `.env` at the repo root.
 | `MAX_TOOL_STEPS` | `12` | Tool calls one run may make before it fails |
 | `RUN_WALL_CLOCK_SECONDS` | `300` | Wall-clock limit for one run |
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
-| `WORKSPACE_RETENTION_DAYS` | `7` | Conversation workspaces untouched for this long are pruned at startup |
+| `WORKSPACE_RETENTION_DAYS` | `7` | Conversation workspaces untouched for this long are pruned at startup and then once an hour |
 | `METRICS_PORT` | `9091` | Where `GET /metrics` is served, on `METRICS_BIND` (`127.0.0.1` by default), separate from the API port |
+| `STREAM_MODEL_OUTPUT` | `true` | Whether a model call streams its output while it runs, as `delta` events on the SSE stream. `false` gives one response per call. The stub provider never streams |
 | `MODEL_NAME` | `gpt-4o-mini` | The model every run calls; anything the Responses API accepts works |
 | `REASONING_EFFORT` | none | The reasoning effort a run asks for. Set it and the request also asks for a reasoning summary, because that summary is what streams while the model thinks |
 | `MODEL_PROVIDER` | `openai` | `openai` or `stub`. `stub` answers every call from memory after a fixed wait, with fixed token counts, so a load test can measure the harness with the provider out of it. Refuses to start when `OPENAI_API_KEY` is set unless `STUB_MODEL_ALLOW_WITH_KEY=true` |
@@ -422,53 +445,70 @@ test file no longer compiles, and the first clean build is CI's.
 | `NginxLimitsTest` | The per-IP limits in `deploy/nginx` staying above the harness's own cap, and sign-in keeping its tight bucket |
 | `UserRunCapTest` | One user cannot take every slot: the cap refuses the run past it with the wait it should, another user is admitted while the first is full, and the slot comes back on completion, on failure, on cancellation and after a restart, with a cap of `0` meaning no limit |
 | `HarnessMetricsTest` | The meters a scraper reads: a completed run counted once with its duration, a failed and a cancelled run counted under their outcome, the queue and in-flight gauges, and a request labelled by route template and status, never by run id |
+| `ConversationLockTest` | Two services over one directory not losing each other's turns, an append waiting for a lock somebody else holds, and the lock map emptying once nobody holds one |
+| `ConversationHandlerTest` | The conversation routes: create, list the caller's own newest first, get every turn in order with its run and answer, a running turn staying visible, another user's conversation refused, and the page size |
+| `FileRunStoreListRecentTest` | A page of the newest runs parsing only the records it returns, counted rather than timed |
+| `HostFetchToolsTest` | `fetch_url` and `git_clone`: the allowlist, a refused host never contacted, plain http, credentials and other ports refused, a redirect checked like the first request, the byte cap, and the clone running real git into the workspace |
+| `RepoCacheTest` | One mirror per repository, a mirror past the TTL refreshed and a fresh one not, a failed refresh letting the caller clone directly, and no half-made mirror left behind |
+| `SandboxImageTest` | The startup check: an image already there, a tarball loaded instead of built, a build when there is no tarball, a broken tarball falling through to a build, and the error when there is nothing to load and nothing to build |
+| `RunRecordTest` | The copy the event bus hands out carries every field, and the copy written to disk keeps everything except the events |
+| `InstructionsCoverEveryToolTest` | Every tool the registry is built with is named in the standing instructions the model is sent |
+| `DockerSandboxIT` | The one test that starts a real container, under `mvn -Pdocker-it verify`: it builds `sandbox/`, runs a command as uid 1000, and checks that a command which prints after it sleeps keeps its output and its own exit code |
 
-The console has its own tests, with no framework and no network: `cd web && npm test` runs `node --test test/*.test.ts` over the diff reader and the tool-call mapping.
+The console has its own tests, with no framework and no network: `cd web && npm test` runs `node --test test/*.test.ts` over the diff reader, the tool-call mapping and the rate table that prices a call.
 
-What the suite does not do: start a real container. The git tools are the exception to the fakes: they run real `git` in a temp directory, and skip themselves when git is not on the PATH. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag will only show up on a machine with Docker.
+What `mvn test` does not do: start a container. The git tools are the exception to the fakes: they run real `git` in a temp directory, and skip themselves when git is not on the PATH. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag is what `DockerSandboxIT` is there to catch: it builds the image, runs a command in it, and reads the output and exit code back. It is a `*IT` class, so surefire never runs it, and it needs Docker on the machine.
 
-CI runs `mvn test` on every push and every pull request (`.github/workflows/ci.yml`): Ubuntu, JDK 21 (Temurin) and Maven with the `~/.m2` cache, no services and no Docker needed.
+CI runs three jobs on every push and every pull request (`.github/workflows/ci.yml`): `mvn -B -ntp test` on Ubuntu with JDK 21 (Temurin) and the `~/.m2` cache, `mvn -B -ntp -Pdocker-it verify` with Docker available for `DockerSandboxIT`, and `npm ci && npm test` in `web/` on Node 22. The first job needs no services and no Docker.
 
 ## Known issues
 
-1. **No test starts a container.** The command lines are asserted, not executed, and nothing builds the image automatically. It has been built and used by hand on the EC2 box (see [Status](#status)), but the suite still cannot catch a broken `sandbox/Dockerfile` on its own.
+1. **`mvn test` does not start a container.** The command lines are asserted, not executed, so the default suite cannot catch a broken `sandbox/Dockerfile`. `DockerSandboxIT` does build the image and run a command in it, but it is a `*IT` class that surefire never picks up: it runs only under `mvn -Pdocker-it verify`, on a machine with Docker.
 2. **No seccomp or AppArmor profile**, and no read-only root filesystem. The limits above make an accident cheap; they do not contain a determined exploit.
-3. **Workspaces are pruned only at startup.** `workspaces/conversations/<conversationId>` stays after a run ends, on purpose (that is what makes the next turn and a resume work), and the prune runs once, when the harness starts, for directories untouched past `WORKSPACE_RETENTION_DAYS`. A process that runs for months without a restart prunes nothing.
-4. **60 seconds per command by default.** A slow build or a test suite longer than `SANDBOX_COMMAND_TIMEOUT_SECONDS` is killed and reported as a timeout. There is no streaming output for long commands.
+3. **Workspaces are pruned at startup and then once an hour.** `workspaces/conversations/<conversationId>` stays after a run ends, on purpose (that is what makes the next turn and a resume work), and a prune deletes the directories whose newest file is older than `WORKSPACE_RETENTION_DAYS`, skipping any id an in-progress run still holds. The repeat interval is one hour in `App` (`WORKSPACE_PRUNE_INTERVAL`), not a setting, so a directory can outlive the retention window by up to an hour.
+4. **60 seconds per command by default.** A slow build or a test suite longer than `SANDBOX_COMMAND_TIMEOUT_SECONDS` is killed and reported as a timeout. What the command prints does reach a watching client while it runs: `run_command` output is batched into `stdout` trace events, flushed every 250 ms or 1 KB, which arrive inside the run's `update` frames. The model still gets one result at the end, cut at 16 KB.
 5. **12 tool steps per run by default** (`MAX_TOOL_STEPS`). A run that needs more fails with `Exceeded max tool call steps (N)`.
 6. **History is text only, and compaction is a digest.** A new turn sees earlier messages and answers, not the tool results behind them, so a turn that has to know what a command printed has to run it again. Past the budget the older turns are cut to one line each rather than summarised by the model.
-7. **A conversation's turn list is appended under an in-process lock.** Correct for one harness process. Two processes appending to the same conversation would need an OS file lock, which the run store has and the conversation store does not.
+7. **A conversation's turn list is appended one write at a time.** The append holds a per-conversation lock for its read-modify-write: a re-entrant lock for this process plus an OS file lock on `conversations/<id>.lock`, so a second harness process over the same directory waits instead of overwriting. The lock is per conversation, so appends to different conversations do not wait for each other. The run-to-conversation index is a map inside each process, refilled from the directory when its modified time changes.
 8. **Run ids come from the client on `/resume`** and are validated only as path-safe characters; ownership is checked against the token's user id, but there is no rate limit.
 9. **One run per run id at a time**, enforced by an in-JVM lock plus an OS file lock. A second request gets `409` rather than queueing.
-10. **The console keeps its access token in memory.** A page reload signs you out; there is no refresh flow wired in the UI yet.
+10. **The console keeps its access token in memory.** The refresh token is in an HttpOnly cookie, and the console calls `POST /auth/refresh` when it loads and once more when a request comes back `401`. A reload costs a refresh round trip rather than a sign-in, and when that refresh is refused you sign in again.
 11. **The sandbox runs as uid 1000** (`SANDBOX_UID`). If your host user is not that uid, files written into the mounted workspace may need a `chown` before you can edit them outside the container.
 
 ## Layout
 
 ```text
 src/main/java/com/agent/app/
-├── App.java                 Netty bootstrap, route table, startup sandbox sweep
-├── router/                  Router, DispatcherHandler, CORS
-├── handlers/                OpenaiHandler: /chat, /resume, /runs, SSE
+├── App.java                 Netty bootstrap, route table, startup sweep, hourly workspace prune
+├── MetricsServer.java       the Prometheus endpoint on its own loopback listener
+├── router/                  Router, DispatcherHandler, CORS, JsonResponses
+├── handlers/                OpenaiHandler: /chat, /resume, /runs, cancel, SSE; ConversationHandler: /conversations
 ├── services/                LLMService (agent loop, checkpoints, terminal reaping), ModelProvider with its
-│                            OpenAI and stub implementations, RunAdmission, TraceRecorder
+│                            OpenAI and stub implementations, RunAdmission, TraceRecorder, BackoffSleeper
 ├── tools/                   Tool, ToolRegistry, SandboxExecutor and DockerSandboxExecutor, DockerCommandTool,
-│                            SandboxSpec, WorkspaceFileTools, WorkspaceScanTools, WorkspaceGitTools,
+│                            SandboxSpec, SandboxImage, WorkspaceFileTools, WorkspaceScanTools, WorkspaceGitTools,
 │                            HostFetchTools, RepoCache
-├── runs/                    RunRecord, RunStore, FileRunStore, RunEventBus
+├── runs/                    RunRecord, RunStore, FileRunStore, InMemoryRunStore, RunEventBus
 ├── conversations/           ConversationRecord, Turn, ConversationStore, FileConversationStore,
-│                            ConversationService (turn appends), ConversationCompactor, ConversationMigration
+│                            InMemoryConversationStore, ConversationService (turn appends), ConversationCompactor,
+│                            ConversationMigration
 ├── auth/                    AuthFilter, AuthVerifier (local HS512 + /validate)
 ├── metrics/                 HarnessMetrics (the meters), HttpMetricsHandler (one per request)
+├── workspace/               WorkspaceManager (per-conversation directories, path guard, prune)
 └── config/Config            env and .env loading
 
+Dockerfile                   the harness service image for EKS (no web/ in it)
 deploy/nginx/                one-box nginx: console, /api, /auth, per-IP limits
 deploy/alert/                the health check, its systemd timer and its installer
+deploy/eks/                  eksctl cluster spec, gp3 StorageClass, image and secret scripts, trace probe
+deploy/helm/theharness/      chart: harness + dind sidecar + auth, ServiceMonitor, Grafana dashboard
+deploy/helm/observability/   values for kube-prometheus-stack, Tempo and the OpenTelemetry collector
 sandbox/Dockerfile           the sandbox image run_command uses
 src/test/java/               the suite described above
-authentication/              separate Gradle build: JWT, Argon2id, Redis sessions (port 8081)
+authentication/              separate Gradle build: JWT, Argon2id, Redis sessions (port 8081), and its Dockerfile
 web/                         React + Vite console (port 5173)
-runs/                        run snapshots and lock files (gitignored)
+tracer/                      test-case call tracer (POC, PowerShell runner, not in the build)
+runs/                        run snapshots, their event logs and lock files (gitignored)
 conversations/               conversation records (gitignored)
 workspaces/conversations/    one workspace directory per conversation (gitignored)
 ```

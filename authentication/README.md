@@ -8,19 +8,15 @@ Built from scratch on Netty, PostgreSQL (Neon) and Redis (Upstash) with Lettuce.
 
 - Source: `authentication/`, built with Gradle (`authentication/build.gradle`), not Maven.
 - The harness (`src/main/java/com/agent/app`) has no dependency on it and does not import a single class from it.
-- Both bind `8082`, so they cannot run at the same time. Move one of them before wiring them together.
+- Both are separate builds and separate processes: this one binds `8081`, the harness binds `8082`, so they run side by side.
 
-## How the harness will call it
+## How the harness calls it
 
-Nothing is wired yet. The intended shape, and the reason the endpoints are what they are:
-
-1. The console posts `{email, password}` to `POST /login` and gets back `accessToken` and `refreshToken`.
-2. The console holds the access token and sends it as `Authorization: Bearer <token>` on harness requests.
-3. The harness either validates that JWT itself (HS512, shared secret) or calls `GET /me` with the bearer token and lets this service decide. `/me` is the source of truth either way, because it checks the Redis session as well as the signature, so a logout takes effect immediately.
-4. When the access token expires, the console calls `POST /refresh` with the refresh token and swaps both tokens. Two tabs submitting the same refresh token within 10 seconds get the same new pair rather than a logout.
+1. The console posts `{email, password}` to `POST /login` and gets the access token back in the body. The refresh token is set as an HttpOnly cookie named `rt` and is not in the JSON.
+2. The console holds the access token in memory and sends it as `Authorization: Bearer <token>` on harness requests.
+3. The harness checks the HS512 signature and the expiry itself with the shared `JWT_SECRET`, then calls `GET /validate` with the same bearer token on every request, with no cache in front of it, so a logout or an account deleted through `DELETE /account` takes effect on the very next request. A harness route other than `/health` with no token answers `401`; an auth service that cannot be reached answers `503`.
+4. When the access token expires, the console calls `POST /refresh`, which reads the refresh token from the `rt` cookie (a `refreshToken` in the body works too) and returns a new access token. Two tabs submitting the same refresh token within 10 seconds get the same new pair rather than a logout.
 5. `POST /logout` destroys the session in Redis, which invalidates the JWT before it expires.
-
-None of steps 2 to 5 exist in the harness today. `/chat` is open.
 
 ## Architecture
 
@@ -71,12 +67,13 @@ None of steps 2 to 5 exist in the harness today. `/chat` is open.
 |---|---|---|---|
 | `GET` | `/` | No | Service identifier |
 | `GET` | `/health` | No | Health check (`{"status": "UP"}`) |
-| `POST` | `/signup` | No | Register new user → returns `accessToken` + `refreshToken` |
-| `POST` | `/login` | No | Authenticate → returns `accessToken` + `refreshToken` |
+| `POST` | `/signup` | No | Register new user → returns an access token, refresh token in the `rt` cookie |
+| `POST` | `/login` | No | Authenticate → returns an access token, refresh token in the `rt` cookie |
+| `GET` or `POST` | `/validate` | Bearer Token | The session check the harness makes on every request: `{valid, userId, sid, reason}`, `401` when the session is gone |
 | `GET` | `/me` | Bearer Token | Protected: returns user profile (no password hash) |
 | `POST` | `/logout` | Bearer Token | Destroys Redis session atomically via Lua |
 | `DELETE` | `/account` | Bearer Token | Deletes the account (sets `deleted_at`) and revokes every session it holds |
-| `POST` | `/refresh` | Body: `refreshToken` | Rotates refresh token with replay detection |
+| `POST` | `/refresh` | Cookie `rt`, or body: `refreshToken` | Rotates refresh token with replay detection |
 
 ---
 
@@ -146,16 +143,17 @@ ACTIVE ────────────────────────�
 
 ```
 src/main/java/com/auth/
-├── Main.java                          # Netty bootstrap, port 8082
+├── Main.java                          # Netty bootstrap, port 8081
 ├── config/
 │   └── Config.java                    # Loads DATABASE_URI from env / .env
 ├── domain/
 │   ├── User.java                      # User entity (id, name, email, passwordHash, timestamps)
 │   └── Session.java                   # Session record (sid, userId, createdAt, lastAccessedAt, absoluteExpiry)
 ├── dto/
-│   ├── AuthResponse.java              # Response: accessToken + refreshToken + expiresIn
+│   ├── AuthResponse.java              # Response: access token + expiresIn; the refresh token goes in the rt cookie
 │   ├── LoginRequest.java              # Request: email + password
-│   ├── RefreshRequest.java            # Request: refreshToken
+│   ├── RefreshRequest.java            # Request: refreshToken, for a client without the cookie
+│   ├── SessionValidationResponse.java # Response for /validate: valid, userId, sid, reason
 │   └── UserProfileResponse.java       # Safe profile (excludes passwordHash)
 ├── handler/
 │   └── AuthHandler.java               # Netty HTTP router + error handler
@@ -171,9 +169,11 @@ src/main/java/com/auth/
 │       └── repository/
 │           └── RedisSessionRepository.java  # Atomic Lua scripts for sessions + rotation
 ├── service/
-│   ├── AuthService.java               # Business logic: login, signup, authenticateRequest, refreshTokens
+│   ├── AuthService.java               # Business logic: login, signup, authenticateRequest, refreshTokens, deleteAccount
 │   ├── JwtService.java                # JWT creation + validation (HS512)
-│   └── PasswordService.java           # Argon2id hash + verify
+│   ├── PasswordPolicy.java            # What a new password has to satisfy
+│   ├── PasswordService.java           # Argon2id hash + verify
+│   └── UserReconciler.java            # Sweeps sessions whose account row is gone (AUTH_RECONCILE_SECONDS)
 └── util/
     └── JsonUtil.java                  # Gson with Instant serializer
 ```
@@ -206,7 +206,7 @@ gradle run
 # Optional: how often the sweep for deleted accounts runs (seconds, 60 by default, 0 = off)
 AUTH_RECONCILE_SECONDS=60
 
-# Server starts on http://localhost:8082
+# Server starts on http://localhost:8081
 ```
 
 ---
