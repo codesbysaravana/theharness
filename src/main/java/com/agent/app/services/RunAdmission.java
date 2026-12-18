@@ -61,6 +61,9 @@ public final class RunAdmission {
     }
 
     private final Semaphore slots;
+    /** Arrival order for the queue: ticket n-1 passes its turn to ticket n. */
+    private final java.util.concurrent.atomic.AtomicLong tickets = new java.util.concurrent.atomic.AtomicLong();
+    private final ConcurrentHashMap<Long, CompletableFuture<Void>> turns = new ConcurrentHashMap<>();
     private final int maxConcurrentRuns;
     private volatile int maxRunsPerUser;
     /** The run ids each user holds right now. Empty sets are dropped so the map cannot grow. */
@@ -84,7 +87,9 @@ public final class RunAdmission {
         }
         this.maxConcurrentRuns = maxConcurrentRuns;
         this.maxRunsPerUser = maxRunsPerUser;
-        this.slots = new Semaphore(maxConcurrentRuns);
+        // Fair on purpose: a queued run is promised arrival order, and a non-fair semaphore lets a
+        // later arrival take the permit that the head of the queue was waiting for.
+        this.slots = new Semaphore(maxConcurrentRuns, true);
         this.maxQueuedRuns = Config.getMaxQueuedRuns();
         this.queueWait = Config.getRunQueueWait();
         this.executor = executor;
@@ -180,16 +185,31 @@ public final class RunAdmission {
         }
         long queuedAt = System.nanoTime();
         Duration wait = queueWait;
+        // The queue is served in arrival order, so the wait starts when the run arrives rather than
+        // when a slot frees: a run that has already waited its budget is refused, not handed a fresh
+        // one because the runs ahead of it took their time.
+        long deadlineNanos = queuedAt + wait.toNanos();
+        long ticket = tickets.incrementAndGet();
+        CompletableFuture<Void> previousTurn = ticket <= 1
+                ? CompletableFuture.completedFuture(null)
+                : turns.getOrDefault(ticket - 1, CompletableFuture.completedFuture(null));
+        CompletableFuture<Void> myTurn = new CompletableFuture<>();
+        turns.put(ticket, myTurn);
         try {
             return CompletableFuture.supplyAsync(() -> {
+                awaitTurn(previousTurn);
                 boolean got;
                 try {
-                    got = slots.tryAcquire(wait.toMillis(), TimeUnit.MILLISECONDS);
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    got = remainingNanos > 0L && slots.tryAcquire(remainingNanos, TimeUnit.NANOSECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new CompletionException(e);
                 } finally {
                     queuedRuns.decrementAndGet();
+                    // The next arrival may ask now. With a fair semaphore, grants follow this order.
+                    turns.remove(ticket);
+                    myTurn.complete(null);
                 }
                 if (!got) {
                     throw new CompletionException(new CapacityException(
@@ -208,7 +228,19 @@ public final class RunAdmission {
             }, executor);
         } catch (RuntimeException | Error e) {
             queuedRuns.decrementAndGet();
+            // Nothing will run for this ticket, so the arrival behind it must not wait for it.
+            turns.remove(ticket);
+            myTurn.complete(null);
             return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    /** Waits for this run's turn to ask for a slot. A predecessor that never ran does not hold it up. */
+    private static void awaitTurn(CompletableFuture<Void> previousTurn) {
+        try {
+            previousTurn.join();
+        } catch (RuntimeException ignored) {
+            // A predecessor that failed passes its turn on in its own finally; nothing to wait for.
         }
     }
 
