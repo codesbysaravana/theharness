@@ -90,8 +90,9 @@ kubectl -n theharness logs -f job/trace-probe        # three "GET /runs -> 401"
 
 1. Push the commit to GitHub and `git pull` on the box, or let the existing box deploy do it.
 2. Build and push the images on the box (via SSM), tagged with the short commit:
-   `sudo bash box-build.sh /tmp/theharness-build` (the directory holds the two Dockerfiles and
-   `.dockerignore` files, the auth ones named `auth.Dockerfile` and `auth.dockerignore`).
+   `sudo bash box-build.sh`. It builds both images out of the committed tree, so there is nothing to
+   stage first; pass a directory holding a `Dockerfile` and `.dockerignore` only to use those two in
+   place of the committed ones.
 3. Roll out: `helm upgrade theharness deploy/helm/theharness -n theharness --set image.tag=<sha>`.
 4. Roll back: `helm rollback theharness -n theharness` (or `--set image.tag=<previous sha>`).
 

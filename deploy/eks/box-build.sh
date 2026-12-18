@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Runs on the box: builds the app and auth images from the committed tree of /srv/theharness and
 # pushes them to ECR. Building from `git archive` keeps .env and every untracked file out of the images.
-#   sudo bash box-build.sh <dir holding Dockerfile, .dockerignore, auth.Dockerfile, auth.dockerignore>
+#   sudo bash box-build.sh [<dir holding Dockerfile and .dockerignore to use instead of the committed ones>]
+# Both images build from files the archive already carries at the paths their Dockerfiles expect:
+# Dockerfile and .dockerignore at the root, authentication/Dockerfile and authentication/.dockerignore for
+# the auth image. Nothing has to be renamed on the way in.
 set -euo pipefail
-IN=${1:-/tmp/theharness-build}
+IN=${1:-}
 REPO=/srv/theharness
 REG=021461613547.dkr.ecr.ap-south-1.amazonaws.com
 TAG=$(git -c safe.directory=$REPO -C $REPO rev-parse --short HEAD)
@@ -11,9 +14,9 @@ TAG=$(git -c safe.directory=$REPO -C $REPO rev-parse --short HEAD)
 SRC=$(mktemp -d)
 trap 'rm -rf "$SRC"' EXIT
 git -c safe.directory=$REPO -C $REPO archive HEAD | tar -x -C "$SRC"
-cp "$IN/Dockerfile" "$IN/.dockerignore" "$SRC/"
-cp "$IN/auth.Dockerfile" "$SRC/authentication/Dockerfile"
-cp "$IN/auth.dockerignore" "$SRC/authentication/.dockerignore"
+if [ -n "$IN" ]; then
+  cp "$IN/Dockerfile" "$IN/.dockerignore" "$SRC/"
+fi
 
 aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "$REG"
 
