@@ -1,0 +1,8 @@
+Test Key,Summary,Step,Data,Expected Result,JUnit,Labels
+HARN-301,Resume an interrupted run,Start a chat run that calls a slow tool,,Run is RUNNING,,regression
+,,Restart the harness while the tool runs,,Run shows as interrupted after restart,,
+,,Resume the interrupted run with retry,"{""retry_running_tool"": true}",Run completes and the tool ran once more,OpenaiHandlerTest#resumePassesRetryRunningFlagAndReturnsResult,
+HARN-302,Conversations list shows only my conversations,Create a new conversation,,201 with the conversation id,ConversationHandlerTest#listShowsOnlyTheCallersConversationsNewestFirst,regression
+,,Open the conversations page,,Only the caller's conversations are listed newest first,,
+HARN-303,Expired workspaces are pruned,Wait for the hourly workspace prune,,Workspaces of finished runs older than the TTL are deleted,,regression
+,,Check the disk usage dashboard,,Disk usage drops,,

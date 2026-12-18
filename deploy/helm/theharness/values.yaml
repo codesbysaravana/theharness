@@ -1,0 +1,45 @@
+image:
+  registry: 021461613547.dkr.ecr.ap-south-1.amazonaws.com
+  tag: latest
+  pullPolicy: Always
+
+# Secret with DATABASE_URI, REDIS_URI, JWT_SECRET, OPENAI_API_KEY and the rest of the box's .env.
+# deploy/eks/make-secret.sh creates it; the chart only reads it.
+envSecret: theharness-env
+
+otel:
+  enabled: true
+  agentPath: /otel/aws-opentelemetry-agent.jar
+  endpoint: http://otel-collector.observability.svc.cluster.local:4318
+  environment: eks
+
+auth:
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 384Mi}
+    limits: {memory: 768Mi}
+
+harness:
+  storage:
+    size: 30Gi
+    storageClass: gp3
+  # Settings that differ from the box. Everything secret comes from envSecret.
+  env:
+    MAX_SANDBOX_CONTAINERS: "4"
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+  dind:
+    image: docker:27-dind
+    # Sandbox containers run inside this daemon, so its limit is what all of them share.
+    resources:
+      requests: {cpu: 250m, memory: 512Mi}
+      limits: {memory: 4608Mi}
+
+serviceMonitor:
+  enabled: true
+  labels:
+    release: kube-prometheus-stack
+
+dashboard:
+  enabled: true

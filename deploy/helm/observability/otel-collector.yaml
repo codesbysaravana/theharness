@@ -1,0 +1,82 @@
+# helm upgrade --install otel-collector open-telemetry/opentelemetry-collector -n observability -f this
+# One collector for the cluster. Services send OTLP here; traces go to Tempo (Grafana) and AWS X-Ray.
+# X-Ray credentials come from the EKS Pod Identity association on the otel-collector service account
+# (deploy/eks/cluster.yaml), so nothing here holds a key.
+mode: deployment
+fullnameOverride: otel-collector
+
+image:
+  repository: otel/opentelemetry-collector-contrib
+command:
+  name: otelcol-contrib
+
+serviceAccount:
+  create: true
+  name: otel-collector
+
+resources:
+  requests: {cpu: 100m, memory: 192Mi}
+  limits: {memory: 512Mi}
+
+ports:
+  jaeger-compact: {enabled: false}
+  jaeger-thrift: {enabled: false}
+  jaeger-grpc: {enabled: false}
+  zipkin: {enabled: false}
+  metrics: {enabled: true}
+
+serviceMonitor:
+  enabled: true
+  extraLabels:
+    release: kube-prometheus-stack
+  metricsEndpoints:
+    - port: metrics
+
+alternateConfig:
+  extensions:
+    health_check:
+      endpoint: ${env:MY_POD_IP}:13133
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: ${env:MY_POD_IP}:4317
+        http:
+          endpoint: ${env:MY_POD_IP}:4318
+  processors:
+    memory_limiter:
+      check_interval: 5s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+    batch: {}
+    # Kubelet probes hit every pod every few seconds; their spans would bury real traffic.
+    filter/probes:
+      error_mode: ignore
+      traces:
+        span:
+          - 'IsMatch(attributes["user_agent.original"], "^kube-probe/")'
+    resource/cluster:
+      attributes:
+        - {key: k8s.cluster.name, value: theharness, action: upsert}
+  exporters:
+    otlp/tempo:
+      endpoint: tempo.observability.svc.cluster.local:4317
+      tls:
+        insecure: true
+    awsxray:
+      region: ap-south-1
+  service:
+    telemetry:
+      metrics:
+        readers:
+          - pull:
+              exporter:
+                prometheus:
+                  host: ${env:MY_POD_IP}
+                  port: 8888
+    extensions: [health_check]
+    pipelines:
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, filter/probes, resource/cluster, batch]
+        exporters: [otlp/tempo, awsxray]

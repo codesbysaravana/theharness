@@ -1,0 +1,6 @@
+apiVersion: v2
+name: theharness
+description: The harness agent service and its auth service, traced with the OpenTelemetry Java agent.
+type: application
+version: 0.1.0
+appVersion: "1.0-SNAPSHOT"

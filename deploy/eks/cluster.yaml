@@ -1,0 +1,59 @@
+# eksctl create cluster -f deploy/eks/cluster.yaml
+# Nodes sit in public subnets so the cluster needs no NAT gateway; the node security group still only
+# admits traffic from the control plane and other nodes.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: theharness
+  region: ap-south-1
+  tags:
+    app: theharness
+
+vpc:
+  cidr: 10.42.0.0/16
+  nat:
+    gateway: Disable
+  clusterEndpoints:
+    publicAccess: true
+    privateAccess: true
+
+accessConfig:
+  authenticationMode: API
+
+addonsConfig:
+  autoApplyPodIdentityAssociations: true
+
+addons:
+  - name: vpc-cni
+  - name: coredns
+  - name: kube-proxy
+  - name: eks-pod-identity-agent
+  - name: aws-ebs-csi-driver
+    useDefaultPodIdentityAssociations: true
+  - name: metrics-server
+
+iam:
+  podIdentityAssociations:
+    - namespace: observability
+      serviceAccountName: otel-collector
+      roleName: theharness-eks-otel-collector
+      permissionPolicyARNs:
+        - arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess
+      tags:
+        app: theharness
+
+managedNodeGroups:
+  - name: main
+    instanceType: t3.large
+    amiFamily: AmazonLinux2023
+    desiredCapacity: 2
+    minSize: 1
+    maxSize: 3
+    volumeSize: 50
+    volumeType: gp3
+    privateNetworking: false
+    labels:
+      app: theharness
+    tags:
+      app: theharness

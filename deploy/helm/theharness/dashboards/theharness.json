@@ -1,0 +1,78 @@
+{
+  "uid": "theharness",
+  "title": "theharness",
+  "tags": ["theharness"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {"from": "now-3h", "to": "now"},
+  "panels": [
+    {
+      "type": "stat", "title": "Runs active", "gridPos": {"x": 0, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum(harness_runs_active)", "refId": "A"}]
+    },
+    {
+      "type": "stat", "title": "Runs queued", "gridPos": {"x": 4, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum(harness_runs_queue_depth)", "refId": "A"}]
+    },
+    {
+      "type": "stat", "title": "Runs started (1h)", "gridPos": {"x": 8, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum(increase(harness_runs_started_total[1h]))", "refId": "A"}]
+    },
+    {
+      "type": "stat", "title": "HTTP 5xx (1h)", "gridPos": {"x": 12, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum(increase(http_server_requests_seconds_count{status=~\"5..\"}[1h]))", "refId": "A"}]
+    },
+    {
+      "type": "stat", "title": "Harness pod restarts", "gridPos": {"x": 16, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum(kube_pod_container_status_restarts_total{namespace=\"theharness\"})", "refId": "A"}]
+    },
+    {
+      "type": "timeseries", "title": "HTTP requests per second by route", "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum by (method, route, status) (rate(http_server_requests_seconds_count[5m]))", "legendFormat": "{{method}} {{route}} {{status}}", "refId": "A"}]
+    },
+    {
+      "type": "timeseries", "title": "HTTP p95 latency by route", "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [{"expr": "max by (route) (http_server_requests_seconds{quantile=\"0.95\"})", "legendFormat": "{{route}}", "refId": "A"}]
+    },
+    {
+      "type": "timeseries", "title": "Run outcomes per minute", "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum by (outcome) (rate(harness_runs_duration_seconds_count[5m])) * 60", "legendFormat": "{{outcome}}", "refId": "A"}]
+    },
+    {
+      "type": "timeseries", "title": "Run duration, admission wait and sandbox startup (p95)", "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"expr": "max(harness_runs_duration_seconds{quantile=\"0.95\"})", "legendFormat": "run duration", "refId": "A"},
+        {"expr": "max(harness_runs_admission_wait_seconds{quantile=\"0.95\"})", "legendFormat": "admission wait", "refId": "B"},
+        {"expr": "max(harness_sandbox_startup_seconds{quantile=\"0.95\"})", "legendFormat": "sandbox startup", "refId": "C"}
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Span rate between services (from traces)", "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum by (client, server) (rate(traces_service_graph_request_total[5m]))", "legendFormat": "{{client}} -> {{server}}", "refId": "A"}]
+    },
+    {
+      "type": "timeseries", "title": "Pod memory (theharness namespace)", "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bytes"}},
+      "targets": [{"expr": "sum by (pod, container) (container_memory_working_set_bytes{namespace=\"theharness\", container!=\"\"})", "legendFormat": "{{pod}} {{container}}", "refId": "A"}]
+    },
+    {
+      "type": "table", "title": "Recent traces (Tempo)", "gridPos": {"x": 0, "y": 28, "w": 24, "h": 9},
+      "datasource": {"type": "tempo", "uid": "tempo"},
+      "targets": [{"queryType": "traceql", "query": "{resource.service.name=~\"theharness-.*\"}", "limit": 20, "refId": "A"}]
+    }
+  ]
+}

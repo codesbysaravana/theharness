@@ -1,0 +1,30 @@
+{
+  "_help": "rules: a step whose text (plus Data column) matches 'pattern' (case-insensitive regex) is traced from each of 'entries'. Entry ids: http:VERB /path, tool:name, scheduled:..., message:..., main:..., junit:Class#method, or node:<regex over method ids>. Steps that name an HTTP verb+path or a tool name need no rule. dispatch: calls the compiler cannot follow (a handler picked at runtime); 'from' is a regex over method ids, 'to' lists entry ids (a trailing * means every entry with that prefix) or node:<regex>.",
+  "rules": [
+    {"pattern": "\\b(sign(s|ed)? in|logged in|log(s|ged)? in|jwt|bearer|access token|authenticat\\w*)\\b", "entries": ["node:^com\\.agent\\.app\\.auth\\.AuthFilter#requireAuth\\("]},
+    {"pattern": "\\b(revoked|expired|forged|invalid) (session|token)\\b", "entries": ["node:^com\\.agent\\.app\\.auth\\.AuthVerifier#verify\\("]},
+    {"pattern": "\\b(start|send|submit)s? (a )?(chat|prompt|message|run)\\b", "entries": ["http:POST /chat"]},
+    {"pattern": "\\b(resume|retry)\\w* (the |an? )?(interrupted |failed )?run\\b", "entries": ["http:POST /resume"]},
+    {"pattern": "\\bcancel\\w* (the |a )?(running )?run\\b", "entries": ["http:POST /runs/{id}/cancel"]},
+    {"pattern": "\\b(run list|list (of )?runs|runs page|recent runs)\\b", "entries": ["http:GET /runs"]},
+    {"pattern": "\\b(run detail|run page|status of the run|run status)\\b", "entries": ["http:GET /runs/{id}"]},
+    {"pattern": "\\b(live|stream\\w*|sse) (events|output|updates)\\b", "entries": ["http:GET /runs/{id}/events"]},
+    {"pattern": "\\b(new|create\\w*) (a )?conversation\\b", "entries": ["http:POST /conversations"]},
+    {"pattern": "\\b(conversations page|list (of )?conversations|conversation list)\\b", "entries": ["http:GET /conversations"]},
+    {"pattern": "\\bopen\\w* (a |the )?conversation\\b", "entries": ["http:GET /conversations/{id}"]},
+    {"pattern": "\\b(health ?check|is the (service|server) up)\\b", "entries": ["http:GET /health"]},
+    {"pattern": "\\b(workspace prune|prune\\w* (old |expired )?workspaces)\\b", "entries": ["scheduled:App.scheduleWorkspacePrune@L287"]},
+    {"pattern": "\\b(idle (sandbox|container)s?|sandbox reaper|evict\\w* idle)\\b", "entries": ["scheduled:DockerSandboxExecutor.<init>@L164"]},
+    {"pattern": "\\b(reads?|opens?) (a |the )?file\\b", "entries": ["tool:read_file"]},
+    {"pattern": "\\b(edits?|changes?|modif\\w+) (a |the )?file\\b", "entries": ["tool:edit_file"]},
+    {"pattern": "\\b(writes?|creates?) (a |the )?(new )?file\\b", "entries": ["tool:write_file"]},
+    {"pattern": "\\bcommits?\\b", "entries": ["tool:git_commit"]},
+    {"pattern": "\\bpush(es)? (the )?(branch|changes|commit)\\b", "entries": ["tool:git_push"]},
+    {"pattern": "\\bclones? (a |the )?repo\\w*\\b", "entries": ["tool:git_clone"]},
+    {"pattern": "\\b(runs?|executes?) (a )?(shell )?command\\b", "entries": ["tool:run_command"]}
+  ],
+  "dispatch": [
+    {"from": "^com\\.agent\\.app\\.services\\.LLMService#runTool\\(", "to": ["tool:*"], "note": "the model picks the tool; ToolRegistry looks it up by name"},
+    {"from": "^com\\.agent\\.app\\.App#scheduleWorkspacePrune\\(Runnable,long\\)\\$lambda@L287", "to": ["node:^com\\.agent\\.app\\.App#pruneExpiredWorkspaces\\("], "note": "task.run() is the prune lambda from main"}
+  ]
+}

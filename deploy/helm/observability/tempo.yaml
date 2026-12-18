@@ -1,0 +1,30 @@
+# helm upgrade --install tempo grafana-community/tempo -n observability -f this
+# Single-binary Tempo. The metrics generator turns spans into service-graph and span metrics and
+# remote-writes them to Prometheus, which is what draws the service map in Grafana.
+tempo:
+  reportingEnabled: false
+  retention: 72h
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+  metricsGenerator:
+    enabled: true
+    remoteWriteUrl: http://kube-prometheus-stack-prometheus.observability.svc.cluster.local:9090/api/v1/write
+    storage:
+      path: /var/tempo/metrics
+  overrides:
+    defaults:
+      metrics_generator:
+        processors: [service-graphs, span-metrics]
+
+persistence:
+  enabled: true
+  storageClassName: gp3
+  size: 10Gi

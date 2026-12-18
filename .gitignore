@@ -28,3 +28,7 @@ notes.txt
 
 # Sandbox workspaces, one directory per conversation
 /workspaces/
+
+# Test case tracer: downloaded tools and generated reports
+/tracer/.tools/
+/tracer/build/

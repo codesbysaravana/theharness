@@ -1,0 +1,120 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-data
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.harness.storage.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.harness.storage.size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harness
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+    app.kubernetes.io/name: harness
+spec:
+  # Conversations and workspaces live on one ReadWriteOnce volume, so there is one pod and an
+  # upgrade stops the old one before the new one mounts it.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+  template:
+    metadata:
+      labels:
+        {{- include "theharness.labels" . | nindent 8 }}
+        app.kubernetes.io/name: harness
+    spec:
+      initContainers:
+        # A native sidecar: it starts first, must pass its startup probe before the harness starts,
+        # and lives as long as the pod. Sandbox bind mounts name paths in this container's view of
+        # the filesystem, so /data is mounted at the same path in both.
+        - name: dind
+          image: {{ .Values.harness.dind.image }}
+          restartPolicy: Always
+          securityContext:
+            privileged: true
+          # Starting with "dockerd" stops the image's entrypoint from adding its own TCP listener: the
+          # daemon is reachable only through the socket in the pod-private dind-socket volume.
+          args: ["dockerd", "--host=unix:///run/dind/docker.sock"]
+          startupProbe:
+            exec:
+              command: ["docker", "-H", "unix:///run/dind/docker.sock", "info"]
+            periodSeconds: 2
+            failureThreshold: 60
+          volumeMounts:
+            - {name: dind-socket, mountPath: /run/dind}
+            - {name: data, mountPath: /data}
+            - {name: data, mountPath: /var/lib/docker, subPath: docker}
+          resources:
+            {{- toYaml .Values.harness.dind.resources | nindent 12 }}
+      containers:
+        - name: harness
+          image: {{ include "theharness.image" (dict "root" . "name" "app") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 8082}
+            - {name: metrics, containerPort: 9091}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.envSecret }}
+          env:
+            - {name: DOCKER_HOST, value: "unix:///run/dind/docker.sock"}
+            - {name: AUTH_SERVICE_URL, value: "http://auth:8081"}
+            - {name: METRICS_BIND, value: "0.0.0.0"}
+            - {name: SANDBOX_WORKSPACE_DIR, value: /data/workspaces}
+            - {name: CONVERSATIONS_DIR, value: /data/conversations}
+            - {name: CLONE_CACHE_DIR, value: /data/cache/repos}
+            - {name: SANDBOX_IMAGE_STORE, value: /data/cache/images}
+            {{- range $k, $v := .Values.harness.env }}
+            - {name: {{ $k }}, value: {{ $v | quote }}}
+            {{- end }}
+            {{- include "theharness.otelEnv" (dict "root" . "service" "theharness-app") | nindent 12 }}
+          # The first start builds the sandbox image inside the dind daemon, which takes minutes;
+          # after that it is on the volume and the start is quick.
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 20
+            failureThreshold: 6
+          volumeMounts:
+            - {name: dind-socket, mountPath: /run/dind}
+            - {name: data, mountPath: /data}
+          resources:
+            {{- toYaml .Values.harness.resources | nindent 12 }}
+      volumes:
+        - name: dind-socket
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: harness-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harness
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+    app.kubernetes.io/name: harness
+spec:
+  selector:
+    app.kubernetes.io/name: harness
+  ports:
+    - {name: http, port: 8082, targetPort: http}
+    - {name: metrics, port: 9091, targetPort: metrics}
