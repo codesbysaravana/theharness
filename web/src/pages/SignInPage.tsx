@@ -60,14 +60,10 @@ export default function SignInPage() {
         <Noise opacity={0.02} size={1.1} blendMode="soft-light" fps={12} />
       </div>
 
-      <div className="signin__mark">
-        <span className="brand__dot" />
-        Harness
-      </div>
+      <div className="signin__mark">Harness</div>
 
       <div className="signin__card spot" ref={cardRef}>
         <div className="signin__brand">
-          <span className="brand__dot" />
           <span>{isSignUp ? 'First time here' : 'Welcome back'}</span>
         </div>
 
@@ -142,11 +138,6 @@ export default function SignInPage() {
           <button type="button" className="signin__switch-btn" onClick={toggleMode} disabled={busy}>
             {isSignUp ? 'Sign in' : 'Sign up'}
           </button>
-        </div>
-
-        <div className="signin__foot">
-          <span>{isSignUp ? 'One account is enough' : 'Kept on this machine'}</span>
-          <span>Sign out any time</span>
         </div>
       </div>
     </div>

@@ -109,14 +109,6 @@
   color: var(--text);
 }
 
-.brand__dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--gold);
-  flex: none;
-}
-
 .nav {
   display: flex;
   align-items: center;
@@ -237,15 +229,8 @@
   gap: 8px;
 }
 
-.footer__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok);
-}
-
-.footer__dot[data-ok='false'] {
-  background: var(--fail);
+.footer--down {
+  color: var(--err-text);
 }
 
 /* --- nav underline, scroll hairline, scrolled chrome ---------------------- */
@@ -306,10 +291,6 @@
   color: var(--text-4);
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.footer__sep {
-  color: var(--text-4);
 }
 
 /* --- narrow screens -------------------------------------------------------

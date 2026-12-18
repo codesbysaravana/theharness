@@ -109,7 +109,7 @@
 .convs__foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: var(--s-4);
   margin-top: var(--s-3);
   padding: 12px 14px 2px;
@@ -265,22 +265,6 @@
   color: var(--text-3);
 }
 
-.conv-live {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.conv-live[data-live='true'] {
-  color: var(--run);
-}
-
-.conv-live[data-live='false'] .pulse {
-  opacity: 0.35;
-}
-
 /* --- composer ------------------------------------------------------------- */
 
 .composer {
@@ -296,6 +280,10 @@
   gap: var(--s-2);
   padding: 10px 10px 10px 14px;
   border-radius: var(--r-lg);
+  /* .glass colours, flattened onto an opaque base: the composer floats over the thread and the
+     messages behind it were reading through the bar. */
+  background: linear-gradient(158deg, var(--glass-strong), var(--glass) 46%, rgba(255, 255, 255, 0.028)),
+    var(--bar);
 }
 
 .composer__input {

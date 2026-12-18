@@ -467,14 +467,6 @@
   white-space: nowrap;
 }
 
-.stat__h {
-  font-size: 10.5px;
-  color: var(--text-4);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .band__lower {
   display: grid;
   grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
@@ -641,12 +633,6 @@
   background: var(--run);
 }
 
-.band__note {
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--text-4);
-}
-
 /* --- notices and designed states ------------------------------------------ */
 
 .notice {
@@ -759,10 +745,6 @@
     font-size: 17px;
   }
 
-  .stat__h {
-    display: none;
-  }
-
   .band__lower {
     gap: var(--s-3);
   }
@@ -790,7 +772,8 @@
   height: 38px;
   padding: 0 15px;
   border-radius: var(--pill);
-  background: rgba(255, 255, 255, 0.045);
+  /* the same wash as before, over an opaque base, so nothing behind the bar reads through it */
+  background: linear-gradient(rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.045)), var(--bar);
   border: 1px solid var(--glass-edge-soft);
   font-size: 13px;
   color: var(--text);
@@ -807,7 +790,7 @@
 .new-run__input:focus {
   outline: none;
   border-color: rgba(167, 139, 250, 0.6);
-  background: rgba(255, 255, 255, 0.07);
+  background: linear-gradient(rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.07)), var(--bar);
   box-shadow: 0 0 0 4px rgba(167, 139, 250, 0.14);
 }
 

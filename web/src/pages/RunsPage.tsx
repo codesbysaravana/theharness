@@ -195,10 +195,8 @@ export default function RunsPage() {
         ) : runs.length === 0 ? (
           <div className="state">
             <span className="eyebrow">Nothing yet</span>
-            <p className="state__title">No run has been recorded on this machine.</p>
-            <p className="state__text">
-              Ask the harness something above. The run is stored under runs/ and shows up here within a second of the request.
-            </p>
+            <p className="state__title">No run has been recorded yet.</p>
+            <p className="state__text">Ask the harness something above and the run appears here.</p>
           </div>
         ) : (
           <div className="runs">

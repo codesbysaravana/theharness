@@ -19,6 +19,8 @@
   /* readable backing for anything monospaced */
   --solid: rgba(8, 9, 13, 0.9);
   --solid-2: rgba(12, 14, 19, 0.94);
+  /* opaque backing for the prompt bars: they float over the thread, so they cannot be see-through */
+  --bar: #14151a;
 
   --text: #f2f1ee;
   --text-2: #b8b6c2;

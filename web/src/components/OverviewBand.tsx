@@ -1,6 +1,6 @@
 import { useMemo, type CSSProperties, type ReactNode } from 'react';
 import type { RunSummary } from '../lib/harness';
-import { fmtCompact, fmtDate, fmtDuration, fmtPct, fmtTokens } from '../lib/format';
+import { fmtCompact, fmtDate, fmtDuration, fmtTokens } from '../lib/format';
 import { useCountUp, useReveal, useSpringPointer } from '../lib/motion';
 
 const DAY = 86_400_000;
@@ -25,12 +25,11 @@ function Num({ value, format }: { value: number; format: (n: number) => string }
   return <>{format(shown)}</>;
 }
 
-function Stat({ label, value, hint }: { label: string; value: ReactNode; hint?: string }) {
+function Stat({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="stat">
       <span className="stat__k">{label}</span>
       <span className="stat__v">{value}</span>
-      {hint ? <span className="stat__h">{hint}</span> : null}
     </div>
   );
 }
@@ -109,7 +108,6 @@ export default function OverviewBand({ runs, now }: Props) {
   }, [runs, now]);
 
   const peak = Math.max(1, ...days.buckets.map((day) => day.total));
-  const perRun = (value: number) => Math.round(value / Math.max(1, totals.count));
 
   return (
     <section ref={spotRef} className="glass band spot" aria-label="Run history overview">
@@ -121,16 +119,15 @@ export default function OverviewBand({ runs, now }: Props) {
       </div>
 
       <div className="band__stats">
-        <Stat label="Runs" value={<Num value={totals.count} format={(n) => String(Math.round(n))} />} hint={`${totals.live} live now`} />
+        <Stat label="Runs" value={<Num value={totals.count} format={(n) => String(Math.round(n))} />} />
         <Stat
           label="Finished clean"
           value={<Num value={totals.successRate * 100} format={(n) => `${n.toFixed(1)}%`} />}
-          hint={`${totals.failed} failed`}
         />
-        <Stat label="Median run" value={<Num value={totals.median} format={(n) => fmtDuration(n) || '—'} />} hint="half finished faster" />
-        <Stat label="Slow tail" value={<Num value={totals.p95} format={(n) => fmtDuration(n) || '—'} />} hint="95th percentile" />
-        <Stat label="Tokens" value={<Num value={totals.tokens} format={(n) => fmtTokens(Math.round(n))} />} hint="in and out" />
-        <Stat label="Steps" value={<Num value={totals.steps} format={(n) => fmtCompact(n)} />} hint={`${perRun(totals.steps)} a run`} />
+        <Stat label="Median run" value={<Num value={totals.median} format={(n) => fmtDuration(n) || '—'} />} />
+        <Stat label="Slow tail" value={<Num value={totals.p95} format={(n) => fmtDuration(n) || '—'} />} />
+        <Stat label="Tokens" value={<Num value={totals.tokens} format={(n) => fmtTokens(Math.round(n))} />} />
+        <Stat label="Steps" value={<Num value={totals.steps} format={(n) => fmtCompact(n)} />} />
       </div>
 
       <div className="band__lower">
@@ -187,10 +184,6 @@ export default function OverviewBand({ runs, now }: Props) {
               {totals.live} running
             </li>
           </ul>
-          <p className="band__note">
-            {fmtPct(totals.successRate)} of finished runs came back clean, {fmtTokens(perRun(totals.tokens))} tokens a run on
-            average.
-          </p>
         </div>
       </div>
     </section>

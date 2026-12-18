@@ -79,7 +79,7 @@ export default function ConversationsPage() {
           </div>
           <div className="page-head__meta">
             <b>{conversations.length}</b>
-            <span>threads on this machine</span>
+            <span>threads</span>
           </div>
         </div>
 
@@ -126,11 +126,8 @@ export default function ConversationsPage() {
         ) : conversations.length === 0 ? (
           <div className="state">
             <span className="eyebrow">Nothing yet</span>
-            <p className="state__title">No conversation has been started on this machine.</p>
-            <p className="state__text">
-              Ask something above. The first message becomes the title, and every later message you send
-              from that thread carries the turns before it.
-            </p>
+            <p className="state__title">No conversation has been started yet.</p>
+            <p className="state__text">Ask something above. The first message becomes the title.</p>
           </div>
         ) : (
           <div className="convs">
@@ -174,9 +171,6 @@ export default function ConversationsPage() {
             })}
 
             <div className="convs__foot">
-              <span>
-                Runs started before conversations existed are still listed on their own.
-              </span>
               <Link to="/runs" className="convs__link">
                 Every run →
               </Link>

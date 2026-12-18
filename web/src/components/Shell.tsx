@@ -111,15 +111,11 @@ export default function Shell() {
         <Outlet />
       </main>
 
-      <footer className="footer">
-        <span>Every run is stored on this machine and read back from the harness.</span>
-        <span className="footer__right">
-          <span className="footer__dot" data-ok={healthy !== false} />
-          {healthy === null ? 'Checking the harness' : healthy ? 'Harness reachable' : 'Harness not reachable'}
-          <span className="footer__sep">·</span>
-          live: /api/runs · sse
-        </span>
-      </footer>
+      {healthy === false ? (
+        <footer className="footer footer--down" role="status">
+          Harness not reachable
+        </footer>
+      ) : null}
     </div>
   );
 }

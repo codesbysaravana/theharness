@@ -196,12 +196,6 @@ export default function ConversationPage() {
             </span>
           </div>
         </div>
-        <div className="run-head__side">
-          <span className="conv-live" data-live={hasLiveTurn}>
-            <span className="pulse" />
-            {hasLiveTurn ? 'working' : 'idle'}
-          </span>
-        </div>
       </section>
 
       {loadError ? <div className="run-action-err">{loadError}</div> : null}
@@ -247,7 +241,7 @@ export default function ConversationPage() {
           {sendError ? (
             <span className="composer__err">{sendError}</span>
           ) : (
-            <span>Enter sends · Shift+Enter for a new line · every turn is a run you can open</span>
+            <span>Enter sends · Shift+Enter for a new line</span>
           )}
         </div>
       </form>
