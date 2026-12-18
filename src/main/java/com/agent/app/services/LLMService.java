@@ -302,14 +302,14 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt) {
-        return admission.submit(queuedMs -> runStart(runId, prompt, null, null, queuedMs));
+        return admission.submit(null, runId, queuedMs -> runStart(runId, prompt, null, null, queuedMs));
     }
 
     public CompletableFuture<RunResult> startAsync(String runId, String prompt, String userId) {
         if (userId == null) {
             return startAsync(runId, prompt);
         }
-        return admission.submit(queuedMs -> runStart(runId, prompt, userId, null, queuedMs));
+        return admission.submit(userId, runId, queuedMs -> runStart(runId, prompt, userId, null, queuedMs));
     }
 
     /**
@@ -320,7 +320,7 @@ public class LLMService {
         if (conversationId == null || conversationId.isBlank()) {
             return startAsync(runId, prompt, userId);
         }
-        return admission.submit(queuedMs -> runStart(runId, prompt, userId, conversationId, queuedMs));
+        return admission.submit(userId, runId, queuedMs -> runStart(runId, prompt, userId, conversationId, queuedMs));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId) {
@@ -328,14 +328,14 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning) {
-        return admission.submit(queuedMs -> runResume(runId, retryRunning, null, queuedMs));
+        return admission.submit(null, runId, queuedMs -> runResume(runId, retryRunning, null, queuedMs));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
         if (userId == null) {
             return resumeAsync(runId, retryRunning);
         }
-        return admission.submit(queuedMs -> runResume(runId, retryRunning, userId, queuedMs));
+        return admission.submit(userId, runId, queuedMs -> runResume(runId, retryRunning, userId, queuedMs));
     }
 
     /** Runs waiting for a slot right now. */
@@ -352,8 +352,23 @@ public class LLMService {
         return admission.maxConcurrentRuns();
     }
 
+    /** The most runs one user may have in flight, 0 when there is no per-user cap. */
+    public int maxRunsPerUser() {
+        return admission.maxRunsPerUser();
+    }
+
+    /** Runs this user holds right now, queued ones included. */
+    public int activeRunsFor(String userId) {
+        return admission.activeRunsFor(userId);
+    }
+
     public int maxQueuedRuns() {
         return admission.maxQueuedRuns();
+    }
+
+    /** For tests: the per-user cap. */
+    void configurePerUserCap(int maxRunsPerUser) {
+        admission.configurePerUserCap(maxRunsPerUser);
     }
 
     /** For tests: how many runs may queue and for how long. */
@@ -517,7 +532,7 @@ public class LLMService {
     }
 
     public RunResult start(String runId, String prompt, String userId, String conversationId) throws Exception {
-        try (RunAdmission.Permit ignored = admission.acquire()) {
+        try (RunAdmission.Permit ignored = admission.acquire(userId, runId)) {
             return runStart(runId, prompt, userId, conversationId);
         }
     }
@@ -565,7 +580,7 @@ public class LLMService {
     }
 
     public RunResult resume(String runId, boolean retryRunning, String userId) throws Exception {
-        try (RunAdmission.Permit ignored = admission.acquire()) {
+        try (RunAdmission.Permit ignored = admission.acquire(userId, runId)) {
             return runResume(runId, retryRunning, userId);
         }
     }

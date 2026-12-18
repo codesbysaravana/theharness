@@ -27,7 +27,7 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` passed on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The suite is 226 tests as of this commit. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
+- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` passed on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The suite is 234 tests as of this commit. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
 - **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. Nothing builds the image automatically.
 - **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain and no TLS, and it is a benchmark instance that gets terminated, not a service. CI runs the test suite on every push and pull request.
 - **No test starts a container.** The Docker command lines are still asserted against a fake executor, so a broken image or a Docker version that rejects a flag only shows up on a machine with Docker. See [Testing](#testing).
@@ -153,7 +153,7 @@ All routes except `/health` require `Authorization: Bearer <jwt>` and answer `40
 
 | Method | Path | What it does |
 | :--- | :--- | :--- |
-| `GET` | `/health` | Liveness: `status`, plus `active_runs`, `max_concurrent_runs`, `queued_runs` (the queue depth right now) and `max_queued_runs` |
+| `GET` | `/health` | Liveness: `status`, plus `active_runs`, `max_concurrent_runs`, `queued_runs` (the queue depth right now), `max_queued_runs` and `max_runs_per_user` |
 | `POST` | `/chat` | Start a run. `{"prompt": "..."}`, optional `"async": true` to return `202` with the run id immediately, optional `"conversation_id": "..."` to add the run to an existing conversation as a new turn |
 | `POST` | `/resume` | Continue a run from its checkpoint. `{"run_id": "...", "retry_running": false, "async": false}` |
 | `GET` | `/runs` | Every run the caller owns, newest first |
@@ -181,7 +181,7 @@ curl -s -N http://localhost:8082/runs/<run-id>/events \
 | `403` | The run belongs to a different user |
 | `404` | The run or the conversation does not exist |
 | `409` | `resume` hit a tool call left `RUNNING` and `retry_running` is false; or the run is already locked by another request |
-| `429` | `MAX_CONCURRENT_RUNS` runs are active and either the queue (`MAX_QUEUED_RUNS`) is full or the run waited `RUN_QUEUE_WAIT_SECONDS` without a slot; the response carries `Retry-After` |
+| `429` | Either `MAX_CONCURRENT_RUNS` runs are active and the queue (`MAX_QUEUED_RUNS`) is full or the run waited `RUN_QUEUE_WAIT_SECONDS` without a slot, or this caller already has `MAX_RUNS_PER_USER` runs in flight; the response carries `Retry-After` |
 | `500` | OpenAI error, `Exceeded max tool call steps (N)`, or an unhandled fault |
 | `503` | The authentication service is unreachable |
 
@@ -256,6 +256,17 @@ The console is its own npm build and proxies `/api` to `:8082` and `/auth` to `:
 ```bash
 cd web && npm install && npm run dev     # http://localhost:5173
 ```
+
+### Two caps, and why
+
+`MAX_CONCURRENT_RUNS` protects the box: every run holds a CPU-bound sandbox and a model call, and the
+semaphore is what keeps the machine from being asked for more than it has. It says nothing about
+fairness. The first caller to arrive can take all 32 slots and everyone else waits behind them, so a
+second cap sits next to it: `MAX_RUNS_PER_USER` runs in flight per user, queued ones included. Past it
+the request gets a `429` with `Retry-After: 30`, which is long enough for a run to finish, instead of a
+place in a queue that only moves when that user's own runs end. The count lives in the process, so a
+restart starts at zero and a run a dead process left behind holds nothing; the slot goes back when the
+run stops, which is the same moment it gives its global slot back.
 
 ## Metrics and alerts
 
@@ -358,9 +369,10 @@ Read from the environment first, then from a `.env` at the repo root.
 | `SANDBOX_WAIT_SECONDS` | `60` | How long a `run_command` waits for a container slot before it fails with `no sandbox slot free` |
 | `CONVERSATIONS_DIR` | `conversations` | Where conversation records are written |
 | `CONVERSATION_HISTORY_TOKEN_BUDGET` | `6000` | How much earlier conversation a new turn carries before the older turns are cut down to a digest |
-| `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs |
+| `MAX_CONCURRENT_RUNS` | `32` | Max concurrent active runs, across everyone |
 | `MAX_QUEUED_RUNS` | `64` | Runs allowed to wait for a slot once `MAX_CONCURRENT_RUNS` are active, served in arrival order. Past this the request gets a `429` with `Retry-After`. `0` turns the queue off |
 | `RUN_QUEUE_WAIT_SECONDS` | `30` | The longest a queued run waits before it gets a `429` |
+| `MAX_RUNS_PER_USER` | `4` | The most runs one user may have in flight at once, queued ones included. The next one is refused with a `429` and `Retry-After: 30`, rather than taking a place in the queue everyone shares. `0` turns the per-user cap off and leaves whoever arrives first free to hold every slot |
 | `MAX_TOOL_STEPS` | `12` | Tool calls one run may make before it fails |
 | `RUN_WALL_CLOCK_SECONDS` | `300` | Wall-clock limit for one run |
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
@@ -378,7 +390,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, 2 minutes to create a co
 
 ## Testing
 
-`mvn test`, 226 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
+`mvn test`, 234 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
 changed: Maven recompiles only the sources whose timestamps moved, so an incremental build can pass while a
 test file no longer compiles, and the first clean build is CI's.
 
@@ -401,6 +413,7 @@ test file no longer compiles, and the first clean build is CI's.
 | `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
 | `StubModelProviderTest` | The stub answering with no HTTP call at all, its fixed wait and token count, and a reply shaped like the real Responses API |
 | `NginxLimitsTest` | The per-IP limits in `deploy/nginx` staying above the harness's own cap, and sign-in keeping its tight bucket |
+| `UserRunCapTest` | One user cannot take every slot: the cap refuses the run past it with the wait it should, another user is admitted while the first is full, and the slot comes back on completion, on failure, on cancellation and after a restart, with a cap of `0` meaning no limit |
 | `HarnessMetricsTest` | The meters a scraper reads: a completed run counted once with its duration, a failed and a cancelled run counted under their outcome, the queue and in-flight gauges, and a request labelled by route template and status, never by run id |
 
 The console has its own tests, with no framework and no network: `cd web && npm test` runs `node --test test/*.test.ts` over the diff reader and the tool-call mapping.

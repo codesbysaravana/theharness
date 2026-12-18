@@ -204,6 +204,15 @@ public class Config {
         }
     }
 
+    /**
+     * The most runs one user may have in flight at once, queued ones included. 0 turns the per-user
+     * cap off, which leaves the global one as the only limit and lets whoever arrives first take
+     * every slot.
+     */
+    public static int getMaxRunsPerUser() {
+        return parseNonNegativeInt("MAX_RUNS_PER_USER", get("MAX_RUNS_PER_USER"), 4);
+    }
+
     /** The longest a queued run waits for a slot before it is refused with a 429. */
     public static java.time.Duration getRunQueueWait() {
         return java.time.Duration.ofSeconds(
@@ -390,6 +399,22 @@ public class Config {
     public static String get(String key) {
         String value = System.getenv(key);
         return (value != null && !value.isBlank()) ? value : DOT_ENV.get(key);
+    }
+
+    static int parseNonNegativeInt(String key, String value, int fallback) {
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(key + " must be a whole number, got: " + value);
+        }
+        if (parsed < 0) {
+            throw new IllegalStateException(key + " must not be negative, got: " + parsed);
+        }
+        return parsed;
     }
 
     static int parsePositiveInt(String key, String value, int fallback) {

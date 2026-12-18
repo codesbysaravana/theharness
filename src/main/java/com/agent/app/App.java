@@ -120,7 +120,8 @@ public class App {
             String healthJson = "{\"status\":\"ok\",\"active_runs\":" + llmService.activeRuns()
                     + ",\"max_concurrent_runs\":" + llmService.maxConcurrentRuns()
                     + ",\"queued_runs\":" + llmService.queueDepth()
-                    + ",\"max_queued_runs\":" + llmService.maxQueuedRuns() + "}";
+                    + ",\"max_queued_runs\":" + llmService.maxQueuedRuns()
+                    + ",\"max_runs_per_user\":" + llmService.maxRunsPerUser() + "}";
             byte[] bytes = healthJson.getBytes(CharsetUtil.UTF_8);
             FullHttpResponse res = new DefaultFullHttpResponse(
                     HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(bytes));

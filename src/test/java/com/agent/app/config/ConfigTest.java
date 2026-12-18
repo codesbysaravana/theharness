@@ -33,6 +33,15 @@ class ConfigTest {
     }
 
     @Test
+    void parseNonNegativeIntAllowsZeroAndRefusesNegatives() {
+        assertEquals(4, Config.parseNonNegativeInt("MAX_RUNS_PER_USER", null, 4));
+        assertEquals(0, Config.parseNonNegativeInt("MAX_RUNS_PER_USER", "0", 4));
+        assertEquals(12, Config.parseNonNegativeInt("MAX_RUNS_PER_USER", " 12 ", 4));
+        assertThrows(IllegalStateException.class, () -> Config.parseNonNegativeInt("MAX_RUNS_PER_USER", "-1", 4));
+        assertThrows(IllegalStateException.class, () -> Config.parseNonNegativeInt("MAX_RUNS_PER_USER", "lots", 4));
+    }
+
+    @Test
     void parsePositiveIntValidatesValues() {
         assertEquals(4, Config.parsePositiveInt("MAX_CONCURRENT_RUNS", null, 4));
         assertEquals(4, Config.parsePositiveInt("MAX_CONCURRENT_RUNS", "  ", 4));
