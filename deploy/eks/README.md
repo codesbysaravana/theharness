@@ -20,9 +20,27 @@ namespace theharness                       namespace observability
 | `deploy/eks/storageclass.yaml` | Default encrypted gp3 storage class |
 | `deploy/eks/box-build.sh` | Runs on the box: builds both images from the committed tree, pushes to ECR |
 | `deploy/eks/box-secret.sh` | Runs on the box: copies `/srv/theharness/.env` into the `theharness-env` secret |
+| `deploy/eks/grafana-secret.sh` | Runs on the box: creates the `observability` namespace and the `grafana-admin` secret kube-prometheus-stack reads |
 | `deploy/eks/trace-probe.yaml` | Job that makes three harness -> auth calls to prove tracing |
 | `deploy/helm/theharness` | Chart for harness + auth, ServiceMonitor, Grafana dashboard |
 | `deploy/helm/observability/*.yaml` | Values for kube-prometheus-stack, Tempo, OpenTelemetry collector |
+
+## First install
+
+On a fresh cluster, in this order. Both scripts run on the box (over SSM); the helm commands run from the
+laptop, in the shell the next section sets up. Between them the two scripts make the namespaces the charts
+install into.
+
+1. `sudo bash box-secret.sh` creates the `theharness` namespace and the `theharness-env` secret from
+   `/srv/theharness/.env`.
+2. `sudo bash grafana-secret.sh` creates the `observability` namespace and the `grafana-admin` secret: user
+   `admin`, a random password, read back with the command under Everyday use. Rerunning it keeps the
+   password that is already there, so it cannot lock you out of a running Grafana.
+3. The three observability releases, from the command at the top of each file in
+   `deploy/helm/observability/`. `kube-prometheus-stack` needs `grafana-admin` from step 2, and fails to
+   start Grafana without it.
+4. `helm upgrade --install theharness deploy/helm/theharness -n theharness --set image.tag=<sha>`, once the
+   images are in ECR (Ship a new version below).
 
 ## Shell setup (PowerShell, from the repo root)
 

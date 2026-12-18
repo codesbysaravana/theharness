@@ -15,6 +15,7 @@ trap 'shred -u "$tmp" 2>/dev/null || rm -f "$tmp"' EXIT
   done
 ) > "$tmp"
 aws eks update-kubeconfig --region ap-south-1 --name theharness >/dev/null
+kubectl get namespace theharness >/dev/null 2>&1 || kubectl create namespace theharness
 kubectl -n theharness create secret generic theharness-env --from-env-file="$tmp" \
   --dry-run=client -o yaml | kubectl apply -f -
 echo "secret theharness-env holds $(wc -l < "$tmp") keys"

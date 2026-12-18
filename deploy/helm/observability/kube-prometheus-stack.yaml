@@ -1,6 +1,7 @@
 # helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack -n observability -f this
 # Prometheus, Grafana, node-exporter and kube-state-metrics. Grafana's admin login comes from the
-# grafana-admin secret (deploy/eks/install.ps1 creates it with a random password).
+# grafana-admin secret, which deploy/eks/grafana-secret.sh creates (user admin, random password) before
+# this release is installed; the chart only reads it. The namespace is made by that script too.
 alertmanager:
   enabled: false
 
