@@ -13,7 +13,11 @@ FROM eclipse-temurin:21-jre
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
-ADD https://github.com/aws-observability/aws-otel-java-instrumentation/releases/latest/download/aws-opentelemetry-agent.jar /otel/aws-opentelemetry-agent.jar
+# The OpenTelemetry Java agent, pinned to one release and checked against the sha256 that release
+# publishes beside the jar (aws-opentelemetry-agent.jar.sha256), so the same commit always builds the
+# same image and a swapped jar stops the build instead of shipping.
+ADD https://github.com/aws-observability/aws-otel-java-instrumentation/releases/download/v2.33.0/aws-opentelemetry-agent.jar /otel/aws-opentelemetry-agent.jar
+RUN echo "c46fbaabf77d87c73e434ae00e671ef12d1f7a8be26bed7c5870fe97aa403292  /otel/aws-opentelemetry-agent.jar" | sha256sum -c -
 WORKDIR /app
 COPY --from=build /src/target/classes /app/classes
 COPY --from=build /src/target/lib /app/lib
