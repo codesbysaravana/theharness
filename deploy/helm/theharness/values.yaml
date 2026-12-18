@@ -25,13 +25,20 @@ harness:
     storageClass: gp3
   # Settings that differ from the box. Everything secret comes from envSecret.
   env:
-    MAX_SANDBOX_CONTAINERS: "4"
+    # SANDBOX_MEMORY keeps its 1g default and every sandbox runs inside the dind container below, so
+    # this is what keeps them inside that container's limit: 3 x 1 GiB is 3 GiB of sandboxes in a
+    # 4608Mi cgroup, which leaves about 1.5 GiB for dockerd, containerd and the first sandbox image
+    # build. At 4 the sandboxes alone are 4 GiB of the 4.5 GiB, and under load the OOM killer picks the
+    # daemon, which takes every sandbox with it.
+    MAX_SANDBOX_CONTAINERS: "3"
   resources:
     requests: {cpu: 250m, memory: 512Mi}
     limits: {memory: 1536Mi}
   dind:
     image: docker:27-dind
-    # Sandbox containers run inside this daemon, so its limit is what all of them share.
+    # Sandbox containers run inside this daemon, so its limit is what all of them share. Raising it
+    # instead of lowering the container count is not free: this pod's 4.5 GiB plus the harness's 1.5 GiB
+    # plus two auth pods at 768Mi is already most of a t3.large's 8 GiB.
     resources:
       requests: {cpu: 250m, memory: 512Mi}
       limits: {memory: 4608Mi}
