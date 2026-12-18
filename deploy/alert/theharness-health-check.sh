@@ -15,7 +15,11 @@
 #                                   check the whole path through nginx instead of the harness alone
 #   HARNESS_HEALTH_TIMEOUT_SECONDS  default 5
 #   HARNESS_HEALTH_INSECURE         default 0; 1 passes curl -k (the box's certificate is self-signed)
-#   HARNESS_ALERT_WEBHOOK           default unset; a URL that takes {"text": "..."} as JSON
+#   HARNESS_ALERT_WEBHOOK           default unset; the one value to set to get a push instead of a
+#                                   journal line. A URL that takes {"text": "..."} as JSON: a Slack
+#                                   incoming webhook, a Discord webhook, a Mattermost webhook
+#   HARNESS_ALERT_WEBHOOK_CHAT_ID   default unset; only for a destination that also needs a chat id
+#                                   (Telegram: https://api.telegram.org/bot<token>/sendMessage)
 #   HARNESS_ALERT_STATE_DIR         default /var/lib/theharness-alert
 #   HARNESS_ALERT_REPEAT_SECONDS    default 3600; how often a still-failing check repeats itself
 
@@ -26,6 +30,7 @@ TIMEOUT="${HARNESS_HEALTH_TIMEOUT_SECONDS:-5}"
 STATE_DIR="${HARNESS_ALERT_STATE_DIR:-/var/lib/theharness-alert}"
 REPEAT_SECONDS="${HARNESS_ALERT_REPEAT_SECONDS:-3600}"
 WEBHOOK="${HARNESS_ALERT_WEBHOOK:-}"
+CHAT_ID="${HARNESS_ALERT_WEBHOOK_CHAT_ID:-}"
 STATE_FILE="${STATE_DIR}/down"
 
 INSECURE=()
@@ -46,10 +51,15 @@ notify() {
         printf 'theharness: %s\n' "$message" | wall 2>/dev/null || true
     fi
     if [ -n "$WEBHOOK" ]; then
-        local escaped
+        local escaped payload
         escaped="$(printf '%s' "$message" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        if [ -n "$CHAT_ID" ]; then
+            payload="{\"chat_id\":\"${CHAT_ID}\",\"text\":\"${escaped}\"}"
+        else
+            payload="{\"text\":\"${escaped}\"}"
+        fi
         curl -sS --max-time 5 -X POST -H 'Content-Type: application/json' \
-            --data "{\"text\":\"${escaped}\"}" "$WEBHOOK" >/dev/null 2>&1 || true
+            --data "$payload" "$WEBHOOK" >/dev/null 2>&1 || true
     fi
 }
 

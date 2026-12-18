@@ -329,8 +329,15 @@ journalctl -t theharness-alert -n 5
 What it does: `curl` the URL in `HARNESS_HEALTH_URL` (default `http://127.0.0.1:8082/health`), and when
 the answer is not `200 {"status":"ok"...}` write one line to the journal, broadcast it with `wall` to
 anyone logged in, and POST `{"text": "..."}` to `HARNESS_ALERT_WEBHOOK` if that is set. A still-failing
-check repeats once an hour rather than every minute, and the recovery is reported once. Every setting
-lives in `/etc/theharness-alert.env`, written with defaults by the installer.
+check repeats once an hour rather than every minute, and the recovery is reported once.
+
+Every setting lives in `/etc/theharness-alert.env`, written with defaults by the installer; the script
+reads it and never needs editing. To turn the alert into a push, set one value, `HARNESS_ALERT_WEBHOOK`
+on **line 16 of `/etc/theharness-alert.env`**, to a URL that accepts `{"text": "..."}`: a Slack incoming
+webhook, a Discord or Mattermost webhook. Telegram wants a chat id too, so it also uses
+`HARNESS_ALERT_WEBHOOK_CHAT_ID` on line 17, with the URL `https://api.telegram.org/bot<token>/sendMessage`.
+Unset means journal and `wall` only, which is the state the installer leaves it in. Then
+`sudo systemctl restart theharness-alert.timer` so the next check rereads the file.
 
 Why this and not something else: the box already has systemd, curl and journald, and none of them cost
 anything. It catches the failure that matters most on a single box, which is the harness not answering
