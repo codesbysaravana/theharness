@@ -276,14 +276,19 @@
 
 .composer__box {
   display: flex;
-  align-items: flex-end;
-  gap: var(--s-2);
-  padding: 10px 10px 10px 14px;
+  flex-direction: column;
+  padding: 10px 10px 8px 14px;
   border-radius: var(--r-lg);
   /* .glass colours, flattened onto an opaque base: the composer floats over the thread and the
-     messages behind it were reading through the bar. */
+     messages behind it were reading through the bar. The hint lives inside it for the same reason. */
   background: linear-gradient(158deg, var(--glass-strong), var(--glass) 46%, rgba(255, 255, 255, 0.028)),
     var(--bar);
+}
+
+.composer__row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--s-2);
 }
 
 .composer__input {
@@ -314,7 +319,7 @@
 }
 
 .composer__hint {
-  padding: 7px 6px 0;
+  padding: 5px 2px 0;
   font-size: 11px;
   color: var(--text-4);
 }
@@ -358,7 +363,7 @@
   }
 
   .composer__box {
-    padding: 8px 8px 8px 12px;
+    padding: 8px 8px 6px 12px;
   }
 
   .composer__hint {

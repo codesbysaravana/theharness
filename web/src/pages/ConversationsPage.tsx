@@ -79,7 +79,7 @@ export default function ConversationsPage() {
           </div>
           <div className="page-head__meta">
             <b>{conversations.length}</b>
-            <span>threads</span>
+            <span>{conversations.length === 1 ? 'thread' : 'threads'}</span>
           </div>
         </div>
 

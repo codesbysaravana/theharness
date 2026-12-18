@@ -214,35 +214,37 @@ export default function ConversationPage() {
 
       <form className="composer" onSubmit={send}>
         <div className="glass composer__box">
-          <textarea
-            className="composer__input"
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                void send();
+          <div className="composer__row">
+            <textarea
+              className="composer__input"
+              value={prompt}
+              onChange={(event) => setPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
+                  void send();
+                }
+              }}
+              placeholder={
+                turns.length === 0
+                  ? 'Ask the harness something. This is the first turn of the conversation.'
+                  : 'Keep going. This turn carries everything above it.'
               }
-            }}
-            placeholder={
-              turns.length === 0
-                ? 'Ask the harness something. This is the first turn of the conversation.'
-                : 'Keep going. This turn carries everything above it.'
-            }
-            aria-label="Next turn"
-            rows={2}
-            disabled={sending}
-          />
-          <button className="new-run__btn composer__btn" type="submit" disabled={sending || !prompt.trim()}>
-            {sending ? 'sending…' : 'Send'}
-          </button>
-        </div>
-        <div className="composer__hint">
-          {sendError ? (
-            <span className="composer__err">{sendError}</span>
-          ) : (
-            <span>Enter sends · Shift+Enter for a new line</span>
-          )}
+              aria-label="Next turn"
+              rows={2}
+              disabled={sending}
+            />
+            <button className="new-run__btn composer__btn" type="submit" disabled={sending || !prompt.trim()}>
+              {sending ? 'sending…' : 'Send'}
+            </button>
+          </div>
+          <div className="composer__hint">
+            {sendError ? (
+              <span className="composer__err">{sendError}</span>
+            ) : (
+              <span>Enter sends · Shift+Enter for a new line</span>
+            )}
+          </div>
         </div>
       </form>
     </div>
