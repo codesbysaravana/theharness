@@ -4,7 +4,7 @@ image:
   pullPolicy: Always
 
 # Secret with DATABASE_URI, REDIS_URI, JWT_SECRET, OPENAI_API_KEY and the rest of the box's .env.
-# deploy/eks/make-secret.sh creates it; the chart only reads it.
+# deploy/eks/box-secret.sh creates it; the chart only reads it.
 envSecret: theharness-env
 
 otel:

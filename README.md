@@ -282,7 +282,7 @@ run stops, which is the same moment it gives its global slot back.
 
 The images come from `deploy/eks/box-build.sh`, which exports the committed tree with `git archive` so no `.env` or untracked file reaches the image, copies the Dockerfiles in, and pushes `theharness/app` and `theharness/auth` to ECR tagged with the short commit. It expects the auth pair in its input directory as `auth.Dockerfile` and `auth.dockerignore`, and the repo stores them as `authentication/Dockerfile` and `authentication/.dockerignore`, so they have to be copied under those names first. `deploy/eks/box-secret.sh` copies the box's `/srv/theharness/.env` into the `theharness-env` secret the chart reads.
 
-Two loose ends in that path, named here so nobody follows a command that cannot run: `deploy/helm/theharness/values.yaml` says `deploy/eks/make-secret.sh` creates that secret, and the script is `box-secret.sh`; and `deploy/helm/observability/kube-prometheus-stack.yaml` expects an existing `grafana-admin` secret (its comment names an `install.ps1` that is not in the repo), which has to exist before that release starts.
+One loose end in that path, named here so nobody follows a command that cannot run: `deploy/helm/observability/kube-prometheus-stack.yaml` expects an existing `grafana-admin` secret (its comment names an `install.ps1` that is not in the repo), which has to exist before that release starts.
 
 ## Test-case tracer
 
