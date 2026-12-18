@@ -7,7 +7,10 @@ import java.net.http.HttpResponse;
 
 import com.auth.config.Config;
 import com.auth.handler.AuthHandler;
+import com.auth.infrastructure.db.repository.PostgresUserRepository;
+import com.auth.infrastructure.redis.repository.RedisSessionRepository;
 import com.auth.service.AuthService;
+import com.auth.service.UserReconciler;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelFuture;
@@ -28,6 +31,14 @@ public class Main {
         System.out.println("Config verified: JWT secret configured (" + config.jwtConfig().secret().length() + " chars).");
 
         AuthService authService = new AuthService();
+        // Sessions of an account deleted straight in Postgres are ended here, once per interval. The
+        // request path stays a signature check plus one Redis read.
+        UserReconciler reconciler = new UserReconciler(
+                new PostgresUserRepository(),
+                new RedisSessionRepository(),
+                UserReconciler.intervalFromEnv()
+        );
+        reconciler.start();
 
         EventLoopGroup bossGroup = new NioEventLoopGroup(); //connections
         EventLoopGroup workerGroup = new NioEventLoopGroup(); //all traffic
@@ -51,6 +62,7 @@ public class Main {
                 ChannelFuture f = server.bind(8081).sync();
                 f.channel().closeFuture().sync();
         } finally {
+            reconciler.close();
             bossGroup.shutdownGracefully();
             workerGroup.shutdownGracefully();
         }

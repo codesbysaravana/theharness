@@ -87,7 +87,7 @@ Keep the two numbers apart: `startup_ms` is the environment, and `time_to_first_
 
 ### Auth
 
-Every route except `/health` needs a bearer token. `AuthVerifier` checks the HS512 signature locally with `JWT_SECRET`, then asks the authentication service (`GET /validate`) whether the session is still alive in Redis, so a logout takes effect within one cache window (30 seconds). The authentication service and the harness have to share the same `JWT_SECRET`.
+Every route except `/health` needs a bearer token. `AuthVerifier` checks the HS512 signature locally with `JWT_SECRET`, then asks the authentication service (`GET /validate`) whether the session is still alive in Redis on every request, with no cache in front of it, so a logout or a deleted account takes effect on the very next request. The authentication service and the harness have to share the same `JWT_SECRET`.
 
 ### The console
 

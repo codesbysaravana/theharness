@@ -186,6 +186,23 @@ public class AuthHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
                 } else {
                     sendClearedCookieError(ctx, HttpResponseStatus.UNAUTHORIZED, "{\"error\": \"Bearer token required\"}");
                 }
+            } else if (path.equals("/account") && method.equals(HttpMethod.DELETE)) {
+                String authHeader = req.headers().get(HttpHeaderNames.AUTHORIZATION);
+                authService.authenticateRequest(authHeader).whenComplete((user, error) -> {
+                    if (error != null) {
+                        handleError(ctx, error);
+                        return;
+                    }
+                    authService.deleteAccount(user.getId()).whenComplete((v, deleteError) -> {
+                        if (deleteError != null) {
+                            handleError(ctx, deleteError);
+                        } else {
+                            // The caller's own token is dead with the session, so the cookie goes too.
+                            sendClearedCookieOk(ctx, "{\"message\": \"Account deleted\"}");
+                        }
+                    });
+                });
+
             } else {
                 /*status = HttpResponseStatus.NOT_FOUND; //old way 
                 responseJson = "{\"error\": \"Route not found\"}"; */

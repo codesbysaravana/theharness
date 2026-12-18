@@ -141,6 +141,37 @@ public class RedisSessionRepository {
     }
 
 
+    /**
+     * Every user id that still has a session index. The sweep reads this and asks Postgres, once per
+     * interval, which of them are gone; nothing on the request path calls it. SCAN rather than a
+     * KEYS pattern so a big keyspace is walked in pages instead of blocking Redis.
+     */
+    public CompletableFuture<java.util.Set<UUID>> usersWithSessions() {
+        return scanUserSessions(io.lettuce.core.ScanCursor.INITIAL, new java.util.LinkedHashSet<>());
+    }
+
+    private CompletableFuture<java.util.Set<UUID>> scanUserSessions(
+            io.lettuce.core.ScanCursor cursor,
+            java.util.Set<UUID> userIds
+    ) {
+        return redis.scan(cursor, io.lettuce.core.ScanArgs.Builder.matches("auth:user:*:sessions").limit(500))
+                .thenCompose(page -> {
+                    for (String key : page.getKeys()) {
+                        String id = key.substring("auth:user:".length(), key.length() - ":sessions".length());
+                        try {
+                            userIds.add(UUID.fromString(id));
+                        } catch (IllegalArgumentException ignored) {
+                            // A key that is not ours: skip it rather than fail the sweep.
+                        }
+                    }
+                    if (page.isFinished()) {
+                        return CompletableFuture.completedFuture(userIds);
+                    }
+                    return scanUserSessions(page, userIds);
+                })
+                .toCompletableFuture();
+    }
+
     public CompletableFuture<Void> revokeAllUserSessions(UUID userId) {
         String userSessionsKey = "auth:user:" + userId + ":sessions";
         return redis.smembers(userSessionsKey).thenCompose(sids -> {

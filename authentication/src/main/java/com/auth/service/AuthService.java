@@ -276,6 +276,31 @@ public class AuthService {
         return sessionRepository.deleteSession(refreshToken.substring(0, dotIndex));
     }
 
+    /**
+     * Deletes the account and ends every session it holds. The token in the caller's hand is a
+     * signature over a user id and a session id, so the only thing that can stop it before it
+     * expires is the session going away: /validate reads Redis on every request and a session that
+     * is gone is refused on the very next one. The row is marked deleted first, so a login attempt
+     * during the revoke cannot mint a session for an account that no longer exists.
+     */
+    public CompletableFuture<Void> deleteAccount(UUID userId) {
+        if (userId == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("A user is required"));
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return userRepository.deleteById(userId);
+            } catch (SQLException e) {
+                throw new CompletionException(e);
+            }
+        }, BLOCKING_EXECUTOR).thenCompose(deleted -> {
+            if (!deleted) {
+                return CompletableFuture.failedFuture(new IllegalArgumentException("Account not found"));
+            }
+            return sessionRepository.revokeAllUserSessions(userId);
+        });
+    }
+
     public CompletableFuture<Void> revokeAll(UUID userId) {
         return sessionRepository.revokeAllUserSessions(userId);
     }

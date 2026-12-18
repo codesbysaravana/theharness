@@ -75,6 +75,7 @@ None of steps 2 to 5 exist in the harness today. `/chat` is open.
 | `POST` | `/login` | No | Authenticate → returns `accessToken` + `refreshToken` |
 | `GET` | `/me` | Bearer Token | Protected: returns user profile (no password hash) |
 | `POST` | `/logout` | Bearer Token | Destroys Redis session atomically via Lua |
+| `DELETE` | `/account` | Bearer Token | Deletes the account (sets `deleted_at`) and revokes every session it holds |
 | `POST` | `/refresh` | Body: `refreshToken` | Rotates refresh token with replay detection |
 
 ---
@@ -92,6 +93,23 @@ Every protected request (`/me`) passes through two independent verification laye
    - Looks up `auth:sess:<sid>` in Redis.
    - If the session was deleted (logout), the request is **immediately rejected** even if the JWT hasn't expired.
    - Slides the 30-minute idle TTL forward on each valid request.
+
+### Deleted Accounts
+
+A token is a signature over a user id and a session id, so nothing in the token itself can tell that
+the account behind it is gone. Two things end it:
+
+1. **`DELETE /account`** marks the row deleted and revokes every session of that user in Redis in the
+   same call. The harness asks `/validate` on every request, and a session that is gone is refused on
+   the next one. There is no window.
+2. **The session sweep** (`UserReconciler`) covers the other way an account disappears: a row deleted
+   straight in Postgres, which cannot reach into Redis. Once per `AUTH_RECONCILE_SECONDS` (60 by
+   default, `0` turns it off) it reads the user ids that still hold a session, asks Postgres which of
+   them are gone in one `WHERE id = ANY(...)` query, and revokes the rest. One Redis scan and one
+   query per interval, never on a request.
+
+So a token belonging to an account deleted through the API stops working immediately; one belonging
+to a row deleted directly in the database stops working within the sweep interval.
 
 ### Refresh Token Rotation with Replay Detection
 
@@ -167,7 +185,7 @@ src/main/java/com/auth/
 | Key Pattern | Type | TTL | Purpose |
 |---|---|---|---|
 | `auth:sess:<sid>` | Hash | 30 min idle | Session data (userId, createdAt, lastAccessedAt, absoluteExpiry, currentRt) |
-| `auth:user:<userId>:sessions` | Set | 7 days | Index of all active session IDs for a user |
+| `auth:user:<userId>:sessions` | Set | 7 days | Index of all active session IDs for a user; the sweep scans these keys to find users to check |
 | `auth:rt:<refreshToken>` | Hash | 7 days | Active refresh token (sid, userId, status: ACTIVE) |
 | `auth:rt_consumed:<oldRt>` | Hash | **10 seconds** | Grace-period storage for two-tab concurrency (newRt, newAt) |
 
@@ -184,6 +202,9 @@ REDIS_URI=rediss://default:token@host:6379
 
 # 2. Compile and run
 gradle run
+
+# Optional: how often the sweep for deleted accounts runs (seconds, 60 by default, 0 = off)
+AUTH_RECONCILE_SECONDS=60
 
 # Server starts on http://localhost:8082
 ```
