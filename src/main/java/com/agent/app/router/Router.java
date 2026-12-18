@@ -16,16 +16,20 @@ public class Router {
     public static final AttributeKey<Map<String, String>> PATH_PARAMS_ATTR =
             AttributeKey.valueOf("agenthandler.router.pathParams");
 
-    public record Match(RouteHandler handler, Map<String, String> params) {}
+    /**
+     * A matched route: the handler, the path parameters, and the template the route was registered
+     * with. The template is what a metric labels a request by, so two runs are one time series.
+     */
+    public record Match(RouteHandler handler, Map<String, String> params, String pattern) {}
 
-    private record PatternRoute(HttpMethod method, String[] segments, RouteHandler handler) {}
+    private record PatternRoute(HttpMethod method, String[] segments, RouteHandler handler, String pattern) {}
 
     private final Map<String, RouteHandler> exactRoutes = new ConcurrentHashMap<>();
     private final List<PatternRoute> patternRoutes = new CopyOnWriteArrayList<>();
 
     public void addRoute(HttpMethod method, String path, RouteHandler handler) {
         if (path.contains("{")) {
-            patternRoutes.add(new PatternRoute(method, splitSegments(path), handler));
+            patternRoutes.add(new PatternRoute(method, splitSegments(path), handler, path));
         } else {
             exactRoutes.put(method.name() + ":" + path, handler);
         }
@@ -40,7 +44,7 @@ public class Router {
     public Match match(HttpMethod method, String path) {
         RouteHandler exact = exactRoutes.get(method.name() + ":" + path);
         if (exact != null) {
-            return new Match(exact, Map.of());
+            return new Match(exact, Map.of(), path);
         }
 
         String[] incoming = splitSegments(path);
@@ -50,7 +54,7 @@ public class Router {
             }
             Map<String, String> params = matchSegments(route.segments(), incoming);
             if (params != null) {
-                return new Match(route.handler(), params);
+                return new Match(route.handler(), params, route.pattern());
             }
         }
         return null;

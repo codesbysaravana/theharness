@@ -1,0 +1,11 @@
+[Unit]
+Description=theharness health check
+Documentation=https://github.com/codesbysaravana/theharness
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Optional overrides: the URL to check, a webhook to POST to, how often to repeat. See the script.
+EnvironmentFile=-/etc/theharness-alert.env
+ExecStart=/usr/local/bin/theharness-health-check
+# A failed check is a failed unit, so `systemctl --failed` and `systemctl list-timers` both show it.

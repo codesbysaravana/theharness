@@ -7,6 +7,7 @@ import java.util.concurrent.Executors;
 
 import com.sun.net.httpserver.HttpServer;
 
+import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.binder.jvm.JvmGcMetrics;
 import io.micrometer.core.instrument.binder.jvm.JvmMemoryMetrics;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
@@ -15,8 +16,8 @@ import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 /**
  * A small Prometheus endpoint for the JVM the harness runs in.
  *
- * <p>It serves heap, non-heap, buffer and GC metrics on {@code /metrics} and nothing else: no run
- * data, no prompts, no tool output. It binds to loopback by default so only a Prometheus on the same
+ * <p>It serves heap, non-heap, buffer and GC metrics plus the harness's own meters on
+ * {@code /metrics} and nothing else: no run data, no prompts, no tool output. It binds to loopback by default so only a Prometheus on the same
  * host can scrape it, and a failure to start it never stops the harness.
  */
 public final class MetricsServer {
@@ -39,6 +40,10 @@ public final class MetricsServer {
         int port = port("METRICS_PORT", DEFAULT_PORT);
 
         registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        // The harness records its own meters on the global registry, which is a no-op until a real
+        // registry joins it. This is that moment: from here on, every counter the run path and the
+        // HTTP pipeline record is exported below.
+        Metrics.addRegistry(registry);
         new JvmMemoryMetrics().bindTo(registry);
         gcMetrics = new JvmGcMetrics();
         gcMetrics.bindTo(registry);
@@ -76,6 +81,7 @@ public final class MetricsServer {
             gcMetrics = null;
         }
         if (registry != null) {
+            Metrics.removeRegistry(registry);
             registry.close();
             registry = null;
         }

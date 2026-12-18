@@ -16,6 +16,8 @@ import com.agent.app.conversations.ConversationMigration;
 import com.agent.app.conversations.ConversationStore;
 import com.agent.app.conversations.FileConversationStore;
 import com.agent.app.handlers.ConversationHandler;
+import com.agent.app.metrics.HarnessMetrics;
+import com.agent.app.metrics.HttpMetricsHandler;
 import com.agent.app.handlers.OpenaiHandler;
 
 import com.agent.app.router.DispatcherHandler;
@@ -110,6 +112,8 @@ public class App {
                 ModelProviders.fromConfig()
         );
         llmService.enableModelStreaming(Config.isStreamModelOutput());
+        // Bound once, here, because the gauges read the one service this process runs.
+        HarnessMetrics.bindRunGauges(llmService::activeRuns, llmService::queueDepth);
         Router router = new Router();
 
         router.addRoute(HttpMethod.GET, "/health", (ctx, req) -> {
@@ -158,6 +162,9 @@ public class App {
                             p.addLast(new HttpServerCodec()); // bytes -> httpRequest
                             p.addLast(new HttpObjectAggregator(65536)); // chunks httpRequest to FullHttpRequest
                             p.addLast(createCorsHandler());
+                            // After the aggregator so it sees one full request, before the dispatcher so
+                            // it is in the pipeline for every answer, including the 404s.
+                            p.addLast(new HttpMetricsHandler(router));
                             p.addLast(new DispatcherHandler(router));
                         }
                     });
@@ -226,6 +233,8 @@ public class App {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
                 long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
                 if (nowMillis - heartbeat >= staleTimeoutMs) {
+                    HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_INTERRUPTED,
+                            java.time.Duration.ofMillis(Math.max(0L, nowMillis - record.startedAt)));
                     record.status = RunStatus.INTERRUPTED;
                     record.endedAt = nowMillis;
                     if (record.error == null || record.error.isBlank()) {

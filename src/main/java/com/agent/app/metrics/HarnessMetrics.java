@@ -1,0 +1,102 @@
+package com.agent.app.metrics;
+
+import java.time.Duration;
+import java.util.function.IntSupplier;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.Timer;
+
+/**
+ * The numbers this service is judged on, recorded on the global registry.
+ *
+ * <p>Every method is safe to call when nothing is scraping: Micrometer's global registry is a
+ * composite with no member until {@link com.agent.app.MetricsServer#start()} adds the Prometheus one,
+ * and a meter registered into an empty composite costs a map lookup. That is why a test can run a
+ * whole run with no metrics endpoint in sight.
+ *
+ * <p>Naming follows the Prometheus conventions Micrometer applies: a dot-separated name becomes
+ * underscores, {@code .total} is added to counters, and timers are exported in seconds as
+ * {@code <name>_seconds} with {@code _count} and {@code _sum}. Durations are recorded as seconds,
+ * never milliseconds, so a panel does not need to know which unit a name is in.
+ */
+public final class HarnessMetrics {
+
+    /** Runs admitted, before any work. */
+    public static final String RUNS_STARTED = "harness.runs.started";
+    /** How long an admitted run held a slot, tagged by how it ended. Its count is the completed/failed/cancelled total. */
+    public static final String RUN_DURATION = "harness.runs.duration";
+    /** Runs holding a slot right now. */
+    public static final String RUNS_ACTIVE = "harness.runs.active";
+    /** Runs waiting for a slot right now. */
+    public static final String RUN_QUEUE_DEPTH = "harness.runs.queue.depth";
+    /** How long an admitted run waited for its slot before it started. */
+    public static final String RUN_ADMISSION_WAIT = "harness.runs.admission.wait";
+    /** Time from "this run needs a container" to "the container is ready", creation or wake-up included. */
+    public static final String SANDBOX_STARTUP = "harness.sandbox.startup";
+    /** Every HTTP request, tagged by method, route template and status. */
+    public static final String HTTP_REQUESTS = "http.server.requests";
+
+    /** The outcome tag values, kept in step with {@code RunStatus} where they overlap. */
+    public static final String OUTCOME_COMPLETED = "completed";
+    public static final String OUTCOME_FAILED = "failed";
+    public static final String OUTCOME_CANCELLED = "cancelled";
+    public static final String OUTCOME_INTERRUPTED = "interrupted";
+
+    private HarnessMetrics() {}
+
+    public static void runStarted() {
+        Counter.builder(RUNS_STARTED)
+                .description("Runs admitted for execution")
+                .register(Metrics.globalRegistry)
+                .increment();
+    }
+
+    /**
+     * A run reached a terminal state. Its count is how many runs ended that way, so one counter for
+     * each of completed, failed, cancelled and interrupted is a query on the outcome tag rather than
+     * four meters that can drift apart.
+     */
+    public static void runFinished(String outcome, Duration duration) {
+        Timer.builder(RUN_DURATION)
+                .description("How long a run held a slot, by outcome")
+                .tag("outcome", outcome)
+                .publishPercentiles(0.5, 0.95, 0.99)
+                .register(Metrics.globalRegistry)
+                .record(duration != null && !duration.isNegative() ? duration : Duration.ZERO);
+    }
+
+    /** How long a run sat in the queue before a slot was free. Zero for a run that started at once. */
+    public static void admissionWait(Duration waited) {
+        Timer.builder(RUN_ADMISSION_WAIT)
+                .description("How long an admitted run waited for a free slot")
+                .publishPercentiles(0.5, 0.95, 0.99)
+                .register(Metrics.globalRegistry)
+                .record(waited != null && !waited.isNegative() ? waited : Duration.ZERO);
+    }
+
+    public static void sandboxStartup(Duration took) {
+        Timer.builder(SANDBOX_STARTUP)
+                .description("Time to have a sandbox container ready for a run")
+                .publishPercentiles(0.5, 0.95, 0.99)
+                .register(Metrics.globalRegistry)
+                .record(took != null && !took.isNegative() ? took : Duration.ZERO);
+    }
+
+    /**
+     * The two numbers a reader wants live rather than as a rate. Registered once, at startup, against
+     * the service that owns them; the suppliers are held strongly so the gauge cannot go stale because
+     * the only reference to it was collected.
+     */
+    public static void bindRunGauges(IntSupplier activeRuns, IntSupplier queueDepth) {
+        Gauge.builder(RUNS_ACTIVE, activeRuns, supplier -> supplier.getAsInt())
+                .description("Runs holding a slot right now")
+                .strongReference(true)
+                .register(Metrics.globalRegistry);
+        Gauge.builder(RUN_QUEUE_DEPTH, queueDepth, supplier -> supplier.getAsInt())
+                .description("Runs waiting for a slot right now")
+                .strongReference(true)
+                .register(Metrics.globalRegistry);
+    }
+}

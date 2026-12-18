@@ -27,7 +27,7 @@ This README describes what the code does today, including what does not work yet
 
 ## Status
 
-- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` runs 220 tests, all passing on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
+- **It has run on a real machine.** Last checked on `main`, 17 December 2026: `mvn test` passed on JDK 21 (Temurin 21.0.13) with Maven 3.9.9, with no network and no Docker. The suite is 226 tests as of this commit. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
 - **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. Nothing builds the image automatically.
 - **One box runs the whole thing, for testing only.** The harness on `8082`, the authentication service on `8081` and the console behind nginx on `80`, all on one instance. It has no domain and no TLS, and it is a benchmark instance that gets terminated, not a service. CI runs the test suite on every push and pull request.
 - **No test starts a container.** The Docker command lines are still asserted against a fake executor, so a broken image or a Docker version that rejects a flag only shows up on a machine with Docker. See [Testing](#testing).
@@ -149,7 +149,7 @@ sequenceDiagram
 
 All routes except `/health` require `Authorization: Bearer <jwt>` and answer `401` without one, `503` when the authentication service cannot be reached.
 
-`GET /metrics` is a separate listener on `METRICS_PORT` (9091, bound to `METRICS_BIND`, `127.0.0.1` by default): Prometheus text with JVM heap, GC and the harness's own meters. It has no auth, which is why it does not share the API port.
+`GET /metrics` is a separate listener on `METRICS_PORT` (9091, bound to `METRICS_BIND`, `127.0.0.1` by default): Prometheus text with JVM heap, GC and the harness's own meters. It has no auth, which is why it does not share the API port. What is on it, and the alert that watches `/health`, are in [Metrics and alerts](#metrics-and-alerts).
 
 | Method | Path | What it does |
 | :--- | :--- | :--- |
@@ -257,6 +257,76 @@ The console is its own npm build and proxies `/api` to `:8082` and `/auth` to `:
 cd web && npm install && npm run dev     # http://localhost:5173
 ```
 
+## Metrics and alerts
+
+Everything below is exported by the process on `http://127.0.0.1:9091/metrics`, in Prometheus text
+format. Names are Micrometer's, which is to say Prometheus' conventions: dots become underscores,
+counters get `_total`, and every duration is exported in **seconds** as `<name>_seconds` with a
+`_count` and a `_sum`.
+
+| Metric | Type | Labels | Answers |
+| :--- | :--- | :--- | :--- |
+| `harness_runs_started_total` | counter | none | How many runs were admitted |
+| `harness_runs_duration_seconds` | histogram | `outcome` = `completed`, `failed`, `cancelled`, `interrupted` | How long a run held a slot; its `_count` is how many ended each way |
+| `harness_runs_active` | gauge | none | Runs holding a slot right now |
+| `harness_runs_queue_depth` | gauge | none | Runs waiting for a slot right now |
+| `harness_runs_admission_wait_seconds` | histogram | none | How long a run waited for its slot before starting |
+| `harness_sandbox_startup_seconds` | histogram | none | Time from "this run needs a container" to "the container is ready", creation or wake-up included |
+| `http_server_requests_seconds` | histogram | `method`, `route`, `status` | Every HTTP request. `route` is the **template** (`/runs/{id}`, `unmatched`), never the path as asked, so a run id can never become a label |
+
+A few queries, one per question the table above is meant to answer:
+
+```promql
+sum(increase(harness_runs_started_total[1h]))                                  # runs started
+sum by (outcome) (increase(harness_runs_duration_seconds_count[1h]))           # completed / failed / cancelled
+histogram_quantile(0.95, sum by (le) (rate(harness_runs_duration_seconds_bucket[5m])))   # p95 run time
+harness_runs_active                                                            # in flight
+harness_runs_queue_depth                                                       # queue depth
+histogram_quantile(0.95, sum by (le) (rate(harness_runs_admission_wait_seconds_bucket[5m])))
+histogram_quantile(0.95, sum by (le) (rate(harness_sandbox_startup_seconds_bucket[5m])))
+sum by (route, status) (rate(http_server_requests_seconds_count[5m]))          # request rate by route
+histogram_quantile(0.95, sum by (le, route) (rate(http_server_requests_seconds_bucket[5m])))
+```
+
+Durations are recorded with `publishPercentiles(0.5, 0.95, 0.99)` as well as histogram buckets, so
+both `harness_runs_duration_seconds{quantile="0.95"}` and `histogram_quantile` work. The buckets are
+Micrometer's defaults, which are tuned for sub-second work; a run takes seconds to minutes, so the
+`histogram_quantile` line is coarse for run duration and the `quantile` series is the honest one
+there. Scrape it every 15s or 30s:
+
+```yaml
+scrape_configs:
+  - job_name: theharness
+    static_configs:
+      - targets: ["127.0.0.1:9091"]
+```
+
+The endpoint binds loopback by default, so a Prometheus on the box reaches it and nothing else does.
+It is not behind the API's bearer token, which is exactly why it does not share the API port.
+
+### The one alert that is wired up
+
+Metrics nobody looks at are decoration, so one alert is real: `deploy/alert/` holds a health check and
+a systemd timer that runs it every minute.
+
+```bash
+sudo deploy/alert/install.sh          # on the box, once
+systemctl start theharness-alert.service
+journalctl -t theharness-alert -n 5
+```
+
+What it does: `curl` the URL in `HARNESS_HEALTH_URL` (default `http://127.0.0.1:8082/health`), and when
+the answer is not `200 {"status":"ok"...}` write one line to the journal, broadcast it with `wall` to
+anyone logged in, and POST `{"text": "..."}` to `HARNESS_ALERT_WEBHOOK` if that is set. A still-failing
+check repeats once an hour rather than every minute, and the recovery is reported once. Every setting
+lives in `/etc/theharness-alert.env`, written with defaults by the installer.
+
+Why this and not something else: the box already has systemd, curl and journald, and none of them cost
+anything. It catches the failure that matters most on a single box, which is the harness not answering
+at all; a Grafana panel or a paid uptime service would catch the same thing for money and one more
+service to keep alive. The cost is that the check is local: if the whole box is down, nothing on it can
+say so, and that is what a second pair of eyes outside the box is for.
+
 ## Configuration
 
 Read from the environment first, then from a `.env` at the repo root.
@@ -308,7 +378,7 @@ Fixed in code today: port `8082`, 64 KB request bodies, 2 minutes to create a co
 
 ## Testing
 
-`mvn test`, 220 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
+`mvn test`, 226 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
 changed: Maven recompiles only the sources whose timestamps moved, so an incremental build can pass while a
 test file no longer compiles, and the first clean build is CI's.
 
@@ -331,6 +401,7 @@ test file no longer compiles, and the first clean build is CI's.
 | `AuthFilterTest`, `ConfigTest`, `AppTest` | JWT verification and rejection, `.env` parsing, the Netty scaffold |
 | `StubModelProviderTest` | The stub answering with no HTTP call at all, its fixed wait and token count, and a reply shaped like the real Responses API |
 | `NginxLimitsTest` | The per-IP limits in `deploy/nginx` staying above the harness's own cap, and sign-in keeping its tight bucket |
+| `HarnessMetricsTest` | The meters a scraper reads: a completed run counted once with its duration, a failed and a cancelled run counted under their outcome, the queue and in-flight gauges, and a request labelled by route template and status, never by run id |
 
 The console has its own tests, with no framework and no network: `cd web && npm test` runs `node --test test/*.test.ts` over the diff reader and the tool-call mapping.
 
@@ -368,8 +439,11 @@ src/main/java/com/agent/app/
 ├── conversations/           ConversationRecord, Turn, ConversationStore, FileConversationStore,
 │                            ConversationService (turn appends), ConversationCompactor, ConversationMigration
 ├── auth/                    AuthFilter, AuthVerifier (local HS512 + /validate)
+├── metrics/                 HarnessMetrics (the meters), HttpMetricsHandler (one per request)
 └── config/Config            env and .env loading
 
+deploy/nginx/                one-box nginx: console, /api, /auth, per-IP limits
+deploy/alert/                the health check, its systemd timer and its installer
 sandbox/Dockerfile           the sandbox image run_command uses
 src/test/java/               the suite described above
 authentication/              separate Gradle build: JWT, Argon2id, Redis sessions (port 8081)

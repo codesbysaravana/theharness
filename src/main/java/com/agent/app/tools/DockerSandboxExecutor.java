@@ -1,6 +1,7 @@
 package com.agent.app.tools;
 
 import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.workspace.WorkspaceManager;
 
 import java.io.IOException;
@@ -236,11 +237,17 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                 }
 
                 String containerRef;
+                long containerStart = System.nanoTime();
                 try {
                     containerRef = ensureContainer(validRunId, workspace, slot.containerRef);
                 } catch (IOException | InterruptedException | RuntimeException e) {
                     releasePermit(slot);
                     throw e;
+                } finally {
+                    // Creation or waking up a stopped container, whichever this run needed. A run that
+                    // reused a live container never reaches here, which is the point: this is the
+                    // startup a run pays for.
+                    HarnessMetrics.sandboxStartup(java.time.Duration.ofNanos(System.nanoTime() - containerStart));
                 }
                 slot.containerRef = containerRef;
                 readySink.accept(containerRef);

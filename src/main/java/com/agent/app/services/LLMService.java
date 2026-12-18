@@ -1,6 +1,7 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.conversations.ConversationCompactor;
 import com.agent.app.conversations.ConversationRecord;
 import com.agent.app.conversations.ConversationService;
@@ -327,14 +328,14 @@ public class LLMService {
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning) {
-        return admission.submit(queuedMs -> runResume(runId, retryRunning, null));
+        return admission.submit(queuedMs -> runResume(runId, retryRunning, null, queuedMs));
     }
 
     public CompletableFuture<RunResult> resumeAsync(String runId, boolean retryRunning, String userId) {
         if (userId == null) {
             return resumeAsync(runId, retryRunning);
         }
-        return admission.submit(queuedMs -> runResume(runId, retryRunning, userId));
+        return admission.submit(queuedMs -> runResume(runId, retryRunning, userId, queuedMs));
     }
 
     /** Runs waiting for a slot right now. */
@@ -450,6 +451,9 @@ public class LLMService {
             if (isFinished(reloaded)) {
                 return reloaded;
             }
+            // No thread is running this one, so nothing else will report it as finished.
+            HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_CANCELLED, java.time.Duration.ofMillis(
+                    Math.max(0L, clock.millis() - (reloaded.startedAt > 0L ? reloaded.startedAt : reloaded.admittedAt))));
             return recordCancellation(reloaded);
         }
     }
@@ -463,6 +467,16 @@ public class LLMService {
      * turn's outcome. Both the in-flight and the idle path go through here, so a cancelled answer
      * always has a cancelled record behind it.
      */
+    /**
+     * How long the run held a slot, by outcome. Called from the four places a run can end: the loop
+     * finishing, the loop failing, the loop noticing a cancel, and a cancel of a run that no thread
+     * is working on. A cancel that the loop also notices is counted once, by the loop.
+     */
+    private void recordFinish(String outcome, RunRecord record) {
+        long startedAt = record.startedAt > 0L ? record.startedAt : record.admittedAt;
+        HarnessMetrics.runFinished(outcome, java.time.Duration.ofMillis(Math.max(0L, record.endedAt - startedAt)));
+    }
+
     private RunRecord recordCancellation(RunRecord record) {
         record.status = RunStatus.CANCELLED;
         record.error = "Run cancelled by user";
@@ -521,6 +535,9 @@ public class LLMService {
             throw new IllegalArgumentException("Prompt must not be blank");
         }
 
+        HarnessMetrics.runStarted();
+        HarnessMetrics.admissionWait(java.time.Duration.ofMillis(Math.max(0L, queuedMs)));
+
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             ConversationRecord conversation = (conversationId == null || conversationId.isBlank())
                     ? conversations.create(userId, prompt)
@@ -554,9 +571,15 @@ public class LLMService {
     }
 
     private RunResult runResume(String runId, boolean retryRunning, String userId) throws Exception {
+        return runResume(runId, retryRunning, userId, 0L);
+    }
+
+    private RunResult runResume(String runId, boolean retryRunning, String userId, long queuedMs) throws Exception {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
+
+        HarnessMetrics.admissionWait(java.time.Duration.ofMillis(Math.max(0L, queuedMs)));
 
         try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
             RunRecord record = runStore.load(runId)
@@ -658,6 +681,7 @@ public class LLMService {
                     trace.emit(record, trace.message(stepNumber));
                     record.status = RunStatus.COMPLETED;
                     record.endedAt = clock.millis();
+                    recordFinish(HarnessMetrics.OUTCOME_COMPLETED, record);
                     releaseSandbox(record);
                     trace.save(record);
                     recordTurnOutcome(record);
@@ -684,6 +708,7 @@ public class LLMService {
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
             record.endedAt = clock.millis();
+            recordFinish(HarnessMetrics.OUTCOME_FAILED, record);
             releaseSandbox(record);
             trace.emit(record, trace.error("run failed", e.getMessage()));
             trace.save(record);
@@ -707,6 +732,7 @@ public class LLMService {
         record.status = RunStatus.CANCELLED;
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
+        recordFinish(HarnessMetrics.OUTCOME_CANCELLED, record);
         trace.save(record);
         recordTurnOutcome(record);
         throw new CancellationException("Run cancelled by user");

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check theharness /health every minute
+
+[Timer]
+# Two minutes after boot so the harness has had time to bind its port, then every minute.
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=theharness-alert.service
+
+[Install]
+WantedBy=timers.target
