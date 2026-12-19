@@ -995,7 +995,6 @@ public class LLMService {
             long deadlineMs
     ) {
         ArrayNode outputs = mapper.createArrayNode();
-        boolean executedAny = false;
         for (int i = 0; i < record.currentToolCalls.size(); i++) {
             if (active.cancelled.get()) {
                 return outputs;
@@ -1044,7 +1043,6 @@ public class LLMService {
                 record.currentToolCalls.set(i, finished);
                 trace.emit(record, trace.tool(finished, toolLatencyMs), active.fencingToken);
                 trace.save(record, active.fencingToken);
-                executedAny = true;
                 if (active.fenced.get()) {
                     throw new FencedRunException("Run lease lost after tool execution: " + record.runId);
                 }
@@ -1060,9 +1058,8 @@ public class LLMService {
             outputItem.put("output", failed ? FAILED_TOOL_OUTPUT_PREFIX + result : result);
             outputs.add(outputItem);
         }
-        if (executedAny && !active.fenced.get()) {
-            checkpointWorkspace(record, active.fencingToken);
-        }
+        // The workspace is checkpointed when the turn ends, not after every tool batch: a snapshot is a
+        // whole tarball, and a crash mid-turn keeps the local directory anyway, which hydrate respects.
         return outputs;
     }
 

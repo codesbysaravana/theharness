@@ -41,17 +41,40 @@ class S3WorkspaceSnapshotStoreTest {
 
     private static final class InMemoryObjectStorage implements S3WorkspaceSnapshotStore.ObjectStorage {
         final Map<String, byte[]> objects = new ConcurrentHashMap<>();
+        final Map<String, java.time.Instant> writtenAt = new ConcurrentHashMap<>();
+        final java.util.List<String> deleted = new java.util.concurrent.CopyOnWriteArrayList<>();
         final AtomicInteger gets = new AtomicInteger();
         final AtomicInteger puts = new AtomicInteger();
+        final java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
 
         @Override
         public void putObject(String key, Path file) {
             puts.incrementAndGet();
             try {
                 objects.put(key, Files.readAllBytes(file));
+                writtenAt.put(key, java.time.Instant.ofEpochMilli(clock.addAndGet(1_000L)));
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
+        }
+
+        @Override
+        public java.util.List<S3WorkspaceSnapshotStore.StoredObject> listObjects(String keyPrefix) {
+            java.util.List<S3WorkspaceSnapshotStore.StoredObject> found = new java.util.ArrayList<>();
+            for (Map.Entry<String, byte[]> entry : objects.entrySet()) {
+                if (entry.getKey().startsWith(keyPrefix)) {
+                    found.add(new S3WorkspaceSnapshotStore.StoredObject(
+                            entry.getKey(), writtenAt.get(entry.getKey())));
+                }
+            }
+            return found;
+        }
+
+        @Override
+        public void deleteObject(String key) {
+            objects.remove(key);
+            writtenAt.remove(key);
+            deleted.add(key);
         }
 
         @Override
@@ -133,6 +156,75 @@ class S3WorkspaceSnapshotStoreTest {
         Files.writeString(podBDir.resolve("src/Main.java"), "class Main { int v = 2; }\n");
         store.checkpoint(scope, podBDir, 2L);
         assertEquals(2L, pointers.rev);
+    }
+
+    @Test
+    void onlyTheNewestSnapshotsAreKeptAndTheRestAreDeleted() throws Exception {
+        InMemoryObjectStorage s3 = new InMemoryObjectStorage();
+        InMemoryPointerStore pointers = new InMemoryPointerStore();
+        S3WorkspaceSnapshotStore store = new S3WorkspaceSnapshotStore(s3, pointers, "ws/", 8 * 1024 * 1024L, 2);
+
+        WorkspaceSnapshotStore.Scope scope = new WorkspaceSnapshotStore.Scope("run-ret", "conv-ret", true);
+        Path dir = tempDir.resolve("ret/conv-ret");
+        Files.createDirectories(dir);
+
+        for (int i = 0; i < 5; i++) {
+            Files.writeString(dir.resolve("work-" + i + ".txt"), "step " + i + "\n");
+            store.checkpoint(scope, dir, i + 1L);
+        }
+
+        assertEquals(5, s3.puts.get(), "every checkpoint uploads a whole snapshot");
+        assertEquals(2, s3.objects.size(), "only the newest two are kept: " + s3.objects.keySet());
+        assertEquals(3, s3.deleted.size());
+        assertTrue(s3.objects.containsKey(pointers.key), "the object the pointer names is never deleted");
+    }
+
+    @Test
+    void hydrateKeepsLocalWorkThatIsNewerThanTheSnapshot() throws Exception {
+        InMemoryObjectStorage s3 = new InMemoryObjectStorage();
+        InMemoryPointerStore pointers = new InMemoryPointerStore();
+        S3WorkspaceSnapshotStore store = new S3WorkspaceSnapshotStore(s3, pointers, "ws/", 8 * 1024 * 1024L);
+
+        WorkspaceSnapshotStore.Scope scope = new WorkspaceSnapshotStore.Scope("run-crash", "conv-crash", true);
+        Path dir = tempDir.resolve("crash/conv-crash");
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve("committed.txt"), "in the snapshot\n");
+        store.checkpoint(scope, dir, 1L);
+
+        // The run keeps writing, then dies before its next checkpoint.
+        Path later = dir.resolve("after-checkpoint.txt");
+        Files.writeString(later, "written after the snapshot\n");
+        Files.setLastModifiedTime(later,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 5_000L));
+
+        // The pointer moves on (another box committed), and this box is asked to hydrate.
+        pointers.key = "ws/conversations/conv-crash/epoch-2-rev-9-deadbeef.tar.gz";
+        int getsBefore = s3.gets.get();
+        store.hydrate(scope, dir);
+
+        assertEquals(getsBefore, s3.gets.get(), "nothing is downloaded over newer local work");
+        assertEquals("written after the snapshot\n", Files.readString(later),
+                "the files the crashed run wrote are still there");
+    }
+
+    @Test
+    void theHydrationMarkerSitsOutsideTheDirectoryTheSandboxCanWrite() throws Exception {
+        InMemoryObjectStorage s3 = new InMemoryObjectStorage();
+        InMemoryPointerStore pointers = new InMemoryPointerStore();
+        S3WorkspaceSnapshotStore store = new S3WorkspaceSnapshotStore(s3, pointers, "ws/", 8 * 1024 * 1024L);
+
+        WorkspaceSnapshotStore.Scope scope = new WorkspaceSnapshotStore.Scope("run-marker", "conv-marker", true);
+        Path dir = tempDir.resolve("marker/conv-marker");
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve("a.txt"), "one\n");
+        store.checkpoint(scope, dir, 1L);
+
+        Path marker = WorkspaceSnapshotArchiver.markerFor(dir);
+        assertTrue(Files.isRegularFile(marker), "the marker is written: " + marker);
+        assertTrue(marker.getParent().equals(dir.getParent()), "and it sits beside the workspace, not in it");
+        assertFalse(Files.exists(dir.resolve(".theharness-workspace-rev")),
+                "nothing in the workspace records which snapshot it came from");
+        assertEquals(pointers.key, Files.readString(marker).trim());
     }
 
     @Test

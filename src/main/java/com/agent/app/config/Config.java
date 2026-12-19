@@ -551,6 +551,17 @@ public class Config {
         return (value != null && !value.isBlank()) ? value.trim() : null;
     }
 
+    /**
+     * How many workspace snapshots are kept per conversation. Each checkpoint writes a whole tarball,
+     * so without a limit the bucket grows with every step of every run forever. Older objects are
+     * deleted after the pointer moves, which keeps the newest one and enough behind it to go back a
+     * turn or two.
+     */
+    public static int getWorkspaceSnapshotRetention() {
+        return (int) Math.min(50L, parsePositiveLong(
+                "WORKSPACE_SNAPSHOT_RETENTION", get("WORKSPACE_SNAPSHOT_RETENTION"), 3L));
+    }
+
     public static long getWorkspaceSnapshotMaxBytes() {
         long mb = parsePositiveLong("WORKSPACE_SNAPSHOT_MAX_MB", get("WORKSPACE_SNAPSHOT_MAX_MB"), 256L);
         return mb * 1024L * 1024L;
