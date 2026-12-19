@@ -1,0 +1,16 @@
+# Two nodes, so the multi-node behaviour can be seen without EKS: one harness replica per node, a
+# ReadWriteMany claim served by an NFS server in the cluster, and a sandbox pod that is free to land
+# on either node. This is the shape EKS+EFS has, with NFS standing in for EFS.
+#
+#   kind create cluster --config deploy/kind/kind-cluster-multinode.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: theharness
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8080
+        protocol: TCP
+  - role: worker
+  - role: worker

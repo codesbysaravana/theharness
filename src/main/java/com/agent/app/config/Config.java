@@ -403,6 +403,37 @@ public class Config {
         return value == null ? "" : value.trim();
     }
 
+    /**
+     * The tool the stub calls on the first step of every run. Empty means no tool call at all.
+     * {@code run_command} with {@code STUB_MODEL_TOOL_COMMAND} is the short form; anything else is
+     * {@code STUB_MODEL_TOOL_NAME} plus the JSON object in {@code STUB_MODEL_TOOL_ARGUMENTS}.
+     */
+    public static String getStubModelToolName() {
+        String value = get("STUB_MODEL_TOOL_NAME");
+        if (value != null && !value.isBlank()) {
+            return value.trim();
+        }
+        return getStubModelToolCommand().isEmpty() ? "" : "run_command";
+    }
+
+    /** The arguments of that call, as JSON. Built from STUB_MODEL_TOOL_COMMAND when it is a run_command. */
+    public static String getStubModelToolArguments() {
+        String explicit = get("STUB_MODEL_TOOL_ARGUMENTS");
+        if (explicit != null && !explicit.isBlank()) {
+            return explicit.trim();
+        }
+        String command = getStubModelToolCommand();
+        if (command.isEmpty()) {
+            return "{}";
+        }
+        try {
+            return new com.fasterxml.jackson.databind.ObjectMapper()
+                    .createObjectNode().put("command", command).toString();
+        } catch (RuntimeException e) {
+            return "{}";
+        }
+    }
+
     public static int getStubModelOutputTokens() {
         return parsePositiveInt("STUB_MODEL_OUTPUT_TOKENS", get("STUB_MODEL_OUTPUT_TOKENS"), 64);
     }

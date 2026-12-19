@@ -1,0 +1,55 @@
+# The multi-node shape on kind: two harness replicas, one per node, sharing a ReadWriteMany claim,
+# with sandbox pods free to land on either node.
+#
+#   kind create cluster --config deploy/kind/kind-cluster-multinode.yaml
+#   kubectl apply -f deploy/kind/nfs.yaml
+#   helm repo add nfs-subdir-external-provisioner https://kubernetes-sigs.github.io/nfs-subdir-external-provisioner/
+#   helm install nfs nfs-subdir-external-provisioner/nfs-subdir-external-provisioner \
+#     --set nfs.server=$(kubectl get svc nfs-server -o jsonpath='{.spec.clusterIP}') --set nfs.path=/
+#   helm upgrade --install theharness deploy/helm/theharness -n theharness \
+#     -f deploy/kind/values-multinode.yaml --set image.tag=dev
+image:
+  registry: ""
+  tag: dev
+  pullPolicy: IfNotPresent
+
+envSecret: theharness-env
+
+otel:
+  enabled: false
+
+sandbox:
+  backend: kubernetes
+  image: theharness/sandbox:dev
+  networkEnabled: false
+  # Every node sees the same claim, so a sandbox does not have to sit on the harness pod's node.
+  pinToNode: false
+
+console:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 30080
+
+harness:
+  replicas: 2
+  # A ReadWriteMany claim can roll, and the two pods must land on different nodes.
+  strategy: RollingUpdate
+  spreadAcrossNodes: true
+  storage:
+    size: 5Gi
+    storageClass: nfs-client
+    accessMode: ReadWriteMany
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+  env:
+    MAX_SANDBOX_CONTAINERS: "4"
+
+auth:
+  replicas: 1
+
+serviceMonitor:
+  enabled: false
+dashboard:
+  enabled: false

@@ -23,7 +23,7 @@ public final class StubModelProvider implements ModelProvider {
      * {@code run_command} call, so a run under the stub reaches the sandbox instead of only the model
      * loop; the step after the tool result is the text answer.
      */
-    public record Settings(long delayMs, int inputTokens, int outputTokens, String toolCommand) {
+    public record Settings(long delayMs, int inputTokens, int outputTokens, String toolName, String toolArguments) {
         public Settings {
             if (delayMs < 0L) {
                 throw new IllegalArgumentException("delayMs must not be negative");
@@ -31,12 +31,22 @@ public final class StubModelProvider implements ModelProvider {
             if (inputTokens < 1 || outputTokens < 1) {
                 throw new IllegalArgumentException("token counts must be at least 1");
             }
-            toolCommand = toolCommand == null ? "" : toolCommand.trim();
+            toolName = toolName == null ? "" : toolName.trim();
+            toolArguments = toolArguments == null || toolArguments.isBlank() ? "{}" : toolArguments.trim();
         }
 
         /** A stub that never calls a tool. */
         public Settings(long delayMs, int inputTokens, int outputTokens) {
-            this(delayMs, inputTokens, outputTokens, "");
+            this(delayMs, inputTokens, outputTokens, "", "{}");
+        }
+
+        /** A stub that calls one run_command. */
+        public Settings(long delayMs, int inputTokens, int outputTokens, String toolCommand) {
+            this(delayMs, inputTokens, outputTokens,
+                    toolCommand == null || toolCommand.isBlank() ? "" : "run_command",
+                    toolCommand == null || toolCommand.isBlank() ? "{}" : "{\"command\":"
+                            + new com.fasterxml.jackson.databind.ObjectMapper()
+                                    .createObjectNode().put("command", toolCommand).toString() + "}");
         }
 
         static Settings fromConfig() {
@@ -44,7 +54,8 @@ public final class StubModelProvider implements ModelProvider {
                     Config.getStubModelDelayMs(),
                     Config.getStubModelInputTokens(),
                     Config.getStubModelOutputTokens(),
-                    Config.getStubModelToolCommand()
+                    Config.getStubModelToolName(),
+                    Config.getStubModelToolArguments()
             );
         }
     }
@@ -88,15 +99,13 @@ public final class StubModelProvider implements ModelProvider {
         root.put("status", "completed");
         // The first step of a run carries no previous response id, so that is where the tool call
         // goes: one call, then the answer, which is the shortest run that still has a tool in it.
-        if (!settings.toolCommand().isEmpty() && previousResponseId == null) {
+        if (!settings.toolName().isEmpty() && previousResponseId == null) {
             ObjectNode call = root.putArray("output").addObject();
             call.put("type", "function_call");
             call.put("id", "fc_stub_" + id);
             call.put("call_id", "call_stub_" + id);
-            call.put("name", "run_command");
-            ObjectNode arguments = mapper.createObjectNode();
-            arguments.put("command", settings.toolCommand());
-            call.put("arguments", arguments.toString());
+            call.put("name", settings.toolName());
+            call.put("arguments", settings.toolArguments());
         } else {
             ObjectNode message = root.putArray("output").addObject();
             message.put("type", "message");

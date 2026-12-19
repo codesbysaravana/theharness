@@ -24,6 +24,10 @@ sandbox:
   image: ""
   # The service account sandbox pods run as. They never get a token either way.
   serviceAccount: harness
+  # Pin a sandbox pod to the harness pod's node. True is required for a ReadWriteOnce claim, which is
+  # only mountable from one node; false lets the scheduler put the sandbox anywhere, which is what a
+  # ReadWriteMany claim (EFS) is for.
+  pinToNode: true
   # SANDBOX_NETWORK=bridge: sandboxes may reach the internet. False keeps the default-deny policy.
   networkEnabled: false
 
@@ -53,6 +57,9 @@ harness:
   replicas: 1
   # Recreate for a ReadWriteOnce claim (see templates/harness.yaml); RollingUpdate for ReadWriteMany.
   strategy: Recreate
+  # One harness pod per node. Only meaningful with a ReadWriteMany claim, where a pod on any node can
+  # serve any run.
+  spreadAcrossNodes: false
   storage:
     size: 30Gi
     storageClass: gp3

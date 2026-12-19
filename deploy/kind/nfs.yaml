@@ -1,0 +1,58 @@
+# A ReadWriteMany claim for a kind cluster, so a workspace can be mounted by a harness pod on one
+# node and a sandbox pod on another. EFS plays this part on EKS; here an NFS server pod on the
+# control-plane node and the nfs-subdir-external-provisioner do, with the same access mode and the
+# same result: one directory, visible from every node.
+#
+#   kubectl apply -f deploy/kind/nfs.yaml
+#   helm repo add nfs-subdir-external-provisioner https://kubernetes-sigs.github.io/nfs-subdir-external-provisioner/
+#   helm install nfs nfs-subdir-external-provisioner/nfs-subdir-external-provisioner \
+#     --set nfs.server=$(kubectl get svc nfs-server -o jsonpath='{.spec.clusterIP}') --set nfs.path=/
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nfs-server
+  labels:
+    app: nfs-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nfs-server
+  template:
+    metadata:
+      labels:
+        app: nfs-server
+    spec:
+      # The export lives on the control-plane node's disk, and a pod can only hostPath what its own
+      # node has.
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          effect: NoSchedule
+      containers:
+        - name: nfs-server
+          image: itsthenetwork/nfs-server-alpine:12
+          env:
+            - {name: SHARED_DIRECTORY, value: /exports}
+          securityContext:
+            privileged: true
+          ports:
+            - {name: nfs, containerPort: 2049}
+          volumeMounts:
+            - {name: exports, mountPath: /exports}
+      volumes:
+        - name: exports
+          hostPath:
+            path: /srv/nfs
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nfs-server
+spec:
+  selector:
+    app: nfs-server
+  ports:
+    - {name: nfs, port: 2049, targetPort: nfs}

@@ -1,0 +1,57 @@
+# The multi-node shape on EKS: two nodes, two harness replicas, one per node, and a ReadWriteMany
+# claim on EFS, so a sandbox pod can run on either node and both replicas see the same workspace.
+#
+#   deploy/eks/up.sh cluster && deploy/eks/up.sh nodes && deploy/eks/up.sh addons
+#   deploy/eks/up.sh kubeconfig && deploy/eks/up.sh efs
+#   helm upgrade --install theharness deploy/helm/theharness -n theharness \
+#     -f deploy/eks/values-efs.yaml --set image.tag=<sha>
+image:
+  registry: 021461613547.dkr.ecr.ap-south-1.amazonaws.com
+  tag: latest
+  pullPolicy: Always
+
+envSecret: theharness-env
+
+otel:
+  enabled: false
+
+sandbox:
+  backend: kubernetes
+  # Defaults to <registry>/theharness/sandbox:<tag>.
+  image: ""
+  networkEnabled: false
+  # EFS is mounted on every node, so the sandbox does not have to sit where the harness pod is. This
+  # is the whole reason for the ReadWriteMany claim.
+  pinToNode: false
+
+console:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 30080
+
+harness:
+  replicas: 2
+  # ReadWriteMany: a rolling update can start the new pod while the old one still has the claim.
+  strategy: RollingUpdate
+  # One harness pod per node, so the two replicas are on two nodes and a run can be served by either.
+  spreadAcrossNodes: true
+  storage:
+    size: 20Gi
+    storageClass: efs-rwx
+    accessMode: ReadWriteMany
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+  env:
+    # Two t3.large nodes, 1 GiB per sandbox: four sandboxes plus two JVMs plus system pods is what
+    # actually fits.
+    MAX_SANDBOX_CONTAINERS: "3"
+
+auth:
+  replicas: 1
+
+serviceMonitor:
+  enabled: false
+dashboard:
+  enabled: false

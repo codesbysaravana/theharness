@@ -28,9 +28,16 @@ spec:
   replicas: {{ .Values.harness.replicas }}
   # Two pods on a ReadWriteOnce claim have to live on the node that holds it, and an upgrade that
   # rolls one at a time can land the new pod on another node and hang on the attach. Recreate is the
-  # honest strategy there; a ReadWriteMany claim can roll.
+  # honest strategy there; a ReadWriteMany claim (EFS) can roll and can spread.
   strategy:
     type: {{ .Values.harness.strategy }}
+    {{- if and (eq .Values.harness.strategy "RollingUpdate") .Values.harness.spreadAcrossNodes }}
+    # One pod per node and one pod per node is all there is: a surge pod has nowhere to go, and the
+    # rollout sits at Pending forever. Take the old pod down first instead.
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: harness
@@ -42,6 +49,17 @@ spec:
     spec:
       {{- if eq .Values.sandbox.backend "kubernetes" }}
       serviceAccountName: {{ .Values.sandbox.serviceAccount }}
+      {{- end }}
+      {{- if .Values.harness.spreadAcrossNodes }}
+      # One harness pod per node, which is the point of a ReadWriteMany claim: a run can be served by
+      # either replica and its sandbox can land on any node, because every node sees the same files.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: harness
+              topologyKey: kubernetes.io/hostname
       {{- end }}
       {{- if eq .Values.sandbox.backend "docker" }}
       initContainers:
@@ -96,8 +114,11 @@ spec:
             - {name: SANDBOX_PVC_MOUNT, value: /data}
             - {name: SANDBOX_IMAGE, value: "{{ include "theharness.sandboxImage" . }}"}
             - {name: SANDBOX_NETWORK, value: "{{ ternary "bridge" "none" .Values.sandbox.networkEnabled }}"}
+            {{- if .Values.sandbox.pinToNode }}
+            # ReadWriteOnce: the sandbox has to land on the node that already has the volume.
             - name: SANDBOX_NODE_NAME
               valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            {{- end }}
             {{- end }}
             # What the lease store and the event bridge use to tell two replicas apart.
             - name: INSTANCE_ID
