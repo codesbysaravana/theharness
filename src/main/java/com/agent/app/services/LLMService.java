@@ -8,7 +8,10 @@ import com.agent.app.conversations.ConversationService;
 import com.agent.app.conversations.ConversationStore;
 import com.agent.app.conversations.InMemoryConversationStore;
 import com.agent.app.conversations.Turn;
+import com.agent.app.runs.FencedRunException;
 import com.agent.app.runs.InMemoryRunStore;
+import com.agent.app.runs.LeaseConflictException;
+import com.agent.app.runs.PostgresRunStore;
 import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCall;
@@ -20,6 +23,7 @@ import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
 import com.agent.app.tools.ToolRegistry;
 import com.agent.app.workspace.WorkspaceManager;
+import com.agent.app.workspace.WorkspaceSnapshotStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -83,8 +87,14 @@ public class LLMService {
             """;
     private static final Executor VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private static final class ActiveRun {
+        final long fencingToken;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean fenced = new AtomicBoolean(false);
         final AtomicReference<Runnable> cancelHook = new AtomicReference<>();
+
+        ActiveRun(long fencingToken) {
+            this.fencingToken = fencingToken;
+        }
 
         void cancel() {
             cancelled.set(true);
@@ -96,6 +106,11 @@ public class LLMService {
                 }
             }
         }
+
+        void fenceOut() {
+            fenced.set(true);
+            cancel();
+        }
     }
 
     private final ObjectMapper mapper;
@@ -104,6 +119,7 @@ public class LLMService {
     private final RunStore runStore;
     private final RunEventBus eventBus;
     private final WorkspaceManager workspaceManager;
+    private final WorkspaceSnapshotStore workspaceSnapshots;
     private final ConversationService conversations;
     private final ConversationCompactor compactor;
     private final SandboxExecutor sandboxExecutor;
@@ -152,6 +168,7 @@ public class LLMService {
                 Config.getMaxToolSteps(),
                 Config.getRunWallClock(),
                 Clock.systemUTC(),
+                null,
                 provider
         );
     }
@@ -206,6 +223,123 @@ public class LLMService {
                 Config.getMaxToolSteps(),
                 Config.getRunWallClock(),
                 Clock.systemUTC(),
+                null,
+                provider
+        );
+    }
+
+    public LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
+            AdmissionBackend admissionBackend,
+            ModelProvider provider
+    ) {
+        this(
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                null,
+                sandboxExecutor,
+                conversationStore,
+                Config.getMaxConcurrentRuns(),
+                Config.getMaxToolSteps(),
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
+                admissionBackend,
+                provider
+        );
+    }
+
+    public LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            WorkspaceSnapshotStore workspaceSnapshots,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
+            AdmissionBackend admissionBackend,
+            ModelProvider provider
+    ) {
+        this(
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                workspaceSnapshots,
+                sandboxExecutor,
+                conversationStore,
+                Config.getMaxConcurrentRuns(),
+                Config.getMaxToolSteps(),
+                Config.getRunWallClock(),
+                Clock.systemUTC(),
+                admissionBackend,
+                provider
+        );
+    }
+
+    LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
+            int maxConcurrentRuns,
+            int maxToolSteps,
+            Duration runWallClock,
+            Clock clock,
+            ModelProvider provider
+    ) {
+        this(
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                null,
+                sandboxExecutor,
+                conversationStore,
+                maxConcurrentRuns,
+                maxToolSteps,
+                runWallClock,
+                clock,
+                null,
+                provider
+        );
+    }
+
+    LLMService(
+            ToolRegistry toolRegistry,
+            RunStore runStore,
+            RunEventBus eventBus,
+            WorkspaceManager workspaceManager,
+            SandboxExecutor sandboxExecutor,
+            ConversationStore conversationStore,
+            int maxConcurrentRuns,
+            int maxToolSteps,
+            Duration runWallClock,
+            Clock clock,
+            AdmissionBackend admissionBackend,
+            ModelProvider provider
+    ) {
+        this(
+                toolRegistry,
+                runStore,
+                eventBus,
+                workspaceManager,
+                null,
+                sandboxExecutor,
+                conversationStore,
+                maxConcurrentRuns,
+                maxToolSteps,
+                runWallClock,
+                clock,
+                admissionBackend,
                 provider
         );
     }
@@ -219,12 +353,14 @@ public class LLMService {
             RunStore runStore,
             RunEventBus eventBus,
             WorkspaceManager workspaceManager,
+            WorkspaceSnapshotStore workspaceSnapshots,
             SandboxExecutor sandboxExecutor,
             ConversationStore conversationStore,
             int maxConcurrentRuns,
             int maxToolSteps,
             Duration runWallClock,
             Clock clock,
+            AdmissionBackend admissionBackend,
             ModelProvider provider
     ) {
         if (maxConcurrentRuns < 1) {
@@ -245,6 +381,7 @@ public class LLMService {
         this.runStore = runStore;
         this.eventBus = eventBus;
         this.workspaceManager = workspaceManager != null ? workspaceManager : new WorkspaceManager();
+        this.workspaceSnapshots = workspaceSnapshots;
         this.sandboxExecutor = sandboxExecutor != null ? sandboxExecutor : noopSandboxExecutor();
         this.maxToolSteps = maxToolSteps;
         this.runWallClock = runWallClock;
@@ -254,7 +391,14 @@ public class LLMService {
                 this.clock
         );
         this.compactor = new ConversationCompactor(Config.getConversationHistoryTokenBudget());
-        this.admission = new RunAdmission(maxConcurrentRuns, VIRTUAL_EXECUTOR);
+        this.admission = new RunAdmission(
+                maxConcurrentRuns,
+                Config.getMaxRunsPerUser(),
+                VIRTUAL_EXECUTOR,
+                admissionBackend,
+                Config.getAdmissionSlotTtl(),
+                this.clock
+        );
         this.trace = new TraceRecorder(runStore, eventBus, this.clock);
     }
 
@@ -468,14 +612,13 @@ public class LLMService {
         }
         ActiveRun active = activeRuns.get(runId);
         if (active != null) {
-            // Stop the work first, then write the cancellation down before answering. The run thread
-            // writes its own ending when it notices the flag, but it can be inside a tool or a model
-            // call for as long as that takes, and an answer that says cancelled while the disk still
-            // says running is a lie about the one thing the caller asked about.
+            // Stop the work first, then persist cancellation using the active worker's fencing token
+            // so the HTTP thread never passes epoch=0 to Postgres.
+            runStore.requestCancel(runId, clock.millis());
             active.cancel();
-            return recordCancellation(existing);
+            return recordCancellation(existing, active.fencingToken);
         }
-        try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+        try (RunStore.RunLock lock = runStore.acquireLock(runId)) {
             RunRecord reloaded = getRun(runId, userId);
             if (isFinished(reloaded)) {
                 return reloaded;
@@ -483,7 +626,13 @@ public class LLMService {
             // No thread is running this one, so nothing else will report it as finished.
             HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_CANCELLED, java.time.Duration.ofMillis(
                     Math.max(0L, clock.millis() - (reloaded.startedAt > 0L ? reloaded.startedAt : reloaded.admittedAt))));
-            return recordCancellation(reloaded);
+            return recordCancellation(reloaded, lock.fencingToken());
+        } catch (LeaseConflictException remoteHeld) {
+            // Another live instance holds the lease: record durable cancel request and notify it
+            // via the event bus so the lease owner aborts and writes CANCELLED with its valid token.
+            runStore.requestCancel(runId, clock.millis());
+            eventBus.publishCancel(runId);
+            return existing;
         }
     }
 
@@ -506,13 +655,14 @@ public class LLMService {
         HarnessMetrics.runFinished(outcome, java.time.Duration.ofMillis(Math.max(0L, record.endedAt - startedAt)));
     }
 
-    private RunRecord recordCancellation(RunRecord record) {
+    private RunRecord recordCancellation(RunRecord record, long fencingToken) {
         record.status = RunStatus.CANCELLED;
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
         releaseSandbox(record);
-        trace.emit(record, trace.error(record.step + 1, "run cancelled", record.error));
-        trace.save(record);
+        checkpointWorkspace(record, fencingToken);
+        trace.emit(record, trace.error(record.step + 1, "run cancelled", record.error), fencingToken);
+        trace.save(record, fencingToken);
         recordTurnOutcome(record);
         return record;
     }
@@ -579,7 +729,7 @@ public class LLMService {
         HarnessMetrics.runStarted();
         HarnessMetrics.admissionWait(java.time.Duration.ofMillis(Math.max(0L, queuedMs)));
 
-        try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+        try (RunStore.RunLock lock = runStore.acquireLock(runId)) {
             ConversationRecord conversation = (conversationId == null || conversationId.isBlank())
                     ? conversations.create(userId, prompt)
                     : conversations.require(conversationId, userId);
@@ -592,8 +742,11 @@ public class LLMService {
             record.userId = userId;
             record.conversationId = conversation.conversationId;
             record.turnId = turn.turnId();
-            trace.save(record);
-            return continueRun(record, false);
+            trace.save(record, lock.fencingToken());
+            if (conversationId != null && !conversationId.isBlank()) {
+                hydrateWorkspace(record);
+            }
+            return continueRun(record, false, lock);
         }
     }
 
@@ -622,7 +775,7 @@ public class LLMService {
 
         HarnessMetrics.admissionWait(java.time.Duration.ofMillis(Math.max(0L, queuedMs)));
 
-        try (RunStore.RunLock ignored = runStore.acquireLock(runId)) {
+        try (RunStore.RunLock lock = runStore.acquireLock(runId)) {
             RunRecord record = runStore.load(runId)
                     .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
 
@@ -634,11 +787,15 @@ public class LLMService {
                 return new RunResult(record.runId, record.finalResponse);
             }
 
-            return continueRun(record, retryRunning);
+            if (runStore instanceof PostgresRunStore pgStore) {
+                pgStore.clearCancelRequest(runId, lock.fencingToken());
+            }
+            hydrateWorkspace(record);
+            return continueRun(record, retryRunning, lock);
         }
     }
 
-    private RunResult continueRun(RunRecord record, boolean retryRunning) throws Exception {
+    private RunResult continueRun(RunRecord record, boolean retryRunning, RunStore.RunLock lock) throws Exception {
         if (record.events == null) {
             record.events = new ArrayList<>();
         }
@@ -647,16 +804,24 @@ public class LLMService {
         if (record.startedAt == 0L) {
             record.startedAt = clock.millis();
         }
-        ActiveRun active = new ActiveRun();
+        long fencingToken = lock != null ? lock.fencingToken() : 0L;
+        ActiveRun active = new ActiveRun(fencingToken);
         activeRuns.put(record.runId, active);
+        if (lock != null) {
+            lock.onLeaseLost(active::fenceOut);
+        }
+        AutoCloseable cancelSub = eventBus.subscribeCancel(record.runId, active::cancel);
         long deadlineMs = clock.millis() + runWallClock.toMillis();
         java.util.function.BiConsumer<String, String> deltaSink = streamModelOutput
                 ? (kind, text) -> eventBus.publishDelta(record.runId, kind, text)
                 : null;
         try {
             while (record.step < maxToolSteps) {
-                if (active.cancelled.get()) {
-                    return failCancelled(record);
+                if (active.fenced.get()) {
+                    throw new FencedRunException("Run lease lost before step: " + record.runId);
+                }
+                if (active.cancelled.get() || runStore.isCancelRequested(record.runId)) {
+                    return failCancelled(record, fencingToken);
                 }
                 checkWallClock(deadlineMs);
 
@@ -665,13 +830,16 @@ public class LLMService {
                     pendingOutputs = executeAndCheckpointToolCalls(record, retryRunning, active, deadlineMs);
                 }
 
-                if (active.cancelled.get()) {
-                    return failCancelled(record);
+                if (active.fenced.get()) {
+                    throw new FencedRunException("Run lease lost during tools: " + record.runId);
+                }
+                if (active.cancelled.get() || runStore.isCancelRequested(record.runId)) {
+                    return failCancelled(record, fencingToken);
                 }
                 checkWallClock(deadlineMs);
 
                 int stepNumber = record.step + 1;
-                trace.emit(record, trace.step(stepNumber));
+                trace.emit(record, trace.step(stepNumber), fencingToken);
 
                 String reqMeta = provider.modelName();
                 JsonNode seedInput = null;
@@ -700,8 +868,11 @@ public class LLMService {
                 trace.clearPartial(record.runId);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
-                if (active.cancelled.get()) {
-                    return failCancelled(record);
+                if (active.fenced.get()) {
+                    throw new FencedRunException("Run lease lost during model call: " + record.runId);
+                }
+                if (active.cancelled.get() || runStore.isCancelRequested(record.runId)) {
+                    return failCancelled(record, fencingToken);
                 }
 
                 Integer tokensIn = reply.inputTokens();
@@ -712,19 +883,20 @@ public class LLMService {
                 if (tokensOut != null) {
                     record.totalTokens += tokensOut;
                 }
-                trace.emit(record, trace.request(stepNumber, reqMeta, reqLatencyMs, tokensIn, tokensOut));
+                trace.emit(record, trace.request(stepNumber, reqMeta, reqLatencyMs, tokensIn, tokensOut), fencingToken);
 
                 List<ToolCall> nextCalls = reply.toolCalls();
 
                 if (nextCalls.isEmpty()) {
                     record.finalResponse = outputTextOrFail(reply.outputText());
                     record.currentToolCalls = new ArrayList<>();
-                    trace.emit(record, trace.message(stepNumber));
+                    trace.emit(record, trace.message(stepNumber), fencingToken);
                     record.status = RunStatus.COMPLETED;
                     record.endedAt = clock.millis();
                     recordFinish(HarnessMetrics.OUTCOME_COMPLETED, record);
                     releaseSandbox(record);
-                    trace.save(record);
+                    checkpointWorkspace(record, fencingToken);
+                    trace.save(record, fencingToken);
                     recordTurnOutcome(record);
                     return new RunResult(record.runId, record.finalResponse);
                 }
@@ -732,30 +904,42 @@ public class LLMService {
                 record.lastResponseId = reply.responseId();
                 record.currentToolCalls = nextCalls;
                 for (ToolCall tc : nextCalls) {
-                    trace.emit(record, trace.tool(tc, null));
+                    trace.emit(record, trace.tool(tc, null), fencingToken);
                 }
                 record.step++;
                 record.status = RunStatus.RUNNING;
-                trace.save(record);
+                trace.save(record, fencingToken);
             }
 
             throw new RuntimeException("Exceeded max tool call steps (" + maxToolSteps + ")");
+        } catch (FencedRunException fencedEx) {
+            releaseSandbox(record);
+            throw fencedEx;
         } catch (CancellationException cancelledEx) {
             throw cancelledEx;
         } catch (Exception e) {
+            if (active.fenced.get()) {
+                releaseSandbox(record);
+                throw new FencedRunException("Run lease lost (fenced) for run: " + record.runId);
+            }
             if (active.cancelled.get()) {
-                return failCancelled(record);
+                return failCancelled(record, fencingToken);
             }
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
             record.endedAt = clock.millis();
             recordFinish(HarnessMetrics.OUTCOME_FAILED, record);
             releaseSandbox(record);
-            trace.emit(record, trace.error(record.step + 1, "run failed", e.getMessage()));
-            trace.save(record);
+            checkpointWorkspaceQuietly(record, fencingToken);
+            trace.emit(record, trace.error(record.step + 1, "run failed", e.getMessage()), fencingToken);
+            trace.save(record, fencingToken);
             recordTurnOutcome(record);
             throw e;
         } finally {
+            try {
+                cancelSub.close();
+            } catch (Exception ignored) {
+            }
             trace.clearPartial(record.runId);
             activeRuns.remove(record.runId, active);
         }
@@ -767,14 +951,15 @@ public class LLMService {
         }
     }
 
-    private RunResult failCancelled(RunRecord record) {
+    private RunResult failCancelled(RunRecord record, long fencingToken) {
         releaseSandbox(record);
-        trace.emit(record, trace.error(record.step + 1, "run cancelled", "Run cancelled by user"));
+        checkpointWorkspaceQuietly(record, fencingToken);
+        trace.emit(record, trace.error(record.step + 1, "run cancelled", "Run cancelled by user"), fencingToken);
         record.status = RunStatus.CANCELLED;
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
         recordFinish(HarnessMetrics.OUTCOME_CANCELLED, record);
-        trace.save(record);
+        trace.save(record, fencingToken);
         recordTurnOutcome(record);
         throw new CancellationException("Run cancelled by user");
     }
@@ -813,6 +998,7 @@ public class LLMService {
             long deadlineMs
     ) {
         ArrayNode outputs = mapper.createArrayNode();
+        boolean executedAny = false;
         for (int i = 0; i < record.currentToolCalls.size(); i++) {
             if (active.cancelled.get()) {
                 return outputs;
@@ -836,8 +1022,8 @@ public class LLMService {
                         call.output()
                 );
                 record.currentToolCalls.set(i, running);
-                trace.save(record);
-                trace.emit(record, trace.tool(running, null));
+                trace.save(record, active.fencingToken);
+                trace.emit(record, trace.tool(running, null), active.fencingToken);
 
                 long toolStart = clock.millis();
                 if (record.firstToolCallAt == 0L) {
@@ -859,9 +1045,14 @@ public class LLMService {
                         result
                 );
                 record.currentToolCalls.set(i, finished);
-                trace.emit(record, trace.tool(finished, toolLatencyMs));
-                trace.save(record);
+                trace.emit(record, trace.tool(finished, toolLatencyMs), active.fencingToken);
+                trace.save(record, active.fencingToken);
+                executedAny = true;
+                if (active.fenced.get()) {
+                    throw new FencedRunException("Run lease lost after tool execution: " + record.runId);
+                }
                 if (active.cancelled.get()) {
+                    checkpointWorkspaceQuietly(record, active.fencingToken);
                     return outputs;
                 }
             }
@@ -872,6 +1063,9 @@ public class LLMService {
             outputItem.put("output", failed ? FAILED_TOOL_OUTPUT_PREFIX + result : result);
             outputs.add(outputItem);
         }
+        if (executedAny && !active.fenced.get()) {
+            checkpointWorkspace(record, active.fencingToken);
+        }
         return outputs;
     }
 
@@ -880,7 +1074,7 @@ public class LLMService {
         if (tool == null) {
             return new ToolOutcome("Unknown tool: " + name, true);
         }
-        TraceRecorder.StdoutBatcher stdoutBatcher = trace.stdoutBatcher(record, callId);
+        TraceRecorder.StdoutBatcher stdoutBatcher = trace.stdoutBatcher(record, callId, active.fencingToken);
         try {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()
@@ -903,11 +1097,18 @@ public class LLMService {
             );
             String output = tool.handler().apply(context, args);
             return new ToolOutcome(output == null ? "" : output, tool.isFailure(output));
+        } catch (FencedRunException fencedEx) {
+            throw fencedEx;
         } catch (Exception e) {
             return new ToolOutcome("Tool error: " + e.getMessage(), true);
         } finally {
             active.cancelHook.set(null);
-            stdoutBatcher.flush();
+            if (!active.fenced.get()) {
+                try {
+                    stdoutBatcher.flush();
+                } catch (FencedRunException ignored) {
+                }
+            }
         }
     }
 
@@ -1005,6 +1206,30 @@ public class LLMService {
      * Releases any cached ephemeral sandbox executor once the run reaches a terminal state.
      * The durable workspace directory on the host volume stays intact for future resume.
      */
+    private void hydrateWorkspace(RunRecord record) {
+        if (workspaceSnapshots == null) {
+            return;
+        }
+        workspaceSnapshots.hydrate(WorkspaceSnapshotStore.Scope.forRun(record), workspaceFor(record));
+    }
+
+    private void checkpointWorkspace(RunRecord record, long fencingToken) {
+        if (workspaceSnapshots == null) {
+            return;
+        }
+        workspaceSnapshots.checkpoint(WorkspaceSnapshotStore.Scope.forRun(record), workspaceFor(record), fencingToken);
+    }
+
+    private void checkpointWorkspaceQuietly(RunRecord record, long fencingToken) {
+        try {
+            checkpointWorkspace(record, fencingToken);
+        } catch (FencedRunException fenced) {
+            throw fenced;
+        } catch (RuntimeException e) {
+            System.err.println("Workspace checkpoint failed for run " + record.runId + ": " + e.getMessage());
+        }
+    }
+
     private void releaseSandbox(RunRecord record) {
         try {
             sandboxExecutor.release(record.runId);

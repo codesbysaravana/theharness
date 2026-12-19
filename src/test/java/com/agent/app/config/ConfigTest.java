@@ -96,4 +96,33 @@ class ConfigTest {
         assertEquals("agenthandler:run:", Config.parseChannelPrefix("   "));
         assertEquals("custom:run:", Config.parseChannelPrefix(" custom:run: "));
     }
+
+    @Test
+    void leaseStoreModeSelectsRedisWhenConfiguredInAutoMode() {
+        assertEquals("postgres", Config.parseLeaseStoreMode(null, null));
+        assertEquals("postgres", Config.parseLeaseStoreMode("auto", "  "));
+        assertEquals("redis", Config.parseLeaseStoreMode("auto", "rediss://localhost:6379"));
+        assertEquals("postgres", Config.parseLeaseStoreMode("postgres", "rediss://localhost:6379"));
+        assertEquals("redis", Config.parseLeaseStoreMode(" REDIS ", null));
+        assertThrows(IllegalStateException.class, () -> Config.parseLeaseStoreMode("etcd", null));
+    }
+
+    @Test
+    void admissionStoreModeSelectsRedisWhenConfiguredInAutoMode() {
+        assertEquals("local", Config.parseAdmissionStoreMode(null, null));
+        assertEquals("local", Config.parseAdmissionStoreMode("auto", " "));
+        assertEquals("redis", Config.parseAdmissionStoreMode("auto", "rediss://localhost:6379"));
+        assertEquals("local", Config.parseAdmissionStoreMode("local", "rediss://localhost:6379"));
+        assertEquals("redis", Config.parseAdmissionStoreMode(" REDIS ", null));
+        assertThrows(IllegalStateException.class, () -> Config.parseAdmissionStoreMode("kafka", null));
+    }
+
+    @Test
+    void conversationStoreModeFollowsRunStoreInAutoMode() {
+        assertEquals("file", Config.parseConversationStoreMode(null, "file"));
+        assertEquals("postgres", Config.parseConversationStoreMode("auto", "postgres"));
+        assertEquals("file", Config.parseConversationStoreMode("file", "postgres"));
+        assertEquals("postgres", Config.parseConversationStoreMode(" POSTGRES ", "file"));
+        assertThrows(IllegalStateException.class, () -> Config.parseConversationStoreMode("sqlite", "file"));
+    }
 }

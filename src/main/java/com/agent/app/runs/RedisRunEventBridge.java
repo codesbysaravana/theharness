@@ -156,6 +156,15 @@ public final class RedisRunEventBridge implements RunEventBus.Bridge {
         send(runId, env);
     }
 
+    @Override
+    public void publishCancel(String runId) {
+        Envelope env = new Envelope();
+        env.type = "cancel";
+        env.origin = instanceId;
+        env.runId = runId;
+        send(runId, env);
+    }
+
     private void send(String runId, Envelope env) {
         if (runId == null || runId.isBlank()) {
             return;
@@ -185,6 +194,7 @@ public final class RedisRunEventBridge implements RunEventBus.Bridge {
                 case "state" -> eventBus.deliverRemoteState(env.runId, env.cursor, env.summary);
                 case "delta" -> eventBus.deliverRemoteDelta(env.runId, env.kind, env.text);
                 case "clear_partial" -> eventBus.deliverRemoteClearPartial(env.runId);
+                case "cancel" -> eventBus.deliverRemoteCancel(env.runId);
                 default -> {
                 }
             }

@@ -47,6 +47,8 @@ public final class RunEventBus {
 
         void publishClearPartial(String runId);
 
+        default void publishCancel(String runId) {}
+
         @Override
         default void close() {}
     }
@@ -54,6 +56,7 @@ public final class RunEventBus {
     private final Map<String, CopyOnWriteArrayList<Subscription>> subscribers = new ConcurrentHashMap<>();
     private final Map<String, CopyOnWriteArrayList<UpdateSubscription>> updateSubscribers = new ConcurrentHashMap<>();
     private final Map<String, CopyOnWriteArrayList<DeltaSubscription>> deltaSubscribers = new ConcurrentHashMap<>();
+    private final Map<String, CopyOnWriteArrayList<CancelSubscription>> cancelSubscribers = new ConcurrentHashMap<>();
     /** What the current model call has produced so far, per run and kind, so a late watcher catches up. */
     private final Map<String, Map<String, StringBuilder>> partial = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> watchCounts = new ConcurrentHashMap<>();
@@ -178,6 +181,46 @@ public final class RunEventBus {
         incrementWatch(runId);
         updateSubscribers.computeIfAbsent(runId, id -> new CopyOnWriteArrayList<>()).add(subscription);
         return subscription;
+    }
+
+    public AutoCloseable subscribeCancel(String runId, Runnable listener) {
+        Objects.requireNonNull(runId, "runId must not be null");
+        Objects.requireNonNull(listener, "listener must not be null");
+        CancelSubscription subscription = new CancelSubscription(runId, listener);
+        incrementWatch(runId);
+        cancelSubscribers.computeIfAbsent(runId, id -> new CopyOnWriteArrayList<>()).add(subscription);
+        return subscription;
+    }
+
+    public void publishCancel(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        deliverRemoteCancel(runId);
+        Bridge activeBridge = bridge;
+        if (activeBridge != null) {
+            safeBridge(() -> activeBridge.publishCancel(runId), "publishCancel " + runId);
+        }
+    }
+
+    public void deliverRemoteCancel(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        List<CancelSubscription> forRun = cancelSubscribers.get(runId);
+        if (forRun == null || forRun.isEmpty()) {
+            return;
+        }
+        for (CancelSubscription subscription : forRun) {
+            if (!subscription.open) {
+                continue;
+            }
+            try {
+                subscription.listener.run();
+            } catch (RuntimeException e) {
+                System.err.println("Cancel subscriber failed for " + runId + ": " + e.getMessage());
+            }
+        }
     }
 
     public AutoCloseable subscribe(String runId, Consumer<RunRecord> listener) {
@@ -414,6 +457,31 @@ public final class RunEventBus {
             }
             open = false;
             subscribers.computeIfPresent(runId, (id, list) -> {
+                list.remove(this);
+                return list.isEmpty() ? null : list;
+            });
+            decrementWatch(runId);
+        }
+    }
+
+    private final class CancelSubscription implements AutoCloseable {
+
+        private final String runId;
+        private final Runnable listener;
+        private volatile boolean open = true;
+
+        private CancelSubscription(String runId, Runnable listener) {
+            this.runId = runId;
+            this.listener = listener;
+        }
+
+        @Override
+        public void close() {
+            if (!open) {
+                return;
+            }
+            open = false;
+            cancelSubscribers.computeIfPresent(runId, (id, list) -> {
                 list.remove(this);
                 return list.isEmpty() ? null : list;
             });

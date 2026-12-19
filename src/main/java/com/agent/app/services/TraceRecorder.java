@@ -117,18 +117,30 @@ final class TraceRecorder {
      * keeps one place in the timeline as it changes state.
      */
     void emit(RunRecord record, TraceEvent event) {
+        emit(record, event, 0L);
+    }
+
+    void emit(RunRecord record, TraceEvent event, long fencingToken) {
         if (record.events == null) {
             record.events = new ArrayList<>();
         }
         upsert(record.events, event);
-        long cursor = runStore.appendEventWithCursor(record.runId, event);
+        long cursor = fencingToken > 0L
+                ? runStore.appendEventWithCursor(record.runId, event, fencingToken)
+                : runStore.appendEventWithCursor(record.runId, event);
         eventBus.publishEvent(cursor, snapshotOf(record), event);
     }
 
     /** Writes the record down and hands the new snapshot to every watcher. */
     void save(RunRecord record) {
+        save(record, 0L);
+    }
+
+    void save(RunRecord record, long fencingToken) {
         record.lastHeartbeatAt = clock.millis();
-        long cursor = runStore.saveWithCursor(record);
+        long cursor = fencingToken > 0L
+                ? runStore.saveWithCursor(record, fencingToken)
+                : runStore.saveWithCursor(record);
         eventBus.publishState(cursor, snapshotOf(record));
     }
 
@@ -143,19 +155,25 @@ final class TraceRecorder {
     }
 
     StdoutBatcher stdoutBatcher(RunRecord record, String callId) {
-        return new StdoutBatcher(record, callId);
+        return new StdoutBatcher(record, callId, 0L);
+    }
+
+    StdoutBatcher stdoutBatcher(RunRecord record, String callId, long fencingToken) {
+        return new StdoutBatcher(record, callId, fencingToken);
     }
 
     final class StdoutBatcher {
         private final RunRecord record;
         private final String callId;
+        private final long fencingToken;
         private final StringBuilder pending = new StringBuilder();
         private long lastFlushMs = 0L;
         private int chunkSeq = 0;
 
-        StdoutBatcher(RunRecord record, String callId) {
+        StdoutBatcher(RunRecord record, String callId, long fencingToken) {
             this.record = record;
             this.callId = (callId != null && !callId.isBlank()) ? callId : "tool";
+            this.fencingToken = fencingToken;
         }
 
         void append(String chunk) {
@@ -188,7 +206,7 @@ final class TraceRecorder {
                     "stdout",
                     text,
                     null, null, null, null, null, null, null
-            ));
+            ), fencingToken);
         }
     }
 

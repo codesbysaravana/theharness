@@ -35,16 +35,55 @@ class PostgresRunStoreTest {
         DataSource contendedDs = stubDataSource(executedSql, false, 0, false);
         PostgresRunStore store = new PostgresRunStore(contendedDs, Duration.ofSeconds(30), "inst-1", Clock.systemUTC());
 
-        assertThrows(IllegalStateException.class, () -> store.acquireLock("run-busy"));
+        assertThrows(LeaseConflictException.class, () -> store.acquireLock("run-busy"));
         assertTrue(executedSql.get(0).contains("INSERT INTO run_leases"));
 
         executedSql.clear();
         DataSource freeDs = stubDataSource(executedSql, true, 1, true);
         PostgresRunStore ownerStore = new PostgresRunStore(freeDs, Duration.ofSeconds(30), "inst-1", Clock.systemUTC());
         try (RunStore.RunLock lock = ownerStore.acquireLock("run-ok")) {
-            assertTrue(lock != null);
+            assertEquals(1L, lock.fencingToken());
         }
         assertTrue(executedSql.stream().anyMatch(sql -> sql.contains("UPDATE run_leases") && sql.contains("owner_instance = NULL")));
+    }
+
+    @Test
+    void heartbeatTriggersLeaseLostAndBlocksSubsequentWritesWithFencedRunException() throws Exception {
+        List<String> executedSql = new ArrayList<>();
+        DataSource ds = stubDataSource(executedSql, true, 1, true);
+        java.util.concurrent.atomic.AtomicBoolean allowRenew = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicInteger releaseCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        RunLeaseStore leaseStore = new RunLeaseStore() {
+            @Override
+            public long acquire(String runId, String instanceId, Duration ttl, long minEpochFloor) {
+                return Math.max(1L, minEpochFloor + 1L);
+            }
+
+            @Override
+            public boolean renew(String runId, String instanceId, long token, Duration ttl) {
+                return allowRenew.get();
+            }
+
+            @Override
+            public void release(String runId, String instanceId, long token) {
+                releaseCalls.incrementAndGet();
+            }
+        };
+
+        PostgresRunStore store = new PostgresRunStore(
+                ds, leaseStore, Duration.ofMillis(120), Duration.ofMillis(20), "inst-1", Clock.systemUTC());
+        java.util.concurrent.CountDownLatch lost = new java.util.concurrent.CountDownLatch(1);
+        try (RunStore.RunLock lock = store.acquireLock("run-hb")) {
+            assertEquals(1L, lock.fencingToken());
+            lock.onLeaseLost(lost::countDown);
+            allowRenew.set(false);
+            assertTrue(lost.await(3, java.util.concurrent.TimeUnit.SECONDS));
+
+            RunRecord rec = new RunRecord("run-hb", "hi");
+            assertThrows(FencedRunException.class, () -> store.saveWithCursor(rec, lock.fencingToken()));
+        }
+        // Lease was lost, so close() must not blindly release a stolen lease
+        assertEquals(0, releaseCalls.get());
     }
 
     @Test
@@ -164,15 +203,19 @@ class PostgresRunStoreTest {
                 // 3. Lease expires -> B steals lock (epoch 2), A is fenced
                 nowB.addAndGet(20_000L);
                 try (RunStore.RunLock lockB = storeB.acquireLock(runId)) {
-                    assertThrows(IllegalStateException.class, () -> storeA.appendEvent(runId, new TraceEvent(
+                    assertThrows(FencedRunException.class, () -> storeA.appendEvent(runId, new TraceEvent(
                             1005L, "ev-step-2-stale", "step", 0, "stale",
                             null, null, null, null, null, null, null, null
                     )));
-                    assertThrows(IllegalStateException.class, () -> storeA.save(rec));
+                    assertThrows(FencedRunException.class, () -> storeA.saveWithCursor(rec, lockA.fencingToken()));
+
+                    storeB.requestCancel(runId, nowB.get());
+                    assertTrue(storeB.isCancelRequested(runId));
+                    storeB.clearCancelRequest(runId, lockB.fencingToken());
 
                     rec.status = RunStatus.COMPLETED;
                     rec.finalResponse = "done on B";
-                    storeB.save(rec);
+                    storeB.saveWithCursor(rec, lockB.fencingToken());
                 } finally {
                     try {
                         lockA.close();

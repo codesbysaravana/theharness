@@ -35,6 +35,12 @@ public final class HarnessMetrics {
     public static final String RUN_ADMISSION_WAIT = "harness.runs.admission.wait";
     /** Time from "this run needs a container" to "the container is ready", creation or wake-up included. */
     public static final String SANDBOX_STARTUP = "harness.sandbox.startup";
+    /** Acquisition attempts rejected because another live worker currently holds the run lease. */
+    public static final String RUN_LEASE_CONFLICTS = "harness.runs.lease.conflicts";
+    /** Writes or renewals rejected because a stale worker's fencing token was superseded. */
+    public static final String RUN_FENCED = "harness.runs.fenced";
+    /** Runs rejected by admission backpressure (user cap, queue full, queue timeout, slots full). */
+    public static final String RUN_REJECTED = "harness.runs.rejected";
     /** Every HTTP request, tagged by method, route template and status. */
     public static final String HTTP_REQUESTS = "http.server.requests";
 
@@ -82,6 +88,28 @@ public final class HarnessMetrics {
                 .publishPercentiles(0.5, 0.95, 0.99)
                 .register(Metrics.globalRegistry)
                 .record(took != null && !took.isNegative() ? took : Duration.ZERO);
+    }
+
+    public static void runLeaseConflict() {
+        Counter.builder(RUN_LEASE_CONFLICTS)
+                .description("Run lease acquisition attempts rejected due to an active lease")
+                .register(Metrics.globalRegistry)
+                .increment();
+    }
+
+    public static void runFenced() {
+        Counter.builder(RUN_FENCED)
+                .description("Stale run writes or renewals rejected by monotonic fencing token")
+                .register(Metrics.globalRegistry)
+                .increment();
+    }
+
+    public static void runRejected(String reason) {
+        Counter.builder(RUN_REJECTED)
+                .description("Run admission rejections due to capacity/queue backpressure")
+                .tag("reason", reason != null ? reason : "unknown")
+                .register(Metrics.globalRegistry)
+                .increment();
     }
 
     /**

@@ -49,6 +49,8 @@ import java.util.Queue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -1585,5 +1587,132 @@ class LLMServiceTest {
                 return stored == null ? Optional.empty() : Optional.of(stored.copy());
             }
         };
+    }
+
+    @Test
+    void pausedWorkerIsFencedAndDoesNotOverwriteActiveOwnersCompletedState() throws Exception {
+        Map<String, RunRecord> backing = new ConcurrentHashMap<>();
+        AtomicLong activeEpoch = new AtomicLong(0L);
+        List<Runnable> leaseLostHooks = new CopyOnWriteArrayList<>();
+
+        RunStore fencedStore = new RunStore() {
+            @Override
+            public RunLock acquireLock(String runId) {
+                long token = activeEpoch.incrementAndGet();
+                return new RunLock() {
+                    @Override public long fencingToken() { return token; }
+                    @Override public void onLeaseLost(Runnable listener) { leaseLostHooks.add(listener); }
+                    @Override public void close() {}
+                };
+            }
+
+            @Override
+            public void save(RunRecord record) {
+                backing.put(record.runId, record.copy());
+            }
+
+            @Override
+            public long saveWithCursor(RunRecord record, long fencingToken) {
+                if (fencingToken < activeEpoch.get()) {
+                    throw new com.agent.app.runs.FencedRunException("fenced token " + fencingToken);
+                }
+                save(record);
+                return 1L;
+            }
+
+            @Override
+            public long appendEventWithCursor(String runId, RunRecord.TraceEvent event, long fencingToken) {
+                if (fencingToken < activeEpoch.get()) {
+                    throw new com.agent.app.runs.FencedRunException("fenced token " + fencingToken);
+                }
+                return 1L;
+            }
+
+            @Override
+            public Optional<RunRecord> load(String runId) {
+                RunRecord stored = backing.get(runId);
+                return stored == null ? Optional.empty() : Optional.of(stored.copy());
+            }
+        };
+
+        CountDownLatch workerAPausedInModel = new CountDownLatch(1);
+        CountDownLatch resumeWorkerA = new CountDownLatch(1);
+        LLMService service = new LLMService(
+                new ToolRegistry(),
+                fencedStore,
+                new CannedModelProvider(body -> {
+                    workerAPausedInModel.countDown();
+                    try {
+                        assertTrue(resumeWorkerA.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return mapper.readTree("""
+                            { "id": "resp_stale", "output": [
+                              { "type": "message", "content": [ { "type": "output_text", "text": "stale from A" } ] } ] }
+                            """);
+                })
+        );
+
+        CompletableFuture<RunResult> workerA = service.startAsync("run-fenced-1", "hi", "user-1");
+        assertTrue(workerAPausedInModel.await(5, TimeUnit.SECONDS));
+
+        // While worker A is paused, worker B takes over (epoch 2) and completes the run
+        assertEquals(2L, fencedStore.acquireLock("run-fenced-1").fencingToken());
+        RunRecord bFinished = new RunRecord("run-fenced-1", "hi");
+        bFinished.userId = "user-1";
+        bFinished.status = RunStatus.COMPLETED;
+        bFinished.finalResponse = "done by B";
+        fencedStore.saveWithCursor(bFinished, 2L);
+        leaseLostHooks.forEach(Runnable::run);
+
+        // Worker A unpauses: must abort with FencedRunException and leave B's COMPLETED state untouched
+        resumeWorkerA.countDown();
+        CompletionException thrown = assertThrows(CompletionException.class, workerA::join);
+        assertTrue(thrown.getCause() instanceof com.agent.app.runs.FencedRunException,
+                "expected FencedRunException, got " + thrown.getCause());
+        RunRecord persisted = fencedStore.load("run-fenced-1").orElseThrow();
+        assertEquals(RunStatus.COMPLETED, persisted.status);
+        assertEquals("done by B", persisted.finalResponse);
+    }
+
+    @Test
+    void cancelRunDelegatesViaRequestCancelAndBusWhenLeaseHeldRemotely() {
+        Map<String, RunRecord> backing = new ConcurrentHashMap<>();
+        RunRecord running = new RunRecord("run-remote", "hi");
+        running.userId = "user-1";
+        running.status = RunStatus.RUNNING;
+        backing.put("run-remote", running);
+        AtomicBoolean cancelRecorded = new AtomicBoolean(false);
+        RunEventBus bus = new RunEventBus();
+        AtomicBoolean busNotified = new AtomicBoolean(false);
+        AutoCloseable sub = bus.subscribeCancel("run-remote", () -> busNotified.set(true));
+
+        RunStore remoteHeldStore = new RunStore() {
+            @Override public void save(RunRecord record) {}
+            @Override public Optional<RunRecord> load(String runId) { return Optional.ofNullable(backing.get(runId)); }
+            @Override public RunLock acquireLock(String runId) {
+                throw new com.agent.app.runs.LeaseConflictException("held by remote");
+            }
+            @Override public void requestCancel(String runId, long nowMillis) { cancelRecorded.set(true); }
+        };
+
+        LLMService service = new LLMService(
+                new ToolRegistry(),
+                remoteHeldStore,
+                bus,
+                new WorkspaceManager(),
+                LLMService.noopSandboxExecutor(),
+                new InMemoryConversationStore(),
+                new CannedModelProvider(body -> {
+                    throw new IllegalStateException("no model call expected");
+                })
+        );
+
+        RunRecord ack = service.cancelRun("run-remote", "user-1");
+        assertEquals("run-remote", ack.runId);
+        assertTrue(cancelRecorded.get());
+        assertTrue(busNotified.get());
+        try { sub.close(); } catch (Exception ignored) {}
     }
 }

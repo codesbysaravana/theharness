@@ -1,7 +1,9 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
@@ -71,14 +73,28 @@ public final class RunAdmission {
     /** Runs allowed to wait for a slot, and how long. Set from Config; a test can change them. */
     private volatile int maxQueuedRuns;
     private volatile Duration queueWait;
+    private final Duration slotTtl;
     private final AtomicInteger queuedRuns = new AtomicInteger();
     private final Executor executor;
+    private final AdmissionBackend backend;
+    private final Clock clock;
 
     public RunAdmission(int maxConcurrentRuns, Executor executor) {
-        this(maxConcurrentRuns, Config.getMaxRunsPerUser(), executor);
+        this(maxConcurrentRuns, Config.getMaxRunsPerUser(), executor, null, Config.getAdmissionSlotTtl(), Clock.systemUTC());
     }
 
     public RunAdmission(int maxConcurrentRuns, int maxRunsPerUser, Executor executor) {
+        this(maxConcurrentRuns, maxRunsPerUser, executor, null, Config.getAdmissionSlotTtl(), Clock.systemUTC());
+    }
+
+    public RunAdmission(
+            int maxConcurrentRuns,
+            int maxRunsPerUser,
+            Executor executor,
+            AdmissionBackend backend,
+            Duration slotTtl,
+            Clock clock
+    ) {
         if (maxConcurrentRuns < 1) {
             throw new IllegalArgumentException("maxConcurrentRuns must be at least 1");
         }
@@ -92,17 +108,20 @@ public final class RunAdmission {
         this.slots = new Semaphore(maxConcurrentRuns, true);
         this.maxQueuedRuns = Config.getMaxQueuedRuns();
         this.queueWait = Config.getRunQueueWait();
+        this.slotTtl = slotTtl != null ? slotTtl : Config.getAdmissionSlotTtl();
         this.executor = executor;
+        this.backend = backend;
+        this.clock = clock != null ? clock : Clock.systemUTC();
     }
 
     /** Runs waiting for a slot right now. */
     public int queueDepth() {
-        return queuedRuns.get();
+        return backend != null ? backend.queueDepth() : queuedRuns.get();
     }
 
     /** Runs holding a slot right now. */
     public int activeRuns() {
-        return maxConcurrentRuns - slots.availablePermits();
+        return backend != null ? backend.activeRuns() : (maxConcurrentRuns - slots.availablePermits());
     }
 
     public int maxConcurrentRuns() {
@@ -116,6 +135,9 @@ public final class RunAdmission {
 
     /** Runs this user holds right now, queued ones included. */
     public int activeRunsFor(String userId) {
+        if (backend != null) {
+            return backend.activeRunsFor(userId);
+        }
         Set<String> runs = userId == null ? null : runsByUser.get(userId);
         return runs == null ? 0 : runs.size();
     }
@@ -146,8 +168,12 @@ public final class RunAdmission {
      */
     public <T> CompletableFuture<T> submit(String userId, String runId, Work<T> work) {
         String key = keyOf(runId);
+        if (backend != null) {
+            return submitDistributed(userId, key, work);
+        }
         CapacityException refused = takeUserSlot(userId, key);
         if (refused != null) {
+            HarnessMetrics.runRejected("user_cap");
             return CompletableFuture.failedFuture(refused);
         }
 
@@ -161,6 +187,115 @@ public final class RunAdmission {
         return future.whenComplete((result, error) -> releaseUserSlot(userId, key));
     }
 
+    private <T> CompletableFuture<T> submitDistributed(String userId, String runId, Work<T> work) {
+        long queuedAtMs = clock.millis();
+        Duration wait = queueWait;
+        long deadlineMs = queuedAtMs + Math.max(1L, wait.toMillis());
+        AdmissionBackend.EnqueueState initial = backend.tryAcquireOrEnqueue(
+                runId,
+                userId,
+                maxConcurrentRuns,
+                maxQueuedRuns,
+                maxRunsPerUser,
+                slotTtl,
+                deadlineMs,
+                true
+        );
+        switch (initial) {
+            case REJECTED_USER_CAP -> {
+                HarnessMetrics.runRejected("user_cap");
+                return CompletableFuture.failedFuture(userCapException());
+            }
+            case REJECTED_QUEUE_FULL -> {
+                HarnessMetrics.runRejected("queue_full");
+                return CompletableFuture.failedFuture(new CapacityException(
+                        DEFAULT_RETRY_AFTER_SECONDS,
+                        maxQueuedRuns <= 0
+                                ? "Too many concurrent runs in progress; retry shortly"
+                                : "Global run queue is full (" + maxQueuedRuns + " waiting); retry shortly"
+                ));
+            }
+            case REJECTED_SLOTS_FULL -> {
+                HarnessMetrics.runRejected("slots_full");
+                return CompletableFuture.failedFuture(new CapacityException(
+                        DEFAULT_RETRY_AFTER_SECONDS,
+                        "Too many concurrent runs in progress; retry shortly"
+                ));
+            }
+            case ADMITTED -> {
+                try {
+                    return CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return work.run(0L);
+                        } catch (Exception e) {
+                            throw new CompletionException(e);
+                        } finally {
+                            backend.release(runId, userId);
+                        }
+                    }, executor);
+                } catch (RuntimeException | Error e) {
+                    backend.release(runId, userId);
+                    return CompletableFuture.failedFuture(e);
+                }
+            }
+            case QUEUED -> {
+                try {
+                    return CompletableFuture.supplyAsync(() -> {
+                        Semaphore wakeup = new Semaphore(0);
+                        AutoCloseable sub = backend.onSlotFreed(wakeup::release);
+                        boolean promoted = false;
+                        try {
+                            while (true) {
+                                AdmissionBackend.WaitState state = backend.tryPromote(
+                                        runId, userId, maxConcurrentRuns, slotTtl);
+                                if (state == AdmissionBackend.WaitState.PROMOTED) {
+                                    promoted = true;
+                                    break;
+                                }
+                                if (state == AdmissionBackend.WaitState.TIMED_OUT || clock.millis() >= deadlineMs) {
+                                    break;
+                                }
+                                long remaining = Math.max(1L, deadlineMs - clock.millis());
+                                wakeup.tryAcquire(Math.min(100L, remaining), TimeUnit.MILLISECONDS);
+                                wakeup.drainPermits();
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new CompletionException(e);
+                        } finally {
+                            try {
+                                sub.close();
+                            } catch (Exception ignored) {
+                            }
+                            if (!promoted) {
+                                backend.release(runId, userId);
+                            }
+                        }
+                        if (!promoted) {
+                            HarnessMetrics.runRejected("queue_timeout");
+                            throw new CompletionException(new CapacityException(
+                                    DEFAULT_RETRY_AFTER_SECONDS,
+                                    "Waited " + wait.toSeconds() + "s in the global run queue without a free slot; retry shortly"
+                            ));
+                        }
+                        long waitedMs = Math.max(0L, clock.millis() - queuedAtMs);
+                        try {
+                            return work.run(waitedMs);
+                        } catch (Exception e) {
+                            throw new CompletionException(e);
+                        } finally {
+                            backend.release(runId, userId);
+                        }
+                    }, executor);
+                } catch (RuntimeException | Error e) {
+                    backend.release(runId, userId);
+                    return CompletableFuture.failedFuture(e);
+                }
+            }
+        }
+        return CompletableFuture.failedFuture(new IllegalStateException("Unexpected admission state: " + initial));
+    }
+
     /**
      * Takes a slot, or queues for one. A caller that arrives while every slot is taken waits in
      * arrival order, up to the queue limit and the queue wait; past either it gets the same
@@ -171,6 +306,7 @@ public final class RunAdmission {
             return runHoldingSlot(work, 0L);
         }
         if (maxQueuedRuns <= 0) {
+            HarnessMetrics.runRejected("slots_full");
             return CompletableFuture.failedFuture(new CapacityException(
                     DEFAULT_RETRY_AFTER_SECONDS,
                     "Too many concurrent runs in progress; retry shortly"
@@ -178,6 +314,7 @@ public final class RunAdmission {
         }
         if (queuedRuns.incrementAndGet() > maxQueuedRuns) {
             queuedRuns.decrementAndGet();
+            HarnessMetrics.runRejected("queue_full");
             return CompletableFuture.failedFuture(new CapacityException(
                     DEFAULT_RETRY_AFTER_SECONDS,
                     "Run queue is full (" + maxQueuedRuns + " waiting); retry shortly"
@@ -212,6 +349,7 @@ public final class RunAdmission {
                     myTurn.complete(null);
                 }
                 if (!got) {
+                    HarnessMetrics.runRejected("queue_timeout");
                     throw new CompletionException(new CapacityException(
                             DEFAULT_RETRY_AFTER_SECONDS,
                             "Waited " + wait.toSeconds() + "s in the run queue without a free slot; retry shortly"
@@ -269,12 +407,30 @@ public final class RunAdmission {
     /** The blocking form, with the per-user cap applied the same way. */
     public Permit acquire(String userId, String runId) {
         String key = keyOf(runId);
+        if (backend != null) {
+            AdmissionBackend.EnqueueState state = backend.tryAcquireOrEnqueue(
+                    key, userId, maxConcurrentRuns, maxQueuedRuns, maxRunsPerUser, slotTtl, 0L, false);
+            if (state == AdmissionBackend.EnqueueState.REJECTED_USER_CAP) {
+                HarnessMetrics.runRejected("user_cap");
+                throw userCapException();
+            }
+            if (state != AdmissionBackend.EnqueueState.ADMITTED) {
+                HarnessMetrics.runRejected("slots_full");
+                throw new CapacityException(
+                        DEFAULT_RETRY_AFTER_SECONDS,
+                        "Too many concurrent runs in progress; retry shortly"
+                );
+            }
+            return new Permit(userId, key);
+        }
         CapacityException refused = takeUserSlot(userId, key);
         if (refused != null) {
+            HarnessMetrics.runRejected("user_cap");
             throw refused;
         }
         if (!slots.tryAcquire()) {
             releaseUserSlot(userId, key);
+            HarnessMetrics.runRejected("slots_full");
             throw new CapacityException(
                     DEFAULT_RETRY_AFTER_SECONDS,
                     "Too many concurrent runs in progress; retry shortly"
@@ -298,10 +454,22 @@ public final class RunAdmission {
         public void close() {
             if (!released) {
                 released = true;
-                slots.release();
-                releaseUserSlot(userId, runId);
+                if (backend != null) {
+                    backend.release(runId, userId);
+                } else {
+                    slots.release();
+                    releaseUserSlot(userId, runId);
+                }
             }
         }
+    }
+
+    private CapacityException userCapException() {
+        return new CapacityException(
+                PER_USER_RETRY_AFTER_SECONDS,
+                "You already have " + maxRunsPerUser + " runs in flight (MAX_RUNS_PER_USER); "
+                        + "wait for one to finish and retry"
+        );
     }
 
     /**

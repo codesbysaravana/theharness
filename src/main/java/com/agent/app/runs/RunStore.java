@@ -7,6 +7,12 @@ import java.util.Optional;
 public interface RunStore {
 
     interface RunLock extends AutoCloseable {
+        default long fencingToken() {
+            return 0L;
+        }
+
+        default void onLeaseLost(Runnable listener) {}
+
         @Override
         void close();
     }
@@ -24,11 +30,25 @@ public interface RunStore {
         return 0L;
     }
 
+    default long saveWithCursor(RunRecord record, long fencingToken) {
+        return saveWithCursor(record);
+    }
+
     default void appendEvent(String runId, RunRecord.TraceEvent event) {}
 
     default long appendEventWithCursor(String runId, RunRecord.TraceEvent event) {
         appendEvent(runId, event);
         return 0L;
+    }
+
+    default long appendEventWithCursor(String runId, RunRecord.TraceEvent event, long fencingToken) {
+        return appendEventWithCursor(runId, event);
+    }
+
+    default void requestCancel(String runId, long nowMillis) {}
+
+    default boolean isCancelRequested(String runId) {
+        return false;
     }
 
     Optional<RunRecord> load(String runId);

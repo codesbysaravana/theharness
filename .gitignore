@@ -32,3 +32,5 @@ notes.txt
 # Test case tracer: downloaded tools and generated reports
 /tracer/.tools/
 /tracer/build/
+
+saravanapriyanIAM_credentials.xlsx

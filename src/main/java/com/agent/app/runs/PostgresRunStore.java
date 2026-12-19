@@ -1,6 +1,7 @@
 package com.agent.app.runs;
 
 import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.runs.RunRecord.ToolCall;
 import com.agent.app.runs.RunRecord.ToolCallStatus;
 import com.agent.app.runs.RunRecord.TraceEvent;
@@ -19,6 +20,11 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 import javax.sql.DataSource;
@@ -36,29 +42,30 @@ public class PostgresRunStore implements RunStore {
     private static final TypeReference<List<ToolCall>> TOOL_CALL_LIST_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<List<String>>> DETAIL_LIST_TYPE = new TypeReference<>() {};
 
-    private static final String CLAIM_LEASE_SQL = """
-            INSERT INTO run_leases (run_id, owner_instance, epoch, lease_expires_at)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT (run_id) DO UPDATE
-                SET owner_instance = EXCLUDED.owner_instance,
-                    epoch = run_leases.epoch + 1,
-                    lease_expires_at = EXCLUDED.lease_expires_at
-                WHERE run_leases.owner_instance IS NULL
-                   OR run_leases.lease_expires_at < ?
-            RETURNING epoch
+    private static final String READ_EPOCH_FLOOR_SQL = "SELECT writer_epoch FROM runs WHERE run_id = ?";
+
+    private static final String ADVANCE_WRITER_EPOCH_SQL = """
+            UPDATE runs
+            SET writer_epoch = GREATEST(writer_epoch, ?)
+            WHERE run_id = ?
             """;
 
-    private static final String RENEW_LEASE_SQL = """
-            UPDATE run_leases
-            SET lease_expires_at = ?
-            WHERE run_id = ? AND epoch = ?
+    private static final String REQUEST_CANCEL_SQL = """
+            UPDATE runs
+            SET cancel_requested_at = COALESCE(cancel_requested_at, ?)
+            WHERE run_id = ?
             """;
 
-    private static final String RELEASE_LEASE_SQL = """
-            UPDATE run_leases
-            SET owner_instance = NULL,
-                lease_expires_at = 0
-            WHERE run_id = ? AND epoch = ?
+    private static final String CLEAR_CANCEL_SQL = """
+            UPDATE runs
+            SET cancel_requested_at = NULL
+            WHERE run_id = ? AND writer_epoch <= ?
+            """;
+
+    private static final String IS_CANCEL_REQUESTED_SQL = """
+            SELECT cancel_requested_at
+            FROM runs
+            WHERE run_id = ?
             """;
 
     private static final String UPSERT_RUN_SQL = """
@@ -186,30 +193,68 @@ public class PostgresRunStore implements RunStore {
     private static final String LIST_USER_RUNS_LIMIT_SQL =
             LIST_USER_RUNS_SQL + " LIMIT ?";
 
+    private static final ScheduledExecutorService LEASE_RENEWER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "run-lease-renewer");
+        t.setDaemon(true);
+        return t;
+    });
+
     private static final class LeaseEntry {
         final ReentrantLock localLock = new ReentrantLock();
+        final List<Runnable> onLeaseLostListeners = new CopyOnWriteArrayList<>();
         int refs = 0;
-        boolean holdsLease = false;
-        long epoch = 0L;
+        volatile boolean holdsLease = false;
+        volatile boolean leaseLost = false;
+        volatile long epoch = 0L;
+        volatile ScheduledFuture<?> renewFuture;
     }
 
     private final DataSource dataSource;
+    private final RunLeaseStore leaseStore;
     private final Duration leaseTtl;
+    private final Duration renewInterval;
     private final String instanceId;
     private final Clock clock;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<String, LeaseEntry> leases = new ConcurrentHashMap<>();
 
     public PostgresRunStore(DataSource dataSource) {
-        this(dataSource, Config.getRunLeaseTtl(), Config.getInstanceId(), Clock.systemUTC());
+        this(
+                dataSource,
+                new PostgresRunLeaseStore(dataSource, Clock.systemUTC()),
+                Config.getRunLeaseTtl(),
+                Config.getRunLeaseRenewInterval(),
+                Config.getInstanceId(),
+                Clock.systemUTC()
+        );
     }
 
     public PostgresRunStore(DataSource dataSource, Duration leaseTtl, String instanceId, Clock clock) {
+        this(
+                dataSource,
+                new PostgresRunLeaseStore(dataSource, clock),
+                leaseTtl,
+                Duration.ofMillis(Math.max(100L, leaseTtl.toMillis() / 3L)),
+                instanceId,
+                clock
+        );
+    }
+
+    public PostgresRunStore(
+            DataSource dataSource,
+            RunLeaseStore leaseStore,
+            Duration leaseTtl,
+            Duration renewInterval,
+            String instanceId,
+            Clock clock
+    ) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
+        this.leaseStore = Objects.requireNonNull(leaseStore, "leaseStore must not be null");
         this.leaseTtl = Objects.requireNonNull(leaseTtl, "leaseTtl must not be null");
         if (leaseTtl.isZero() || leaseTtl.isNegative()) {
             throw new IllegalArgumentException("leaseTtl must be positive");
         }
+        this.renewInterval = renewInterval != null ? renewInterval : Duration.ofMillis(Math.max(100L, leaseTtl.toMillis() / 3L));
         this.instanceId = (instanceId == null || instanceId.isBlank()) ? Config.getInstanceId() : instanceId;
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
@@ -218,59 +263,125 @@ public class PostgresRunStore implements RunStore {
     public RunLock acquireLock(String runId) {
         requireRunId(runId);
         LeaseEntry entry = pin(runId);
-        if (entry.localLock.isHeldByCurrentThread() || !entry.localLock.tryLock()) {
+        if (!entry.localLock.tryLock()) {
             unpin(runId, entry);
-            throw new IllegalStateException("Run is already locked: " + runId);
+            HarnessMetrics.runLeaseConflict();
+            throw new LeaseConflictException("Run is already locked: " + runId);
         }
 
-        long now = clock.millis();
-        long expiresAt = now + leaseTtl.toMillis();
         long claimedEpoch;
-
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(CLAIM_LEASE_SQL)) {
-            ps.setString(1, runId);
-            ps.setString(2, instanceId);
-            ps.setLong(3, expiresAt);
-            ps.setLong(4, now);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    throw new IllegalStateException("Run is already locked: " + runId);
-                }
-                claimedEpoch = rs.getLong(1);
-            }
-        } catch (SQLException e) {
-            entry.localLock.unlock();
-            unpin(runId, entry);
-            throw new IllegalStateException("Failed to acquire Postgres lease for run: " + runId, e);
+        try {
+            long minFloor = (leaseStore instanceof PostgresRunLeaseStore) ? 0L : readEpochFloor(runId);
+            claimedEpoch = leaseStore.acquire(runId, instanceId, leaseTtl, minFloor);
+            advanceWriterEpoch(runId, claimedEpoch);
         } catch (RuntimeException | Error e) {
             entry.localLock.unlock();
             unpin(runId, entry);
             throw e;
         }
 
+        entry.leaseLost = false;
         entry.holdsLease = true;
         entry.epoch = claimedEpoch;
+        long renewMs = renewInterval.toMillis();
+        if (renewMs > 0L) {
+            entry.renewFuture = LEASE_RENEWER.scheduleAtFixedRate(() -> {
+                if (!entry.holdsLease || entry.leaseLost) {
+                    return;
+                }
+                try {
+                    if (!leaseStore.renew(runId, instanceId, claimedEpoch, leaseTtl)) {
+                        markLeaseLost(entry);
+                    }
+                } catch (RuntimeException e) {
+                    System.err.println("Lease renewal check failed for run " + runId + ": " + e.getMessage());
+                }
+            }, renewMs, renewMs, TimeUnit.MILLISECONDS);
+        }
 
-        return () -> {
-            try {
-                if (entry.holdsLease) {
-                    try (Connection conn = dataSource.getConnection();
-                         PreparedStatement ps = conn.prepareStatement(RELEASE_LEASE_SQL)) {
-                        ps.setString(1, runId);
-                        ps.setLong(2, entry.epoch);
-                        ps.executeUpdate();
-                    } catch (SQLException e) {
-                        System.err.println("Failed to release Postgres lease for run " + runId + ": " + e.getMessage());
+        return new RunLock() {
+            @Override
+            public long fencingToken() {
+                return claimedEpoch;
+            }
+
+            @Override
+            public void onLeaseLost(Runnable listener) {
+                if (listener == null) {
+                    return;
+                }
+                entry.onLeaseLostListeners.add(listener);
+                if (entry.leaseLost) {
+                    try {
+                        listener.run();
+                    } catch (RuntimeException ignored) {
                     }
                 }
-            } finally {
-                entry.holdsLease = false;
-                entry.epoch = 0L;
-                entry.localLock.unlock();
-                unpin(runId, entry);
+            }
+
+            @Override
+            public void close() {
+                ScheduledFuture<?> future = entry.renewFuture;
+                if (future != null) {
+                    future.cancel(false);
+                    entry.renewFuture = null;
+                }
+                try {
+                    if (entry.holdsLease && !entry.leaseLost) {
+                        leaseStore.release(runId, instanceId, claimedEpoch);
+                    }
+                } finally {
+                    entry.holdsLease = false;
+                    entry.epoch = 0L;
+                    entry.onLeaseLostListeners.clear();
+                    if (entry.localLock.isHeldByCurrentThread()) {
+                        entry.localLock.unlock();
+                    }
+                    unpin(runId, entry);
+                }
             }
         };
+    }
+
+    private static void markLeaseLost(LeaseEntry entry) {
+        if (entry.leaseLost) {
+            return;
+        }
+        entry.leaseLost = true;
+        ScheduledFuture<?> future = entry.renewFuture;
+        if (future != null) {
+            future.cancel(false);
+        }
+        for (Runnable listener : entry.onLeaseLostListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void advanceWriterEpoch(String runId, long epoch) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(ADVANCE_WRITER_EPOCH_SQL)) {
+            ps.setLong(1, epoch);
+            ps.setString(2, runId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            leaseStore.release(runId, instanceId, epoch);
+            throw new IllegalStateException("Failed to record fencing epoch in Postgres for run: " + runId, e);
+        }
+    }
+
+    private long readEpochFloor(String runId) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(READ_EPOCH_FLOOR_SQL)) {
+            ps.setString(1, runId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+            }
+        } catch (SQLException e) {
+            return 0L;
+        }
     }
 
     @Override
@@ -282,10 +393,17 @@ public class PostgresRunStore implements RunStore {
     public long saveWithCursor(RunRecord record) {
         Objects.requireNonNull(record, "record must not be null");
         requireRunId(record.runId);
+        return saveWithCursor(record, resolveActiveEpoch(record.runId));
+    }
+
+    @Override
+    public long saveWithCursor(RunRecord record, long fencingToken) {
+        Objects.requireNonNull(record, "record must not be null");
+        requireRunId(record.runId);
         long now = clock.millis();
+        long epoch = requireValidToken(record.runId, fencingToken);
 
         try (Connection conn = dataSource.getConnection()) {
-            long epoch = resolveAndRenewEpoch(conn, record.runId, now);
             return saveWithEpoch(conn, record, epoch, now);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save run record: " + record.runId, e);
@@ -301,14 +419,82 @@ public class PostgresRunStore implements RunStore {
     public long appendEventWithCursor(String runId, TraceEvent event) {
         requireRunId(runId);
         Objects.requireNonNull(event, "event must not be null");
+        return appendEventWithCursor(runId, event, resolveActiveEpoch(runId));
+    }
+
+    @Override
+    public long appendEventWithCursor(String runId, TraceEvent event, long fencingToken) {
+        requireRunId(runId);
+        Objects.requireNonNull(event, "event must not be null");
         long now = clock.millis();
+        long epoch = requireValidToken(runId, fencingToken);
 
         try (Connection conn = dataSource.getConnection()) {
-            long epoch = resolveAndRenewEpoch(conn, runId, now);
             return appendEventWithEpoch(conn, runId, event, epoch, now);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to append event for run: " + runId, e);
         }
+    }
+
+    @Override
+    public void requestCancel(String runId, long nowMillis) {
+        requireRunId(runId);
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(REQUEST_CANCEL_SQL)) {
+            ps.setLong(1, nowMillis);
+            ps.setString(2, runId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to record cancel request for run: " + runId, e);
+        }
+    }
+
+    @Override
+    public boolean isCancelRequested(String runId) {
+        requireRunId(runId);
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(IS_CANCEL_REQUESTED_SQL)) {
+            ps.setString(1, runId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getObject(1) != null;
+            }
+        } catch (SQLException e) {
+            return false;
+        }
+    }
+
+    public void clearCancelRequest(String runId, long fencingToken) {
+        requireRunId(runId);
+        long epoch = requireValidToken(runId, fencingToken);
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(CLEAR_CANCEL_SQL)) {
+            ps.setString(1, runId);
+            ps.setLong(2, epoch);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to clear cancel request for run: " + runId, e);
+        }
+    }
+
+    private long resolveActiveEpoch(String runId) {
+        LeaseEntry entry = leases.get(runId);
+        if (entry == null || !entry.holdsLease || entry.leaseLost) {
+            return 0L;
+        }
+        return entry.epoch;
+    }
+
+    private long requireValidToken(String runId, long fencingToken) {
+        LeaseEntry entry = leases.get(runId);
+        if (entry != null && entry.leaseLost && (fencingToken == 0L || fencingToken == entry.epoch)) {
+            HarnessMetrics.runFenced();
+            throw new FencedRunException("Run lease lost (fenced) for run: " + runId);
+        }
+        if (fencingToken <= 0L) {
+            HarnessMetrics.runFenced();
+            throw new FencedRunException("Missing fencing token for run write: " + runId);
+        }
+        return fencingToken;
     }
 
     void saveWithEpoch(RunRecord record, long writerEpoch) {
@@ -429,22 +615,6 @@ public class PostgresRunStore implements RunStore {
         }
     }
 
-    private long resolveAndRenewEpoch(Connection conn, String runId, long now) throws SQLException {
-        LeaseEntry entry = leases.get(runId);
-        if (entry == null || !entry.holdsLease || !entry.localLock.isHeldByCurrentThread()) {
-            return 0L;
-        }
-        try (PreparedStatement ps = conn.prepareStatement(RENEW_LEASE_SQL)) {
-            ps.setLong(1, now + leaseTtl.toMillis());
-            ps.setString(2, runId);
-            ps.setLong(3, entry.epoch);
-            if (ps.executeUpdate() == 0) {
-                throw new IllegalStateException("Run lease lost (fenced) for run: " + runId);
-            }
-        }
-        return entry.epoch;
-    }
-
     private long saveWithEpoch(Connection conn, RunRecord record, long writerEpoch, long now) throws SQLException {
         String toolCallsJson = writeJson(record.currentToolCalls == null ? List.of() : record.currentToolCalls);
         long cursor;
@@ -476,7 +646,8 @@ public class PostgresRunStore implements RunStore {
 
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
-                    throw new IllegalStateException("Run write fenced by newer epoch for run: " + record.runId);
+                    HarnessMetrics.runFenced();
+                    throw new FencedRunException("Run write fenced by newer epoch for run: " + record.runId);
                 }
                 cursor = rs.getLong(1);
             }
@@ -528,7 +699,8 @@ public class PostgresRunStore implements RunStore {
 
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next() || !rs.getBoolean(1)) {
-                    throw new IllegalStateException("Run append fenced or run missing: " + runId);
+                    HarnessMetrics.runFenced();
+                    throw new FencedRunException("Run append fenced or run missing: " + runId);
                 }
                 return rs.getLong(2);
             }

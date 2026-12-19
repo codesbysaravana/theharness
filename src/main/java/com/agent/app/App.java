@@ -1,6 +1,7 @@
 package com.agent.app;
 
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.HashSet;
@@ -15,6 +16,7 @@ import com.agent.app.config.Config;
 import com.agent.app.conversations.ConversationMigration;
 import com.agent.app.conversations.ConversationStore;
 import com.agent.app.conversations.FileConversationStore;
+import com.agent.app.conversations.PostgresConversationStore;
 import com.agent.app.handlers.ConversationHandler;
 import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.metrics.HttpMetricsHandler;
@@ -24,14 +26,19 @@ import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.PostgresDataSource;
+import com.agent.app.runs.PostgresRunLeaseStore;
 import com.agent.app.runs.PostgresRunStore;
 import com.agent.app.runs.RedisRunEventBridge;
+import com.agent.app.runs.RedisRunLeaseStore;
 import com.agent.app.runs.RunEventBus;
+import com.agent.app.runs.RunLeaseStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
+import com.agent.app.services.AdmissionBackend;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.ModelProviders;
+import com.agent.app.services.RedisAdmissionBackend;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.DockerSandboxExecutor;
 import com.agent.app.tools.HostFetchTools;
@@ -43,7 +50,9 @@ import com.agent.app.tools.ToolRegistry;
 import com.agent.app.tools.WorkspaceFileTools;
 import com.agent.app.tools.WorkspaceGitTools;
 import com.agent.app.tools.WorkspaceScanTools;
+import com.agent.app.workspace.S3WorkspaceSnapshotStore;
 import com.agent.app.workspace.WorkspaceManager;
+import com.agent.app.workspace.WorkspaceSnapshotStore;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
@@ -101,6 +110,8 @@ public class App {
         tools.register(DockerCommandTool.create(sandboxSpec, sandboxExecutor, workspaces));
 
         PostgresDataSource postgresDataSource = null;
+        RunLeaseStore leaseStore = null;
+        String redisUri = Config.getRedisUri();
         RunStore runStore;
         if ("postgres".equals(Config.getRunStoreMode())) {
             String dbUri = Config.getDatabaseUri();
@@ -109,13 +120,49 @@ public class App {
             }
             postgresDataSource = new PostgresDataSource(dbUri);
             postgresDataSource.ensureSchema();
-            runStore = new PostgresRunStore(postgresDataSource.dataSource());
-            System.out.println("RunStore: Postgres (instance=" + Config.getInstanceId() + ")");
+            String leaseMode = Config.getRunLeaseStoreMode();
+            if ("redis".equals(leaseMode)) {
+                if (redisUri == null || redisUri.isBlank()) {
+                    throw new IllegalStateException("RUN_LEASE_STORE=redis requires REDIS_URI");
+                }
+                leaseStore = new RedisRunLeaseStore(redisUri);
+            } else {
+                leaseStore = new PostgresRunLeaseStore(postgresDataSource.dataSource(), Clock.systemUTC());
+            }
+            runStore = new PostgresRunStore(
+                    postgresDataSource.dataSource(),
+                    leaseStore,
+                    Config.getRunLeaseTtl(),
+                    Config.getRunLeaseRenewInterval(),
+                    Config.getInstanceId(),
+                    Clock.systemUTC()
+            );
+            System.out.println("RunStore: Postgres (instance=" + Config.getInstanceId() + ", lease=" + leaseMode + ")");
         } else {
             runStore = new FileRunStore();
             System.out.println("RunStore: FileRunStore");
         }
-        ConversationStore conversationStore = new FileConversationStore(Config.getConversationStoreDir());
+        ConversationStore conversationStore;
+        if ("postgres".equals(Config.getConversationStoreMode()) && postgresDataSource != null) {
+            conversationStore = new PostgresConversationStore(postgresDataSource.dataSource());
+            System.out.println("ConversationStore: Postgres");
+        } else {
+            conversationStore = new FileConversationStore(Config.getConversationStoreDir());
+            System.out.println("ConversationStore: FileConversationStore");
+        }
+        WorkspaceSnapshotStore workspaceSnapshots = null;
+        String s3Bucket = Config.getS3WorkspaceBucket();
+        if (s3Bucket != null && postgresDataSource != null) {
+            workspaceSnapshots = new S3WorkspaceSnapshotStore(
+                    postgresDataSource.dataSource(),
+                    s3Bucket,
+                    Config.getS3WorkspacePrefix(),
+                    Config.getAwsRegion(),
+                    Config.getS3Endpoint(),
+                    Config.getWorkspaceSnapshotMaxBytes()
+            );
+            System.out.println("WorkspaceSnapshots: S3 (bucket=" + s3Bucket + ", prefix=" + Config.getS3WorkspacePrefix() + ")");
+        }
         reapOrphanedSandboxes(runStore, sandboxExecutor);
         migrateLegacyRuns(runStore, conversationStore, workspaces);
         pruneExpiredWorkspaces(runStore, workspaces);
@@ -124,7 +171,6 @@ public class App {
                 WORKSPACE_PRUNE_INTERVAL.toMillis());
         RunEventBus eventBus = new RunEventBus();
         RedisRunEventBridge redisEventBridge = null;
-        String redisUri = Config.getRedisUri();
         if (redisUri != null) {
             redisEventBridge = new RedisRunEventBridge(
                     eventBus,
@@ -135,13 +181,23 @@ public class App {
             eventBus.setBridge(redisEventBridge);
             System.out.println("RunEventBus: Redis Pub/Sub enabled (prefix=" + Config.getRedisEventChannelPrefix() + ")");
         }
+        AdmissionBackend admissionBackend = null;
+        if ("redis".equals(Config.getRunAdmissionStoreMode())) {
+            if (redisUri == null || redisUri.isBlank()) {
+                throw new IllegalStateException("RUN_ADMISSION_STORE=redis requires REDIS_URI");
+            }
+            admissionBackend = new RedisAdmissionBackend(redisUri);
+            System.out.println("RunAdmission: global Redis queue enabled");
+        }
         LLMService llmService = new LLMService(
                 tools,
                 runStore,
                 eventBus,
                 workspaces,
+                workspaceSnapshots,
                 sandboxExecutor,
                 conversationStore,
+                admissionBackend,
                 ModelProviders.fromConfig()
         );
         llmService.enableModelStreaming(Config.isStreamModelOutput());
@@ -214,6 +270,15 @@ public class App {
             sandboxExecutor.close();
             if (redisEventBridge != null) {
                 redisEventBridge.close();
+            }
+            if (admissionBackend != null) {
+                admissionBackend.close();
+            }
+            if (workspaceSnapshots != null) {
+                workspaceSnapshots.close();
+            }
+            if (leaseStore != null) {
+                leaseStore.close();
             }
             if (postgresDataSource != null) {
                 postgresDataSource.close();

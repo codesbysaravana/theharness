@@ -221,6 +221,29 @@ public class Config {
         );
     }
 
+    public static String getRunAdmissionStoreMode() {
+        return parseAdmissionStoreMode(get("RUN_ADMISSION_STORE"), getRedisUri());
+    }
+
+    static String parseAdmissionStoreMode(String raw, String redisUri) {
+        if (raw == null || raw.isBlank() || "auto".equalsIgnoreCase(raw.trim())) {
+            return (redisUri != null && !redisUri.isBlank()) ? "redis" : "local";
+        }
+        String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("redis".equals(normalized) || "local".equals(normalized)) {
+            return normalized;
+        }
+        throw new IllegalStateException("RUN_ADMISSION_STORE must be auto, redis, or local, got: " + raw);
+    }
+
+    public static java.time.Duration getAdmissionSlotTtl() {
+        String raw = get("RUN_ADMISSION_SLOT_TTL_SECONDS");
+        if (raw != null && !raw.isBlank()) {
+            return java.time.Duration.ofSeconds(parsePositiveLong("RUN_ADMISSION_SLOT_TTL_SECONDS", raw, 360L));
+        }
+        return getRunWallClock().plusSeconds(60L);
+    }
+
     /**
      * Whether the model call streams its output as it is produced. On by default; set
      * STREAM_MODEL_OUTPUT=false to get one response per call as before. Ignored by the stub provider.
@@ -378,6 +401,29 @@ public class Config {
         );
     }
 
+    public static java.time.Duration getRunLeaseRenewInterval() {
+        String raw = get("RUN_LEASE_RENEW_INTERVAL_MS");
+        if (raw != null && !raw.isBlank()) {
+            return java.time.Duration.ofMillis(parsePositiveLong("RUN_LEASE_RENEW_INTERVAL_MS", raw, 10_000L));
+        }
+        return java.time.Duration.ofMillis(Math.max(1_000L, getRunLeaseTtl().toMillis() / 3L));
+    }
+
+    public static String getRunLeaseStoreMode() {
+        return parseLeaseStoreMode(get("RUN_LEASE_STORE"), getRedisUri());
+    }
+
+    static String parseLeaseStoreMode(String raw, String redisUri) {
+        if (raw == null || raw.isBlank() || "auto".equalsIgnoreCase(raw.trim())) {
+            return (redisUri != null && !redisUri.isBlank()) ? "redis" : "postgres";
+        }
+        String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("redis".equals(normalized) || "postgres".equals(normalized)) {
+            return normalized;
+        }
+        throw new IllegalStateException("RUN_LEASE_STORE must be auto, redis, or postgres, got: " + raw);
+    }
+
     public static String getInstanceId() {
         return getOrDefault("INSTANCE_ID", DEFAULT_INSTANCE_ID);
     }
@@ -441,6 +487,45 @@ public class Config {
     public static Path getConversationStoreDir() {
         String value = get("CONVERSATIONS_DIR");
         return Path.of(value == null || value.isBlank() ? "conversations" : value.trim());
+    }
+
+    public static String getConversationStoreMode() {
+        return parseConversationStoreMode(get("CONVERSATION_STORE"), getRunStoreMode());
+    }
+
+    static String parseConversationStoreMode(String raw, String runStoreMode) {
+        if (raw == null || raw.isBlank() || "auto".equalsIgnoreCase(raw.trim())) {
+            return "postgres".equalsIgnoreCase(runStoreMode) ? "postgres" : "file";
+        }
+        String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("postgres".equals(normalized) || "file".equals(normalized)) {
+            return normalized;
+        }
+        throw new IllegalStateException("CONVERSATION_STORE must be auto, postgres, or file, got: " + raw);
+    }
+
+    public static String getS3WorkspaceBucket() {
+        String value = get("S3_WORKSPACE_BUCKET");
+        return (value != null && !value.isBlank()) ? value.trim() : null;
+    }
+
+    public static String getS3WorkspacePrefix() {
+        String value = getOrDefault("S3_WORKSPACE_PREFIX", "workspaces/");
+        return value.endsWith("/") ? value : value + "/";
+    }
+
+    public static String getS3Endpoint() {
+        String value = get("S3_ENDPOINT");
+        return (value != null && !value.isBlank()) ? value.trim() : null;
+    }
+
+    public static String getAwsRegion() {
+        return getOrDefault("AWS_REGION", "ap-south-1");
+    }
+
+    public static long getWorkspaceSnapshotMaxBytes() {
+        long mb = parsePositiveLong("WORKSPACE_SNAPSHOT_MAX_MB", get("WORKSPACE_SNAPSHOT_MAX_MB"), 256L);
+        return mb * 1024L * 1024L;
     }
 
     public static Path getSandboxWorkspaceDir() {
