@@ -41,6 +41,7 @@ import com.agent.app.services.ModelProviders;
 import com.agent.app.services.RedisAdmissionBackend;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.DockerSandboxExecutor;
+import com.agent.app.tools.KubernetesSandboxExecutor;
 import com.agent.app.tools.HostFetchTools;
 import com.agent.app.tools.SandboxImage;
 import com.agent.app.tools.SandboxExecutor;
@@ -90,9 +91,8 @@ public class App {
         MetricsServer.start();
 
         WorkspaceManager workspaces = new WorkspaceManager();
-        ensureSandboxImage();
         SandboxSpec sandboxSpec = SandboxSpec.fromConfig();
-        SandboxExecutor sandboxExecutor = new DockerSandboxExecutor(sandboxSpec, Config.getSandboxIdleTtl());
+        SandboxExecutor sandboxExecutor = createSandboxExecutor(sandboxSpec);
 
         ToolRegistry tools = new ToolRegistry();
         tools.register(new Tool(
@@ -305,6 +305,25 @@ public class App {
      * answers and the reason is in the log, which is easier to read than the same error arriving later
      * as a failed run.
      */
+    private static SandboxExecutor createSandboxExecutor(SandboxSpec sandboxSpec) {
+        if ("kubernetes".equals(Config.getSandboxBackend())) {
+            // A pod pulls its image from the registry the cluster can reach, so there is no local
+            // daemon to inspect or build on and the image check has nothing to say here.
+            SandboxExecutor executor = new KubernetesSandboxExecutor(
+                    sandboxSpec,
+                    KubernetesSandboxExecutor.Options.fromConfig(),
+                    Config.getSandboxIdleTtl()
+            );
+            System.out.println("SandboxExecutor: Kubernetes (namespace=" + Config.getSandboxNamespace()
+                    + ", pvc=" + Config.getSandboxPvcName()
+                    + ", node=" + Config.getSandboxNodeName() + ")");
+            return executor;
+        }
+        ensureSandboxImage();
+        System.out.println("SandboxExecutor: Docker");
+        return new DockerSandboxExecutor(sandboxSpec, Config.getSandboxIdleTtl());
+    }
+
     private static void ensureSandboxImage() {
         if (!Config.isSandboxImageEnsureEnabled()) {
             return;

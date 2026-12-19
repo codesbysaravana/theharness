@@ -1,0 +1,51 @@
+# kind values: the whole harness in one cluster, nothing external.
+#   kind create cluster --config deploy/kind/kind-cluster.yaml
+#   helm upgrade --install theharness deploy/helm/theharness -n theharness -f deploy/kind/values.yaml
+image:
+  # Empty: the images are built on the box and loaded into the node with `kind load docker-image`,
+  # so there is no registry to pull from.
+  registry: ""
+  tag: dev
+  pullPolicy: IfNotPresent
+
+envSecret: theharness-env
+
+otel:
+  enabled: false
+
+sandbox:
+  # One pod per run. No dind sidecar, no privileged container, no Docker socket.
+  backend: kubernetes
+  image: theharness/sandbox:dev
+  # Default-deny: a sandbox can reach nothing until this is turned on.
+  networkEnabled: false
+
+console:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 30080
+
+harness:
+  # Two replicas behind one Service, which is the point: the admission queue, the run lease and the
+  # event bridge are the only things that know a run started on one pod and is watched on the other.
+  replicas: 2
+  strategy: Recreate
+  storage:
+    size: 5Gi
+    # kind ships local-path as the default class.
+    storageClass: standard
+    accessMode: ReadWriteOnce
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+  env:
+    MAX_SANDBOX_CONTAINERS: "4"
+
+auth:
+  replicas: 1
+
+serviceMonitor:
+  enabled: false
+dashboard:
+  enabled: false

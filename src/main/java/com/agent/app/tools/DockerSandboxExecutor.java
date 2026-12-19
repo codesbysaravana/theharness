@@ -39,7 +39,6 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     private static final Duration SETUP_TIMEOUT = Duration.ofMinutes(2);
     private static final Duration REAP_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration KILL_TIMEOUT = Duration.ofSeconds(5);
-    private static final int MAX_OUTPUT_CHARS = 16_384;
 
     @FunctionalInterface
     interface CommandExecutor {
@@ -594,81 +593,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             Runnable onKill,
             BooleanSupplier isCancelled
     ) throws IOException, InterruptedException {
-        Process process = new ProcessBuilder(command)
-                .redirectErrorStream(true)
-                .start();
-
-        AtomicBoolean timedOut = new AtomicBoolean(false);
-        AtomicBoolean cancelled = new AtomicBoolean(false);
-        AtomicBoolean done = new AtomicBoolean(false);
-
-        Thread watchdog = Thread.ofVirtual().start(() -> {
-            long deadline = System.nanoTime() + timeout.toNanos();
-            while (!done.get()) {
-                if (isCancelled.getAsBoolean()) {
-                    cancelled.set(true);
-                    killProcessTree(process, onKill);
-                    return;
-                }
-                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-                if (remainingMs <= 0L) {
-                    timedOut.set(true);
-                    killProcessTree(process, onKill);
-                    return;
-                }
-                try {
-                    if (process.waitFor(Math.min(50L, remainingMs), TimeUnit.MILLISECONDS)) {
-                        return;
-                    }
-                } catch (InterruptedException ignored) {
-                    return;
-                }
-            }
-        });
-
-        StringBuilder buffer = new StringBuilder();
-        boolean truncated = false;
-        try (var reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
-            char[] chunk = new char[1024];
-            int read;
-            while ((read = reader.read(chunk)) != -1) {
-                String text = new String(chunk, 0, read);
-                onOutputChunk.accept(text);
-                int remaining = MAX_OUTPUT_CHARS - buffer.length();
-                if (remaining > 0) {
-                    int toWrite = Math.min(read, remaining);
-                    buffer.append(chunk, 0, toWrite);
-                    if (toWrite < read) {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-        } finally {
-            done.set(true);
-            watchdog.interrupt();
-        }
-
-        int exitCode = process.waitFor();
-        String output = truncated ? buffer + "\n...[truncated]" : buffer.toString();
-        if (cancelled.get() || isCancelled.getAsBoolean()) {
-            return new ExecutionResult(-1, output, false, true);
-        }
-        if (timedOut.get()) {
-            return new ExecutionResult(-1, output, true, false);
-        }
-        return new ExecutionResult(exitCode, output, false, false);
+        return SandboxProcess.run(command, timeout, onOutputChunk, onKill, isCancelled);
     }
 
-    private static void killProcessTree(Process process, Runnable onKill) {
-        if (onKill != null) {
-            try {
-                onKill.run();
-            } catch (RuntimeException ignored) {
-            }
-        }
-        process.descendants().forEach(ProcessHandle::destroyForcibly);
-        process.destroyForcibly();
-    }
 }

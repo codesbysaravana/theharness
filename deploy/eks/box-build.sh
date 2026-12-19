@@ -20,8 +20,10 @@ fi
 
 aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "$REG"
 
-for svc in app auth; do
-  ctx=$SRC; [ "$svc" = auth ] && ctx=$SRC/authentication
+# app and auth are the services; sandbox is the image every sandbox pod runs, and with the
+# Kubernetes backend the cluster pulls it from ECR instead of building it on the box.
+for svc in app auth sandbox; do
+  ctx=$SRC; [ "$svc" = auth ] && ctx=$SRC/authentication; [ "$svc" = sandbox ] && ctx=$SRC/sandbox
   echo "== build $svc:$TAG"
   docker build -q -t "$REG/theharness/$svc:$TAG" -t "$REG/theharness/$svc:latest" "$ctx"
   docker push -q "$REG/theharness/$svc:$TAG"

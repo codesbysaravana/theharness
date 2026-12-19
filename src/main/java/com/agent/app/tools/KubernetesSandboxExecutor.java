@@ -1,0 +1,743 @@
+package com.agent.app.tools;
+
+import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
+import com.agent.app.workspace.WorkspaceManager;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
+
+/**
+ * Kubernetes-backed {@link SandboxExecutor}: one pod per run instead of one container per run.
+ *
+ * <p>The shape is deliberately the same as {@link DockerSandboxExecutor}, because the contract is:
+ * a disposable compute cache mounted onto the run's durable workspace, adopted by a deterministic
+ * name after a restart, reused while it is warm, reaped when idle, and swept at startup for runs that
+ * no longer exist. What changes is the client: pods are created from a manifest and commands run with
+ * {@code kubectl exec}, so the harness pod needs no Docker socket and no privileged sidecar, and a
+ * sandbox can be scheduled by the cluster rather than by the daemon it happens to live in.
+ *
+ * <p>The workspace is a {@code PersistentVolumeClaim} mounted at {@link SandboxSpec#WORKSPACE_MOUNT},
+ * with the run's directory selected by {@code subPath}. The harness mounts the same claim at
+ * {@code SANDBOX_PVC_MOUNT} (default {@code /data}), so a path under it in the harness is the same
+ * path in the pod. A ReadWriteOnce claim is only mountable from one node, so when the harness pod
+ * knows its node ({@code SANDBOX_NODE_NAME}, set from the downward API) the sandbox is pinned to that
+ * node: the sandbox always lands where its workspace already is.
+ */
+public final class KubernetesSandboxExecutor implements SandboxExecutor {
+
+    /** Marks a pod as ours, so the startup sweep never touches anyone else's pod. */
+    static final String APP_LABEL = "app=theharness";
+    /** The run a pod belongs to, so a sweep can tell a live pod from a leftover one. */
+    static final String RUN_LABEL = "run-id";
+
+    private static final Duration SETUP_TIMEOUT = Duration.ofMinutes(3);
+    private static final Duration REAP_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration KILL_TIMEOUT = Duration.ofSeconds(10);
+    private static final Pattern POD_SAFE = Pattern.compile("[^a-z0-9-]");
+    private static final Pattern LABEL_SAFE = Pattern.compile("[^A-Za-z0-9_.-]");
+
+    @FunctionalInterface
+    interface Kubectl {
+        ExecutionResult run(
+                List<String> command,
+                Duration timeout,
+                Consumer<String> onOutputChunk,
+                Runnable onKill,
+                BooleanSupplier isCancelled
+        ) throws IOException, InterruptedException;
+
+        default ExecutionResult runSimple(List<String> command, Duration timeout)
+                throws IOException, InterruptedException {
+            return run(command, timeout, chunk -> {}, () -> {}, () -> false);
+        }
+    }
+
+    /**
+     * Everything the executor needs that is not the sandbox spec itself: where the pods go, which
+     * claim they mount, and which kubectl runs them.
+     */
+    public record Options(
+            String namespace,
+            String serviceAccount,
+            String pvcName,
+            Path pvcMount,
+            String nodeName,
+            String kubectl,
+            int uid,
+            Duration readyTimeout,
+            int maxPods,
+            Duration permitWait
+    ) {
+        public Options {
+            namespace = requireToken(namespace, "namespace");
+            serviceAccount = serviceAccount == null ? "" : serviceAccount.trim();
+            pvcName = requireToken(pvcName, "SANDBOX_PVC");
+            pvcMount = Objects.requireNonNull(pvcMount, "pvcMount must not be null").toAbsolutePath().normalize();
+            nodeName = nodeName == null || nodeName.isBlank() ? null : nodeName.trim();
+            kubectl = requireToken(kubectl, "kubectl");
+            readyTimeout = Objects.requireNonNull(readyTimeout, "readyTimeout must not be null");
+            permitWait = Objects.requireNonNull(permitWait, "permitWait must not be null");
+            if (maxPods < 1) {
+                throw new IllegalArgumentException("maxPods must be at least 1");
+            }
+        }
+
+        public static Options fromConfig() {
+            return new Options(
+                    Config.getSandboxNamespace(),
+                    Config.getSandboxServiceAccount(),
+                    Config.getSandboxPvcName(),
+                    Config.getSandboxPvcMount(),
+                    Config.getSandboxNodeName(),
+                    Config.getSandboxKubectl(),
+                    Config.getSandboxUid(),
+                    Config.getSandboxWait(),
+                    Config.getMaxSandboxContainers(),
+                    Config.getSandboxPermitWait()
+            );
+        }
+
+        private static String requireToken(String value, String field) {
+            if (value == null || value.isBlank()) {
+                throw new IllegalArgumentException(field + " must not be blank");
+            }
+            return value.trim();
+        }
+    }
+
+    private static final class PodSlot {
+        final ReentrantLock lock = new ReentrantLock();
+        String podName;
+        boolean ready;
+        long lastUsedAt;
+        int inFlight;
+        /** True while this slot counts against the live-pod limit. */
+        boolean holdsPermit;
+    }
+
+    private final SandboxSpec spec;
+    private final Options options;
+    private final Kubectl kubectl;
+    private final Duration idleTtl;
+    private final Clock clock;
+    private final ConcurrentHashMap<String, PodSlot> slots = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService reaperScheduler;
+    private final Semaphore podPermits;
+
+    public KubernetesSandboxExecutor() {
+        this(
+                SandboxSpec.fromConfig(),
+                Options.fromConfig(),
+                KubernetesSandboxExecutor::runKubectl,
+                Config.getSandboxIdleTtl(),
+                Clock.systemUTC(),
+                true
+        );
+    }
+
+    public KubernetesSandboxExecutor(SandboxSpec spec, Options options, Duration idleTtl) {
+        this(spec, options, KubernetesSandboxExecutor::runKubectl, idleTtl, Clock.systemUTC(), true);
+    }
+
+    KubernetesSandboxExecutor(
+            SandboxSpec spec,
+            Options options,
+            Kubectl kubectl,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper
+    ) {
+        this.spec = Objects.requireNonNull(spec, "spec must not be null");
+        this.options = Objects.requireNonNull(options, "options must not be null");
+        this.kubectl = Objects.requireNonNull(kubectl, "kubectl must not be null");
+        this.idleTtl = Objects.requireNonNull(idleTtl, "idleTtl must not be null");
+        if (idleTtl.isNegative() || idleTtl.isZero()) {
+            throw new IllegalArgumentException("idleTtl must be positive");
+        }
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.podPermits = new Semaphore(options.maxPods(), true);
+
+        if (startBackgroundReaper) {
+            long intervalMs = Math.max(1_000L, Math.min(10_000L, idleTtl.toMillis() / 2));
+            this.reaperScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "sandbox-pod-idle-reaper");
+                t.setDaemon(true);
+                return t;
+            });
+            this.reaperScheduler.scheduleAtFixedRate(
+                    this::evictIdleQuietly,
+                    intervalMs,
+                    intervalMs,
+                    TimeUnit.MILLISECONDS
+            );
+        } else {
+            this.reaperScheduler = null;
+        }
+    }
+
+    public SandboxSpec spec() {
+        return spec;
+    }
+
+    public Options options() {
+        return options;
+    }
+
+    @Override
+    public ExecutionResult execute(Request request) throws IOException, InterruptedException {
+        Objects.requireNonNull(request.workspace(), "workspace must not be null");
+        Objects.requireNonNull(request.command(), "command must not be null");
+        Objects.requireNonNull(request.timeout(), "timeout must not be null");
+        Consumer<String> chunkSink = request.onOutputChunk();
+        CancelControl cancel = request.cancelControl();
+        Consumer<String> readySink = request.onSandboxReady();
+        String command = request.command();
+        Duration timeout = request.timeout();
+        Path workspace = request.workspace();
+        String runId = WorkspaceManager.validateRunId(request.runId());
+
+        if (cancel.isCancelled()) {
+            return new ExecutionResult(-1, "", false, true);
+        }
+
+        PodSlot slot = slots.compute(runId, (k, existing) -> {
+            PodSlot s = existing != null ? existing : new PodSlot();
+            s.inFlight++;
+            return s;
+        });
+
+        try {
+            slot.lock.lock();
+            try {
+                if (slot.ready && slot.podName != null) {
+                    readySink.accept(slot.podName);
+                    ExecutionResult direct = execInPod(slot.podName, command, timeout, chunkSink, cancel);
+                    if (direct.timedOut() || direct.cancelled() || !isPodUnavailable(direct)) {
+                        return direct;
+                    }
+                    // The pod went away under us: drop it and start a fresh one below.
+                    slot.ready = false;
+                    slot.podName = null;
+                }
+
+                if (cancel.isCancelled()) {
+                    return new ExecutionResult(-1, "", false, true);
+                }
+
+                if (!slot.holdsPermit) {
+                    long waitStart = System.nanoTime();
+                    boolean gotSlot = acquirePermit(cancel);
+                    long waitedMs = (System.nanoTime() - waitStart) / 1_000_000L;
+                    if (waitedMs > 0L) {
+                        request.onSlotWait().accept(waitedMs);
+                    }
+                    if (!gotSlot) {
+                        if (cancel.isCancelled()) {
+                            return new ExecutionResult(-1, "", false, true);
+                        }
+                        return new ExecutionResult(-1,
+                                "Error: no sandbox slot free after " + options.permitWait().toSeconds() + "s, "
+                                        + options.maxPods() + " sandbox pods are live (MAX_SANDBOX_CONTAINERS). "
+                                        + "Try again shortly.",
+                                false);
+                    }
+                    slot.holdsPermit = true;
+                }
+
+                String podName;
+                long podStart = System.nanoTime();
+                try {
+                    podName = ensurePod(runId, workspace);
+                } catch (IOException | InterruptedException | RuntimeException e) {
+                    releasePermit(slot);
+                    throw e;
+                } finally {
+                    HarnessMetrics.sandboxStartup(Duration.ofNanos(System.nanoTime() - podStart));
+                }
+                slot.podName = podName;
+                slot.ready = true;
+                readySink.accept(podName);
+                return execInPod(podName, command, timeout, chunkSink, cancel);
+            } finally {
+                slot.lock.unlock();
+            }
+        } finally {
+            slots.computeIfPresent(runId, (k, s) -> {
+                s.inFlight = Math.max(0, s.inFlight - 1);
+                s.lastUsedAt = clock.millis();
+                return s;
+            });
+        }
+    }
+
+    @Override
+    public void release(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        PodSlot removed = slots.remove(runId);
+        String podName = removed != null && removed.podName != null
+                ? removed.podName
+                : podNameFor(WorkspaceManager.validateRunId(runId));
+        deletePod(podName);
+        if (removed != null) {
+            releasePermit(removed);
+        }
+    }
+
+    /** Pods this executor is holding a slot for right now. */
+    public int livePods() {
+        return options.maxPods() - podPermits.availablePermits();
+    }
+
+    public int maxPods() {
+        return options.maxPods();
+    }
+
+    private boolean acquirePermit(CancelControl cancel) throws InterruptedException {
+        long deadline = System.nanoTime() + options.permitWait().toNanos();
+        while (true) {
+            if (cancel.isCancelled()) {
+                return false;
+            }
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                return podPermits.tryAcquire();
+            }
+            if (podPermits.tryAcquire(Math.min(left, TimeUnit.MILLISECONDS.toNanos(250)), TimeUnit.NANOSECONDS)) {
+                return true;
+            }
+        }
+    }
+
+    private void releasePermit(PodSlot slot) {
+        synchronized (slot) {
+            if (slot.holdsPermit) {
+                slot.holdsPermit = false;
+                podPermits.release();
+            }
+        }
+    }
+
+    public int evictIdle() {
+        long now = clock.millis();
+        long ttlMs = idleTtl.toMillis();
+        List<String> podsToDelete = new ArrayList<>();
+        List<PodSlot> evictedSlots = new ArrayList<>();
+
+        for (String runId : List.copyOf(slots.keySet())) {
+            slots.computeIfPresent(runId, (k, slot) -> {
+                if (slot.inFlight == 0 && (now - slot.lastUsedAt) >= ttlMs) {
+                    if (slot.podName != null) {
+                        podsToDelete.add(slot.podName);
+                    }
+                    evictedSlots.add(slot);
+                    return null;
+                }
+                return slot;
+            });
+        }
+
+        int evicted = 0;
+        for (String podName : podsToDelete) {
+            if (deletePod(podName)) {
+                evicted++;
+            }
+        }
+        evictedSlots.forEach(this::releasePermit);
+        return evicted;
+    }
+
+    int cachedPodCount() {
+        return slots.size();
+    }
+
+    @Override
+    public int sweepOrphans(Set<String> liveRunIds) {
+        Set<String> live = liveRunIds == null ? Set.of() : liveRunIds;
+        List<String> orphanPods = new ArrayList<>();
+
+        try {
+            ExecutionResult listed = kubectl.runSimple(
+                    List.of(
+                            options.kubectl(), "-n", options.namespace(), "get", "pods",
+                            "-l", APP_LABEL,
+                            "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\t\"}"
+                                    + "{.metadata.labels." + RUN_LABEL + "}{\"\\n\"}{end}"
+                    ),
+                    REAP_TIMEOUT
+            );
+            if (listed.timedOut() || listed.exitCode() != 0) {
+                System.err.println("Could not list sandbox pods: " + oneLine(listed.output()));
+                return 0;
+            }
+            String output = listed.output() != null ? listed.output() : "";
+            for (String line : output.split("\\R")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                int tab = trimmed.indexOf('\t');
+                String podName = tab < 0 ? trimmed : trimmed.substring(0, tab);
+                String runId = tab < 0 ? "" : trimmed.substring(tab + 1).trim();
+                if (!live.contains(runId)) {
+                    orphanPods.add(podName);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return 0;
+        } catch (Exception e) {
+            System.err.println("Could not list sandbox pods: " + e.getMessage());
+            return 0;
+        }
+
+        int removed = 0;
+        for (String podName : orphanPods) {
+            if (deletePod(podName)) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    @Override
+    public void close() {
+        if (reaperScheduler != null) {
+            reaperScheduler.shutdownNow();
+        }
+        for (String runId : List.copyOf(slots.keySet())) {
+            release(runId);
+        }
+    }
+
+    private void evictIdleQuietly() {
+        try {
+            evictIdle();
+        } catch (RuntimeException e) {
+            System.err.println("Sandbox pod reaper failed: " + e.getMessage());
+        }
+    }
+
+    /**
+     * The pod for this run, adopted if a previous harness already made one, created and waited for
+     * otherwise.
+     */
+    private String ensurePod(String runId, Path workspace) throws IOException, InterruptedException {
+        String podName = podNameFor(runId);
+        String subPath = workspaceSubPath(workspace);
+
+        ExecutionResult phase = kubectl.runSimple(
+                List.of(options.kubectl(), "-n", options.namespace(), "get", "pod", podName,
+                        "-o", "jsonpath={.status.phase}"),
+                SETUP_TIMEOUT
+        );
+        if (phase.exitCode() == 0 && !phase.timedOut()) {
+            String status = phase.output() == null ? "" : phase.output().trim();
+            if ("Running".equalsIgnoreCase(status)) {
+                return podName;
+            }
+            // Pending, Failed, Succeeded or anything else: it cannot run a command, so replace it.
+            deletePod(podName);
+        }
+
+        Path manifest = Files.createTempFile("sandbox-pod-", ".yaml");
+        try {
+            Files.writeString(manifest, podManifest(podName, runId, subPath), StandardCharsets.UTF_8);
+            ExecutionResult created = kubectl.runSimple(
+                    List.of(options.kubectl(), "-n", options.namespace(), "apply", "-f", manifest.toString()),
+                    SETUP_TIMEOUT
+            );
+            if (created.timedOut() || created.exitCode() != 0) {
+                throw new IOException("Failed to create sandbox pod: " + oneLine(created.output()));
+            }
+        } finally {
+            Files.deleteIfExists(manifest);
+        }
+
+        ExecutionResult ready = kubectl.runSimple(
+                List.of(options.kubectl(), "-n", options.namespace(), "wait",
+                        "--for=condition=Ready", "--timeout=" + options.readyTimeout().toSeconds() + "s",
+                        "pod/" + podName),
+                options.readyTimeout().plusSeconds(15)
+        );
+        if (ready.timedOut() || ready.exitCode() != 0) {
+            String detail = oneLine(ready.output());
+            ExecutionResult describe = kubectl.runSimple(
+                    List.of(options.kubectl(), "-n", options.namespace(), "get", "pod", podName,
+                            "-o", "jsonpath={.status.conditions[*].message}"),
+                    REAP_TIMEOUT
+            );
+            deletePod(podName);
+            throw new IOException("Sandbox pod " + podName + " did not become ready"
+                    + (detail.isEmpty() ? "" : ": " + detail)
+                    + (describe.output() == null || describe.output().isBlank() ? "" : " (" + oneLine(describe.output()) + ")"));
+        }
+        return podName;
+    }
+
+    /**
+     * The pod manifest. It is a string rather than a client library so the harness keeps its one
+     * dependency-free path to the cluster: whatever {@code kubectl} the image carries is the API this
+     * code speaks.
+     */
+    String podManifest(String podName, String runId, String subPath) {
+        StringBuilder yaml = new StringBuilder(1024);
+        yaml.append("apiVersion: v1\n")
+                .append("kind: Pod\n")
+                .append("metadata:\n")
+                .append("  name: ").append(podName).append('\n')
+                .append("  namespace: ").append(options.namespace()).append('\n')
+                .append("  labels:\n")
+                .append("    app: theharness\n")
+                .append("    ").append(RUN_LABEL).append(": \"").append(labelValueFor(runId)).append("\"\n")
+                .append("spec:\n")
+                .append("  restartPolicy: Never\n")
+                .append("  terminationGracePeriodSeconds: 0\n")
+                // A sandbox runs model-written commands; it must never hold a token for the cluster.
+                .append("  automountServiceAccountToken: false\n")
+                .append("  enableServiceLinks: false\n");
+        if (options.serviceAccount() != null && !options.serviceAccount().isBlank()) {
+            yaml.append("  serviceAccountName: ").append(options.serviceAccount()).append('\n');
+        }
+        if (options.nodeName() != null) {
+            // ReadWriteOnce claim: the pod has to land on the node that already has the volume.
+            yaml.append("  nodeName: ").append(options.nodeName()).append('\n');
+        }
+        yaml.append("  securityContext:\n")
+                .append("    runAsUser: ").append(options.uid()).append('\n')
+                .append("    runAsGroup: ").append(options.uid()).append('\n')
+                .append("    runAsNonRoot: true\n")
+                .append("    seccompProfile:\n")
+                .append("      type: RuntimeDefault\n")
+                .append("  containers:\n")
+                .append("    - name: sandbox\n")
+                .append("      image: ").append(spec.image()).append('\n')
+                .append("      imagePullPolicy: IfNotPresent\n")
+                .append("      command: [\"sleep\", \"infinity\"]\n")
+                .append("      workingDir: ").append(SandboxSpec.WORKSPACE_MOUNT).append('\n')
+                .append("      securityContext:\n")
+                .append("        allowPrivilegeEscalation: false\n")
+                .append("        privileged: false\n")
+                .append("        capabilities:\n")
+                .append("          drop: [\"ALL\"]\n")
+                .append("      resources:\n")
+                .append("        requests:\n")
+                .append("          cpu: \"").append(cpuQuantity(spec.cpus())).append("\"\n")
+                .append("          memory: \"").append(memoryQuantity(spec.memory())).append("\"\n")
+                .append("        limits:\n")
+                .append("          cpu: \"").append(cpuQuantity(spec.cpus())).append("\"\n")
+                .append("          memory: \"").append(memoryQuantity(spec.memory())).append("\"\n")
+                .append("      volumeMounts:\n")
+                .append("        - name: workspace\n")
+                .append("          mountPath: ").append(SandboxSpec.WORKSPACE_MOUNT).append('\n')
+                .append("          subPath: ").append(subPath).append('\n')
+                .append("  volumes:\n")
+                .append("    - name: workspace\n")
+                .append("      persistentVolumeClaim:\n")
+                .append("        claimName: ").append(options.pvcName()).append('\n');
+        return yaml.toString();
+    }
+
+    /** The run's directory inside the claim, as a {@code subPath}. */
+    String workspaceSubPath(Path workspace) {
+        Path absolute = workspace.toAbsolutePath().normalize();
+        if (!absolute.startsWith(options.pvcMount())) {
+            throw new IllegalArgumentException("Workspace " + absolute + " is not under SANDBOX_PVC_MOUNT "
+                    + options.pvcMount() + ", so no sandbox pod can mount it");
+        }
+        return options.pvcMount().relativize(absolute).toString().replace('\\', '/');
+    }
+
+    /** Deterministic, DNS-1123 safe pod name, so a restarted harness adopts the same pod. */
+    static String podNameFor(String runId) {
+        String valid = WorkspaceManager.validateRunId(runId).toLowerCase(Locale.ROOT);
+        String sanitized = POD_SAFE.matcher(valid).replaceAll("-");
+        String suffix = Integer.toHexString(valid.hashCode());
+        int keep = Math.max(1, 63 - "theharness-".length() - 1 - suffix.length());
+        String head = sanitized.length() > keep ? sanitized.substring(0, keep) : sanitized;
+        return ("theharness-" + head + "-" + suffix).replaceAll("-+$", "");
+    }
+
+    static String labelValueFor(String runId) {
+        String valid = WorkspaceManager.validateRunId(runId);
+        String sanitized = LABEL_SAFE.matcher(valid).replaceAll("-");
+        return sanitized.length() > 63 ? sanitized.substring(0, 63) : sanitized;
+    }
+
+    /** {@code 1g}/{@code 512m} to the Kubernetes quantity it means. */
+    static String memoryQuantity(String memory) {
+        String value = memory == null ? "" : memory.trim();
+        if (value.isEmpty()) {
+            return "1Gi";
+        }
+        String lower = value.toLowerCase(Locale.ROOT);
+        if (lower.endsWith("gi")) {
+            return value.substring(0, value.length() - 2) + "Gi";
+        }
+        if (lower.endsWith("mi")) {
+            return value.substring(0, value.length() - 2) + "Mi";
+        }
+        if (lower.endsWith("ki")) {
+            return value.substring(0, value.length() - 2) + "Ki";
+        }
+        if (lower.endsWith("g")) {
+            return value.substring(0, value.length() - 1) + "Gi";
+        }
+        if (lower.endsWith("m")) {
+            return value.substring(0, value.length() - 1) + "Mi";
+        }
+        if (lower.endsWith("k")) {
+            return value.substring(0, value.length() - 1) + "Ki";
+        }
+        return value + "Gi";
+    }
+
+    /** {@code 1.0}/{@code 0.5} to the Kubernetes quantity it means. */
+    static String cpuQuantity(String cpus) {
+        String value = cpus == null ? "" : cpus.trim();
+        if (value.isEmpty()) {
+            return "1";
+        }
+        if (value.endsWith("m")) {
+            return value;
+        }
+        try {
+            double cores = Double.parseDouble(value);
+            if (cores >= 1.0 && cores == Math.rint(cores)) {
+                return String.valueOf((long) cores);
+            }
+            return Math.round(cores * 1000) + "m";
+        } catch (NumberFormatException notANumber) {
+            return value;
+        }
+    }
+
+    private ExecutionResult execInPod(
+            String podName,
+            String shellCommand,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            CancelControl cancelControl
+    ) throws IOException, InterruptedException {
+        String execId = Long.toHexString(System.nanoTime());
+        String pgidFile = "/tmp/.pgid-" + execId;
+        List<String> cmd = execCommand(options.kubectl(), options.namespace(), podName, pgidFile, shellCommand);
+
+        AtomicBoolean killAttempted = new AtomicBoolean(false);
+        Runnable killGroup = () -> {
+            if (!killAttempted.compareAndSet(false, true)) {
+                return;
+            }
+            killProcessGroup(podName, pgidFile);
+        };
+        cancelControl.onCancel(killGroup);
+
+        return kubectl.run(cmd, timeout, onOutputChunk, killGroup, cancelControl::isCancelled);
+    }
+
+    /**
+     * The same process-group trick the Docker backend uses, for the same reason: killing the client
+     * must kill the command, and a timeout must take everything the command started with it.
+     */
+    static List<String> execCommand(String kubectl, String namespace, String podName, String pgidFile, String shellCommand) {
+        return List.of(
+                kubectl, "-n", namespace, "exec", podName, "--",
+                "setsid", "-w", "sh", "-c",
+                "echo $$ > " + pgidFile + "; exec sh -c \"$1\"",
+                "_", shellCommand
+        );
+    }
+
+    private void killProcessGroup(String podName, String pgidFile) {
+        String script = "pgid=$(cat " + pgidFile + " 2>/dev/null); "
+                + "if [ -n \"$pgid\" ]; then "
+                + "kill -TERM -\"$pgid\" 2>/dev/null || true; "
+                + "sleep 0.2; "
+                + "kill -KILL -\"$pgid\" 2>/dev/null || true; "
+                + "fi; rm -f " + pgidFile;
+        try {
+            kubectl.runSimple(
+                    List.of(options.kubectl(), "-n", options.namespace(), "exec", podName, "--", "sh", "-c", script),
+                    KILL_TIMEOUT
+            );
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+        }
+    }
+
+    boolean deletePod(String podName) {
+        if (podName == null || podName.isBlank()) {
+            return false;
+        }
+        try {
+            ExecutionResult removed = kubectl.runSimple(
+                    List.of(options.kubectl(), "-n", options.namespace(), "delete", "pod", podName,
+                            "--ignore-not-found", "--grace-period=0", "--force"),
+                    REAP_TIMEOUT
+            );
+            if (removed.timedOut() || removed.exitCode() != 0) {
+                System.err.println("Could not delete sandbox pod " + podName + ": " + oneLine(removed.output()));
+                return false;
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            System.err.println("Could not delete sandbox pod " + podName + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean isPodUnavailable(ExecutionResult result) {
+        if (result.exitCode() == 0 || result.output() == null) {
+            return false;
+        }
+        String lower = result.output().toLowerCase(Locale.ROOT);
+        return lower.contains("not found")
+                || lower.contains("is not running")
+                || lower.contains("unable to upgrade connection")
+                || lower.contains("container not found")
+                || lower.contains("error from server (notfound)");
+    }
+
+    private static String oneLine(String output) {
+        if (output == null) {
+            return "";
+        }
+        String flat = output.trim().replaceAll("\\s+", " ");
+        return flat.length() > 400 ? flat.substring(0, 400) + "..." : flat;
+    }
+
+    static ExecutionResult runKubectl(
+            List<String> command,
+            Duration timeout,
+            Consumer<String> onOutputChunk,
+            Runnable onKill,
+            BooleanSupplier isCancelled
+    ) throws IOException, InterruptedException {
+        return SandboxProcess.run(command, timeout, onOutputChunk, onKill, isCancelled);
+    }
+}

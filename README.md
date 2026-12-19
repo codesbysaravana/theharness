@@ -273,7 +273,10 @@ run stops, which is the same moment it gives its global slot back.
 
 - `deploy/eks/cluster.yaml` is the eksctl cluster spec: cluster `theharness` in `ap-south-1`, a VPC with no NAT gateway and nodes in public subnets, one managed node group of two `t3.large`, the EBS CSI driver, and a Pod Identity role that lets the collector write to X-Ray.
 - `deploy/eks/storageclass.yaml` is the default encrypted `gp3` class.
-- `deploy/helm/theharness` is the chart for the two services: one harness pod with a privileged `dind` sidecar, in which the sandboxes run (the harness reaches that daemon through a Unix socket inside the pod, and the sandbox bind mounts name paths in the sidecar's view of the volume), two auth pods, a ServiceMonitor that scrapes `/metrics` every 15s, and the Grafana dashboard.
+- `deploy/helm/theharness` is the chart for the services: the harness (`harness.replicas`, default 1), two auth pods, an optional console, a ServiceMonitor that scrapes `/metrics` every 15s, and the Grafana dashboard. Which sandbox backend it installs is `sandbox.backend`:
+  - `docker` (default): one harness pod with a privileged `dind` sidecar, in which the sandboxes run. The harness reaches that daemon through a Unix socket inside the pod, and the sandbox bind mounts name paths in the sidecar's view of the volume. This is the box shape.
+  - `kubernetes`: one pod per run, created and exec'd through the API. No daemon, no privileged container, no socket; the cluster schedules the sandbox. The chart then also installs a ServiceAccount with a Role scoped to the namespace (pods, pods/exec, pods/log, pods/status), a default-deny NetworkPolicy for sandbox pods, and the claim they mount at `/workspace`. `SANDBOX_PVC_MOUNT` is where the harness has the same claim, so a workspace path here is a `subPath` there. A sandbox pod is pinned to the harness pod's node, because a ReadWriteOnce claim is only mountable from one node; across nodes, use a ReadWriteMany claim or one claim per pod with the S3 snapshots as the shared truth, since a replica hydrates a workspace at the start of a turn.
+- `deploy/kind/` is the free path: one kind cluster on one machine, two harness replicas, Postgres and Redis in the cluster, and the console on a NodePort. `deploy/kind/up.sh` builds the images, loads them into the node and installs the chart; `deploy/kind/README.md` lists what to check, including the checks that only pass if the distributed code is right (a run started on one replica and streamed from the other, a cap that is global rather than per pod, a run that resumes on the other replica).
 - `deploy/helm/observability/*.yaml` are values files for kube-prometheus-stack, Tempo and the OpenTelemetry collector.
 - `deploy/eks/trace-probe.yaml` is a Job that calls `GET /runs` three times with a token signed for a session that does not exist, so the harness asks auth to validate it and auth answers `401`: three traces that span both services.
 
@@ -378,6 +381,13 @@ Read from the environment first, then from a `.env` at the repo root.
 | `GIT_PUSH_TOKEN` | none | The token `git_push` authenticates with. Unset means every push is refused |
 | `GIT_PUSH_ALLOWED_REMOTES` | none | Where `git_push` may push, comma separated. An entry is `host` (any repository on that host), `host/owner` (any repository of that owner), `host/owner/repo` (that repository), `*.host` for subdomains, for example `github.com/codesbysaravana/theharness`, or a literal prefix such as a `file:` URL for a remote that is not on the network. **Unset refuses every push**, even with `GIT_PUSH_TOKEN` set: a token with no allowlist is one `git remote add` away from a run handing it to whatever host a cloned repository names |
 | `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
+| `SANDBOX_BACKEND` | `docker` | Where a command runs: `docker` (one container per run through `DOCKER_HOST`) or `kubernetes` (one pod per run, created and exec'd through `kubectl`) |
+| `SANDBOX_NAMESPACE` | `theharness` | Namespace the sandbox pods are created in |
+| `SANDBOX_PVC` | `harness-data` | Claim the run workspaces live on, mounted in the harness and in every sandbox pod |
+| `SANDBOX_PVC_MOUNT` | `/data` | Where that claim is mounted in the harness pod, so a workspace path becomes a `subPath` |
+| `SANDBOX_NODE_NAME` | unset | The node this harness pod is on, from the downward API. A sandbox pod is pinned to it, because a ReadWriteOnce claim is only mountable from one node |
+| `SANDBOX_POD_READY_SECONDS` | `120` | How long a sandbox pod may take to become Ready before the tool call fails |
+| `SANDBOX_SERVICE_ACCOUNT` | none | Service account a sandbox pod runs as. It never gets a token either way |
 | `SANDBOX_IMAGE_STORE` | `~/.cache/theharness/images` | Where `sandbox/build.sh --save` writes the image tarball, and where startup loads it from when the image is missing |
 | `SANDBOX_BUILD_DIR` | `sandbox` | The directory holding the Dockerfile, used only when the image is missing and no tarball exists |
 | `SANDBOX_IMAGE_ENSURE` | `true` | `false` skips the image check at startup |

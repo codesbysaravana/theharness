@@ -1,0 +1,48 @@
+{{- if eq .Values.sandbox.backend "kubernetes" }}
+# A sandbox runs commands a model wrote. By default it can reach nothing: no ingress, and no egress
+# at all, which is the Kubernetes form of SANDBOX_NETWORK=none. A run that needs the network (a git
+# clone, a package install) gets the second policy instead, and even then it cannot reach the
+# cluster's own network ranges or the instance metadata service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-deny-all
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: theharness
+  policyTypes: [Ingress, Egress]
+---
+{{- if .Values.sandbox.networkEnabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-egress
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: theharness
+  policyTypes: [Egress]
+  egress:
+    # DNS, or nothing resolves and every tool call fails with a confusing error.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.169.254/32
+{{- end }}
+{{- end }}

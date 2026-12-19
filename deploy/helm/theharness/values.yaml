@@ -13,6 +13,33 @@ otel:
   endpoint: http://otel-collector.observability.svc.cluster.local:4318
   environment: eks
 
+# Where sandbox commands run.
+#   docker     - one container per run inside the privileged dind sidecar. The box shape, one pod.
+#   kubernetes - one pod per run, created and exec'd through the API. No daemon, no privileged
+#                container, and sandboxes are scheduled by the cluster. Needs the sandbox image in a
+#                registry the nodes can pull from.
+sandbox:
+  backend: docker
+  # Defaults to <registry>/theharness/sandbox:<tag>.
+  image: ""
+  # The service account sandbox pods run as. They never get a token either way.
+  serviceAccount: harness
+  # SANDBOX_NETWORK=bridge: sandboxes may reach the internet. False keeps the default-deny policy.
+  networkEnabled: false
+
+# The web console. Off by default: the box serves it from nginx, and a cluster can turn it on when
+# the build is in the registry (web/Dockerfile).
+console:
+  enabled: false
+  replicas: 1
+  service:
+    type: ClusterIP
+    # Only used when type is NodePort: a fixed port is easier to open in a security group.
+    nodePort: 0
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 192Mi}
+
 auth:
   replicas: 2
   resources:
@@ -20,16 +47,23 @@ auth:
     limits: {memory: 768Mi}
 
 harness:
+  # More than one needs the distributed stores switched on in the secret: RUN_STORE=postgres,
+  # RUN_LEASE_STORE=redis, RUN_ADMISSION_STORE=redis, REDIS_URI, DATABASE_URI, and S3_WORKSPACE_BUCKET
+  # for the workspace snapshots a replica hydrates at the start of a turn.
+  replicas: 1
+  # Recreate for a ReadWriteOnce claim (see templates/harness.yaml); RollingUpdate for ReadWriteMany.
+  strategy: Recreate
   storage:
     size: 30Gi
     storageClass: gp3
+    accessMode: ReadWriteOnce
   # Settings that differ from the box. Everything secret comes from envSecret.
   env:
-    # SANDBOX_MEMORY keeps its 1g default and every sandbox runs inside the dind container below, so
-    # this is what keeps them inside that container's limit: 3 x 1 GiB is 3 GiB of sandboxes in a
-    # 4608Mi cgroup, which leaves about 1.5 GiB for dockerd, containerd and the first sandbox image
-    # build. At 4 the sandboxes alone are 4 GiB of the 4.5 GiB, and under load the OOM killer picks the
-    # daemon, which takes every sandbox with it.
+    # SANDBOX_MEMORY keeps its 1g default. With the docker backend every sandbox runs inside the dind
+    # container below, so this is what keeps them inside that container's limit: 3 x 1 GiB is 3 GiB of
+    # sandboxes in a 4608Mi cgroup, which leaves about 1.5 GiB for dockerd, containerd and the first
+    # sandbox image build. With the kubernetes backend each sandbox has its own pod and its own limit,
+    # so the node's capacity is the only ceiling.
     MAX_SANDBOX_CONTAINERS: "3"
   resources:
     requests: {cpu: 250m, memory: 512Mi}

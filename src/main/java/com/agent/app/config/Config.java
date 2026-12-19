@@ -95,6 +95,61 @@ public class Config {
     }
 
     /**
+     * Where sandbox commands run: {@code docker} (one container per run through the daemon at
+     * DOCKER_HOST) or {@code kubernetes} (one pod per run, created through kubectl in this pod's
+     * namespace). The Kubernetes backend needs SANDBOX_PVC, SANDBOX_NAMESPACE and the RBAC in
+     * deploy/helm/theharness to be able to create and exec into pods.
+     */
+    public static String getSandboxBackend() {
+        return getOrDefault("SANDBOX_BACKEND", "docker").trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** The namespace sandbox pods are created in: the one the harness runs in, by default. */
+    public static String getSandboxNamespace() {
+        return getOrDefault("SANDBOX_NAMESPACE", "theharness");
+    }
+
+    /**
+     * The service account a sandbox pod runs as. Empty means the namespace's default one; the pod
+     * never gets a token either way, because a sandbox runs model-written commands.
+     */
+    public static String getSandboxServiceAccount() {
+        String value = get("SANDBOX_SERVICE_ACCOUNT");
+        return value == null ? "" : value.trim();
+    }
+
+    /** The claim holding the run workspaces, mounted in the harness and in every sandbox pod. */
+    public static String getSandboxPvcName() {
+        return getOrDefault("SANDBOX_PVC", "harness-data");
+    }
+
+    /** Where that claim is mounted in the harness pod, so a workspace path can become a subPath. */
+    public static java.nio.file.Path getSandboxPvcMount() {
+        String value = get("SANDBOX_PVC_MOUNT");
+        return java.nio.file.Path.of(value == null || value.isBlank() ? "/data" : value.trim());
+    }
+
+    /**
+     * The node this harness pod runs on, set from the downward API. A sandbox pod is pinned to it,
+     * because a ReadWriteOnce claim is only mountable from the node that already has it.
+     */
+    public static String getSandboxNodeName() {
+        String value = get("SANDBOX_NODE_NAME");
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    public static String getSandboxKubectl() {
+        return getOrDefault("SANDBOX_KUBECTL", "kubectl");
+    }
+
+    /** How long a sandbox pod may take to become Ready before the tool call fails. */
+    public static java.time.Duration getSandboxWait() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("SANDBOX_POD_READY_SECONDS", get("SANDBOX_POD_READY_SECONDS"), 120L)
+        );
+    }
+
+    /**
      * Where prebuilt sandbox image tarballs live. {@code sandbox/build.sh --save} writes them here, and
      * the harness loads one when the image is missing instead of building it again.
      */

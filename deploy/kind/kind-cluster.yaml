@@ -1,0 +1,13 @@
+# kind create cluster --config deploy/kind/kind-cluster.yaml
+# One node is enough for the whole local proof: two harness replicas share a ReadWriteOnce claim,
+# which is only mountable from one node, so both pods and every sandbox pod land here. The console is
+# a NodePort, published on the host so a browser can reach it at http://localhost:8080.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: theharness
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8080
+        protocol: TCP
