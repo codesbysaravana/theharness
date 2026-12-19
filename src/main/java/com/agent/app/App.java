@@ -23,6 +23,8 @@ import com.agent.app.handlers.OpenaiHandler;
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
+import com.agent.app.runs.PostgresDataSource;
+import com.agent.app.runs.PostgresRunStore;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
@@ -73,6 +75,7 @@ public class App {
     static final Duration WORKSPACE_PRUNE_INTERVAL = Duration.ofHours(1);
 
     public static void main(String[] args) throws IOException {
+        System.setProperty("java.net.preferIPv4Stack", "true");
         MetricsServer.start();
 
         WorkspaceManager workspaces = new WorkspaceManager();
@@ -95,7 +98,21 @@ public class App {
         }
         tools.register(DockerCommandTool.create(sandboxSpec, sandboxExecutor, workspaces));
 
-        RunStore runStore = new FileRunStore();
+        PostgresDataSource postgresDataSource = null;
+        RunStore runStore;
+        if ("postgres".equals(Config.getRunStoreMode())) {
+            String dbUri = Config.getDatabaseUri();
+            if (dbUri == null || dbUri.isBlank()) {
+                throw new IllegalStateException("RUN_STORE=postgres requires DATABASE_URI or SUPABASE_BACKEND_URI");
+            }
+            postgresDataSource = new PostgresDataSource(dbUri);
+            postgresDataSource.ensureSchema();
+            runStore = new PostgresRunStore(postgresDataSource.dataSource());
+            System.out.println("RunStore: Postgres (instance=" + Config.getInstanceId() + ")");
+        } else {
+            runStore = new FileRunStore();
+            System.out.println("RunStore: FileRunStore");
+        }
         ConversationStore conversationStore = new FileConversationStore(Config.getConversationStoreDir());
         reapOrphanedSandboxes(runStore, sandboxExecutor);
         migrateLegacyRuns(runStore, conversationStore, workspaces);
@@ -179,6 +196,9 @@ public class App {
         } finally {
             workspacePruner.shutdownNow();
             sandboxExecutor.close();
+            if (postgresDataSource != null) {
+                postgresDataSource.close();
+            }
             workerGroup.shutdownGracefully();
             bossGroup.shutdownGracefully();
         }
@@ -234,14 +254,22 @@ public class App {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
                 long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
                 if (nowMillis - heartbeat >= staleTimeoutMs) {
-                    HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_INTERRUPTED,
-                            java.time.Duration.ofMillis(Math.max(0L, nowMillis - record.startedAt)));
-                    record.status = RunStatus.INTERRUPTED;
-                    record.endedAt = nowMillis;
-                    if (record.error == null || record.error.isBlank()) {
-                        record.error = "Run interrupted after stale heartbeat";
+                    try (RunStore.RunLock ignored = runStore.acquireLock(record.runId)) {
+                        RunRecord latest = runStore.load(record.runId).orElse(record);
+                        long latestHeartbeat = latest.lastHeartbeatAt > 0L ? latest.lastHeartbeatAt : latest.startedAt;
+                        if ((latest.status == RunStatus.IN_PROGRESS || latest.status == RunStatus.RUNNING)
+                                && nowMillis - latestHeartbeat >= staleTimeoutMs) {
+                            HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_INTERRUPTED,
+                                    java.time.Duration.ofMillis(Math.max(0L, nowMillis - latest.startedAt)));
+                            latest.status = RunStatus.INTERRUPTED;
+                            latest.endedAt = nowMillis;
+                            if (latest.error == null || latest.error.isBlank()) {
+                                latest.error = "Run interrupted after stale heartbeat";
+                            }
+                            runStore.save(latest);
+                        }
+                    } catch (IllegalStateException ignoredLockedByLiveInstance) {
                     }
-                    runStore.save(record);
                 }
             }
         }

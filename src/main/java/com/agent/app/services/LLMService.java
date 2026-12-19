@@ -497,7 +497,7 @@ public class LLMService {
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
         releaseSandbox(record);
-        trace.emit(record, trace.error("run cancelled", record.error));
+        trace.emit(record, trace.error(record.step + 1, "run cancelled", record.error));
         trace.save(record);
         recordTurnOutcome(record);
         return record;
@@ -725,7 +725,7 @@ public class LLMService {
             record.endedAt = clock.millis();
             recordFinish(HarnessMetrics.OUTCOME_FAILED, record);
             releaseSandbox(record);
-            trace.emit(record, trace.error("run failed", e.getMessage()));
+            trace.emit(record, trace.error(record.step + 1, "run failed", e.getMessage()));
             trace.save(record);
             recordTurnOutcome(record);
             throw e;
@@ -743,7 +743,7 @@ public class LLMService {
 
     private RunResult failCancelled(RunRecord record) {
         releaseSandbox(record);
-        trace.emit(record, trace.error("run cancelled", "Run cancelled by user"));
+        trace.emit(record, trace.error(record.step + 1, "run cancelled", "Run cancelled by user"));
         record.status = RunStatus.CANCELLED;
         record.error = "Run cancelled by user";
         record.endedAt = clock.millis();
@@ -817,7 +817,7 @@ public class LLMService {
                 if (record.firstToolCallAt == 0L) {
                     record.firstToolCallAt = toolStart;
                 }
-                ToolOutcome outcome = runTool(record, call.name(), call.arguments(), active);
+                ToolOutcome outcome = runTool(record, call.callId(), call.name(), call.arguments(), active);
                 long toolLatencyMs = Math.max(0L, clock.millis() - toolStart);
                 result = outcome.output();
                 failed = outcome.failed() || active.cancelled.get();
@@ -849,12 +849,12 @@ public class LLMService {
         return outputs;
     }
 
-    private ToolOutcome runTool(RunRecord record, String name, String rawArgs, ActiveRun active) {
+    private ToolOutcome runTool(RunRecord record, String callId, String name, String rawArgs, ActiveRun active) {
         Tool tool = toolRegistry.get(name);
         if (tool == null) {
             return new ToolOutcome("Unknown tool: " + name, true);
         }
-        TraceRecorder.StdoutBatcher stdoutBatcher = trace.stdoutBatcher(record);
+        TraceRecorder.StdoutBatcher stdoutBatcher = trace.stdoutBatcher(record, callId);
         try {
             JsonNode args = (rawArgs == null || rawArgs.isBlank())
                     ? mapper.createObjectNode()

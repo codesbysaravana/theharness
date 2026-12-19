@@ -31,7 +31,7 @@ final class TraceRecorder {
     TraceEvent step(int stepNumber) {
         return new TraceEvent(
                 clock.millis(),
-                "ev-step-" + stepNumber + "-" + System.nanoTime(),
+                "ev-step-" + stepNumber,
                 "step",
                 0,
                 "step " + stepNumber,
@@ -43,7 +43,7 @@ final class TraceRecorder {
     TraceEvent request(int stepNumber, String meta, long latencyMs, Integer tokensIn, Integer tokensOut) {
         return new TraceEvent(
                 clock.millis(),
-                "ev-req-" + stepNumber + "-" + System.nanoTime(),
+                "ev-req-" + stepNumber,
                 "request",
                 1,
                 "POST /v1/responses",
@@ -62,7 +62,7 @@ final class TraceRecorder {
     TraceEvent message(int stepNumber) {
         return new TraceEvent(
                 clock.millis(),
-                "ev-msg-" + stepNumber + "-" + System.nanoTime(),
+                "ev-msg-" + stepNumber,
                 "message",
                 2,
                 "output_text",
@@ -72,9 +72,14 @@ final class TraceRecorder {
 
     /** The run ended badly, with the line the reader sees. */
     TraceEvent error(String label, String message) {
+        return error(0, label, message);
+    }
+
+    TraceEvent error(int stepNumber, String label, String message) {
+        String kindTag = (label == null || label.isBlank()) ? "error" : label.trim().replaceAll("[^a-zA-Z0-9]+", "-");
         return new TraceEvent(
                 clock.millis(),
-                "ev-err-" + System.nanoTime(),
+                "ev-err-" + stepNumber + "-" + kindTag,
                 "error",
                 0,
                 label,
@@ -134,16 +139,23 @@ final class TraceRecorder {
 
     /** Collects a tool's output and emits it in batches rather than once per line. */
     StdoutBatcher stdoutBatcher(RunRecord record) {
-        return new StdoutBatcher(record);
+        return stdoutBatcher(record, "tool");
+    }
+
+    StdoutBatcher stdoutBatcher(RunRecord record, String callId) {
+        return new StdoutBatcher(record, callId);
     }
 
     final class StdoutBatcher {
         private final RunRecord record;
+        private final String callId;
         private final StringBuilder pending = new StringBuilder();
         private long lastFlushMs = 0L;
+        private int chunkSeq = 0;
 
-        StdoutBatcher(RunRecord record) {
+        StdoutBatcher(RunRecord record, String callId) {
             this.record = record;
+            this.callId = (callId != null && !callId.isBlank()) ? callId : "tool";
         }
 
         void append(String chunk) {
@@ -170,7 +182,7 @@ final class TraceRecorder {
             lastFlushMs = now;
             emit(record, new TraceEvent(
                     clock.millis(),
-                    "ev-stdout-" + System.nanoTime(),
+                    "ev-stdout-" + callId + "-" + (chunkSeq++),
                     "stdout",
                     3,
                     "stdout",

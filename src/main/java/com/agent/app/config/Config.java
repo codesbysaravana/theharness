@@ -11,6 +11,7 @@ public class Config {
 
     private static final Map<String, String> DOT_ENV = loadDotEnv(Path.of(".env"));
     private static final String DEFAULT_AUTH_SERVICE_URL = "http://localhost:8081";
+    private static final String DEFAULT_INSTANCE_ID = buildDefaultInstanceId();
 
     public static String getOpenAiApiKey() {
         String key = get("OPENAI_API_KEY");
@@ -355,6 +356,41 @@ public class Config {
         );
     }
 
+    public static String getDatabaseUri() {
+        String uri = get("SUPABASE_BACKEND_URI");
+        if (uri == null || uri.isBlank()) {
+            uri = get("DATABASE_URI");
+        }
+        return (uri != null && !uri.isBlank()) ? uri.trim() : null;
+    }
+
+    public static String getRunStoreMode() {
+        String mode = get("RUN_STORE");
+        if (mode != null && !mode.isBlank()) {
+            return mode.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        return getDatabaseUri() != null ? "postgres" : "file";
+    }
+
+    public static java.time.Duration getRunLeaseTtl() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("RUN_LEASE_TTL_SECONDS", get("RUN_LEASE_TTL_SECONDS"), 30L)
+        );
+    }
+
+    public static String getInstanceId() {
+        return getOrDefault("INSTANCE_ID", DEFAULT_INSTANCE_ID);
+    }
+
+    private static String buildDefaultInstanceId() {
+        String host = "harness";
+        try {
+            host = java.net.InetAddress.getLocalHost().getHostName();
+        } catch (Exception ignored) {
+        }
+        return host + "-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+    }
+
     public static long getStaleRunTimeoutMs() {
         return parsePositiveLong("RUN_STALE_TIMEOUT_MS", get("RUN_STALE_TIMEOUT_MS"), 60_000L);
     }
@@ -453,7 +489,14 @@ public class Config {
                 if (line.isEmpty() || line.startsWith("#")) continue;
                 int eq = line.indexOf('=');
                 if (eq > 0) {
-                    env.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+                    String key = line.substring(0, eq).trim();
+                    String val = line.substring(eq + 1).trim();
+                    if ((val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("'") && val.endsWith("'"))) {
+                        if (val.length() >= 2) {
+                            val = val.substring(1, val.length() - 1);
+                        }
+                    }
+                    env.put(key, val);
                 }
             }
         } catch (IOException e) {

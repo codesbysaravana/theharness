@@ -20,11 +20,12 @@ class ConfigTest {
     @Test
     void loadsEnvFile() throws IOException {
         Path envFile = tempDir.resolve(".env");
-        Files.writeString(envFile, "# comment\nOPENAI_API_KEY=sk-test-123\n");
+        Files.writeString(envFile, "# comment\nOPENAI_API_KEY=sk-test-123\nDATABASE_URI=\"postgresql://u:p@host:6543/db\"\n");
 
         Map<String, String> parsed = Config.loadDotEnv(envFile);
 
         assertEquals("sk-test-123", parsed.get("OPENAI_API_KEY"));
+        assertEquals("postgresql://u:p@host:6543/db", parsed.get("DATABASE_URI"));
     }
 
     @Test

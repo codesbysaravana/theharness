@@ -1078,6 +1078,14 @@ class LLMServiceTest {
         RunRecord reloaded = store.load("run-stream").orElseThrow();
         assertEquals(35, reloaded.totalTokens);
         assertTrue(reloaded.events.stream().anyMatch(ev -> "stdout".equals(ev.kind())));
+        List<String> nonStdoutIds = reloaded.events.stream()
+                .map(RunRecord.TraceEvent::id)
+                .filter(id -> !id.startsWith("ev-stdout-"))
+                .toList();
+        assertEquals(List.of("ev-step-1", "ev-req-1", "ev-tool-c1", "ev-step-2", "ev-req-2", "ev-msg-2"), nonStdoutIds);
+        assertTrue(reloaded.events.stream()
+                .filter(ev -> "stdout".equals(ev.kind()))
+                .allMatch(ev -> ev.id().startsWith("ev-stdout-c1-")));
     }
 
     @Test
