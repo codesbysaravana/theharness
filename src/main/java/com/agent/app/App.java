@@ -356,10 +356,15 @@ public class App {
             long staleTimeoutMs,
             java.util.function.ToIntFunction<Set<String>> orphanSweeper
     ) {
+        java.util.Set<String> liveRunIds = new java.util.HashSet<>();
         for (RunRecord record : runStore.listAll()) {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
                 long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
-                if (nowMillis - heartbeat >= staleTimeoutMs) {
+                if (nowMillis - heartbeat < staleTimeoutMs) {
+                    // Its heartbeat is fresh, so it may be running right now in another replica. The
+                    // sandbox for it belongs to that replica, not to this process's leftovers.
+                    liveRunIds.add(record.runId);
+                } else {
                     try (RunStore.RunLock ignored = runStore.acquireLock(record.runId)) {
                         RunRecord latest = runStore.load(record.runId).orElse(record);
                         long latestHeartbeat = latest.lastHeartbeatAt > 0L ? latest.lastHeartbeatAt : latest.startedAt;
@@ -379,7 +384,7 @@ public class App {
                 }
             }
         }
-        int reaped = orphanSweeper.applyAsInt(Set.of());
+        int reaped = orphanSweeper.applyAsInt(java.util.Set.copyOf(liveRunIds));
         if (reaped > 0) {
             System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
         }
