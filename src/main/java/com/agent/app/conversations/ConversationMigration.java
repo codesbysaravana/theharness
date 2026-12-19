@@ -101,7 +101,7 @@ public final class ConversationMigration {
 
             run.conversationId = conversation.conversationId;
             run.turnId = turn.turnId();
-            runStore.save(run);
+            runStore.saveSystem(run);
         }
         return new Result(created, moved, scanned);
     }

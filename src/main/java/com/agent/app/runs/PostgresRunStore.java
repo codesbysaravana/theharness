@@ -463,6 +463,7 @@ public class PostgresRunStore implements RunStore {
         }
     }
 
+    @Override
     public void clearCancelRequest(String runId, long fencingToken) {
         requireRunId(runId);
         long epoch = requireValidToken(runId, fencingToken);
@@ -473,6 +474,29 @@ public class PostgresRunStore implements RunStore {
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to clear cancel request for run: " + runId, e);
+        }
+    }
+
+    @Override
+    public void saveSystem(RunRecord record) {
+        Objects.requireNonNull(record, "record must not be null");
+        requireRunId(record.runId);
+        try (Connection conn = dataSource.getConnection()) {
+            // A system write belongs to no worker, so it carries the epoch already on the row. That
+            // satisfies the fence without advancing it, so it can neither be refused nor fence out a
+            // writer that is holding the lease right now.
+            saveWithEpoch(conn, record, currentWriterEpoch(conn, record.runId), clock.millis());
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to save run record: " + record.runId, e);
+        }
+    }
+
+    private long currentWriterEpoch(Connection conn, String runId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(READ_EPOCH_FLOOR_SQL)) {
+            ps.setString(1, runId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+            }
         }
     }
 

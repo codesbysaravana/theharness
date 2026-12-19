@@ -25,6 +25,16 @@ public interface RunStore {
 
     void save(RunRecord record);
 
+    /**
+     * Writes a record that no worker owns: startup repair, the legacy-run migration, anything the
+     * harness does on its own behalf. A store that fences its writes still accepts this one, because
+     * there is no lease to hold and no epoch to be fenced by. A store that does not fence ignores the
+     * difference between the two.
+     */
+    default void saveSystem(RunRecord record) {
+        save(record);
+    }
+
     default long saveWithCursor(RunRecord record) {
         save(record);
         return 0L;
@@ -46,6 +56,13 @@ public interface RunStore {
     }
 
     default void requestCancel(String runId, long nowMillis) {}
+
+    /**
+     * Clears a cancel request once a worker has taken the run back. Only a store that records the
+     * request has anything to clear; the token is the worker's own, so a stale worker cannot clear
+     * another one's.
+     */
+    default void clearCancelRequest(String runId, long fencingToken) {}
 
     default boolean isCancelRequested(String runId) {
         return false;

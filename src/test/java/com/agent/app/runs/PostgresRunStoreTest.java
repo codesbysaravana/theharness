@@ -242,6 +242,56 @@ class PostgresRunStoreTest {
         }
     }
 
+    @Test
+    void saveSystemWritesWithoutALeaseAndLeavesTheFenceWhereItIs() throws Exception {
+        Assumptions.assumeTrue("true".equals(System.getProperty("test.postgres")),
+                "Set -Dtest.postgres=true to run against live Supabase Postgres");
+        String uri = Config.getDatabaseUri();
+        Assumptions.assumeTrue(uri != null && !uri.isBlank(), "DATABASE_URI / SUPABASE_BACKEND_URI not set");
+
+        String runId = "pg-sys-" + UUID.randomUUID();
+        try (PostgresDataSource ds = new PostgresDataSource(uri)) {
+            ds.ensureSchema();
+            PostgresRunStore store = new PostgresRunStore(
+                    ds.dataSource(), Duration.ofSeconds(10), "inst-sys", Clock.systemUTC());
+            try {
+                RunRecord rec = new RunRecord(runId, "written by the harness, not by a worker");
+                rec.status = RunStatus.IN_PROGRESS;
+                rec.startedAt = 1L;
+
+                // No lease held: the fenced write is refused, the system write is not.
+                assertThrows(FencedRunException.class, () -> store.save(rec));
+                store.saveSystem(rec);
+                assertEquals(RunStatus.IN_PROGRESS, store.load(runId).orElseThrow().status);
+
+                // A system write over an existing row does not advance the epoch, so a worker that
+                // holds the lease keeps it.
+                RunRecord loaded = store.load(runId).orElseThrow();
+                loaded.status = RunStatus.INTERRUPTED;
+                loaded.endedAt = 2L;
+                store.saveSystem(loaded);
+                RunRecord after = store.load(runId).orElseThrow();
+                assertEquals(RunStatus.INTERRUPTED, after.status);
+                assertEquals(2L, after.endedAt);
+
+                try (RunStore.RunLock lock = store.acquireLock(runId)) {
+                    assertTrue(lock.fencingToken() > 0L, "a worker can still take the lease after a system write");
+                }
+            } finally {
+                try (Connection c = ds.dataSource().getConnection()) {
+                    try (PreparedStatement p1 = c.prepareStatement("DELETE FROM runs WHERE run_id = ?")) {
+                        p1.setString(1, runId);
+                        p1.executeUpdate();
+                    }
+                    try (PreparedStatement p2 = c.prepareStatement("DELETE FROM run_leases WHERE run_id = ?")) {
+                        p2.setString(1, runId);
+                        p2.executeUpdate();
+                    }
+                }
+            }
+        }
+    }
+
     private static Clock fixedClock(AtomicLong millis) {
         return new Clock() {
             @Override public ZoneId getZone() { return ZoneId.of("UTC"); }
