@@ -11,7 +11,6 @@ import com.agent.app.conversations.Turn;
 import com.agent.app.runs.FencedRunException;
 import com.agent.app.runs.InMemoryRunStore;
 import com.agent.app.runs.LeaseConflictException;
-import com.agent.app.runs.PostgresRunStore;
 import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunRecord.ToolCall;
@@ -787,9 +786,7 @@ public class LLMService {
                 return new RunResult(record.runId, record.finalResponse);
             }
 
-            if (runStore instanceof PostgresRunStore pgStore) {
-                pgStore.clearCancelRequest(runId, lock.fencingToken());
-            }
+            runStore.clearCancelRequest(runId, lock.fencingToken());
             hydrateWorkspace(record);
             return continueRun(record, retryRunning, lock);
         }
