@@ -159,6 +159,8 @@ public class App {
                     Config.getS3WorkspacePrefix(),
                     Config.getAwsRegion(),
                     Config.getS3Endpoint(),
+                    Config.getAwsAccessKeyId(),
+                    Config.getAwsSecretAccessKey(),
                     Config.getWorkspaceSnapshotMaxBytes()
             );
             System.out.println("WorkspaceSnapshots: S3 (bucket=" + s3Bucket + ", prefix=" + Config.getS3WorkspacePrefix() + ")");

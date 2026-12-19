@@ -3,6 +3,8 @@ package com.agent.app.workspace;
 import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.runs.FencedRunException;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -64,8 +66,21 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
             String endpointOverride,
             long maxSnapshotBytes
     ) {
+        this(dataSource, bucket, prefix, region, endpointOverride, null, null, maxSnapshotBytes);
+    }
+
+    public S3WorkspaceSnapshotStore(
+            DataSource dataSource,
+            String bucket,
+            String prefix,
+            String region,
+            String endpointOverride,
+            String accessKeyId,
+            String secretAccessKey,
+            long maxSnapshotBytes
+    ) {
         this(
-                new AwsS3ObjectStorage(bucket, region, endpointOverride),
+                new AwsS3ObjectStorage(bucket, region, endpointOverride, accessKeyId, secretAccessKey),
                 new PostgresPointerStore(dataSource),
                 prefix,
                 maxSnapshotBytes
@@ -172,7 +187,13 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
         private final S3Client s3;
         private final String bucket;
 
-        AwsS3ObjectStorage(String bucket, String region, String endpointOverride) {
+        AwsS3ObjectStorage(
+                String bucket,
+                String region,
+                String endpointOverride,
+                String accessKeyId,
+                String secretAccessKey
+        ) {
             if (bucket == null || bucket.isBlank()) {
                 throw new IllegalArgumentException("S3_WORKSPACE_BUCKET must not be blank");
             }
@@ -180,6 +201,11 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
             S3ClientBuilder builder = S3Client.builder()
                     .httpClientBuilder(UrlConnectionHttpClient.builder())
                     .region(Region.of((region == null || region.isBlank()) ? "ap-south-1" : region.trim()));
+            if (accessKeyId != null && !accessKeyId.isBlank()
+                    && secretAccessKey != null && !secretAccessKey.isBlank()) {
+                builder.credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create(accessKeyId.trim(), secretAccessKey.trim())));
+            }
             if (endpointOverride != null && !endpointOverride.isBlank()) {
                 builder.endpointOverride(URI.create(endpointOverride.trim())).forcePathStyle(true);
             }

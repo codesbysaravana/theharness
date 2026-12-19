@@ -224,4 +224,70 @@ class S3WorkspaceSnapshotStoreTest {
             }
         }
     }
+
+    @Test
+    void liveAwsS3AndSupabaseCrossBoxSnapshotRoundTrip() throws Exception {
+        Assumptions.assumeTrue("true".equals(System.getProperty("test.s3")),
+                "Set -Dtest.s3=true to run against live AWS S3");
+        String bucket = Config.getS3WorkspaceBucket();
+        String uri = Config.getDatabaseUri();
+        Assumptions.assumeTrue(bucket != null && !bucket.isBlank(), "S3_WORKSPACE_BUCKET not set");
+        Assumptions.assumeTrue(uri != null && !uri.isBlank(), "DATABASE_URI / SUPABASE_BACKEND_URI not set");
+
+        String convId = "conv-s3-it-" + UUID.randomUUID();
+        String runId1 = "run-s3-1-" + UUID.randomUUID();
+        String runId2 = "run-s3-2-" + UUID.randomUUID();
+
+        try (PostgresDataSource ds = new PostgresDataSource(uri);
+             S3WorkspaceSnapshotStore snapshots = new S3WorkspaceSnapshotStore(
+                     ds.dataSource(),
+                     bucket,
+                     "test-snapshots/",
+                     Config.getAwsRegion(),
+                     Config.getS3Endpoint(),
+                     Config.getAwsAccessKeyId(),
+                     Config.getAwsSecretAccessKey(),
+                     Config.getWorkspaceSnapshotMaxBytes()
+             )) {
+            ds.ensureSchema();
+            PostgresConversationStore convStore = new PostgresConversationStore(ds.dataSource());
+            PostgresRunStore runStore = new PostgresRunStore(ds.dataSource());
+
+            try {
+                convStore.save(new ConversationRecord(convId, "u1", "live s3 test", 1_000L));
+                try (RunStore.RunLock lock1 = runStore.acquireLock(runId1)) {
+                    RunRecord r1 = new RunRecord(runId1, "turn 1");
+                    r1.conversationId = convId;
+                    runStore.saveWithCursor(r1, lock1.fencingToken());
+
+                    Path boxA = tempDir.resolve("s3BoxA");
+                    Files.createDirectories(boxA.resolve("dir"));
+                    Files.writeString(boxA.resolve("dir/hello.txt"), "hello-from-s3-boxA\n");
+                    snapshots.checkpoint(new WorkspaceSnapshotStore.Scope(runId1, convId, true), boxA, lock1.fencingToken());
+                }
+
+                try (RunStore.RunLock lock2 = runStore.acquireLock(runId2)) {
+                    RunRecord r2 = new RunRecord(runId2, "turn 2");
+                    r2.conversationId = convId;
+                    runStore.saveWithCursor(r2, lock2.fencingToken());
+
+                    Path boxB = tempDir.resolve("s3BoxB");
+                    snapshots.hydrate(new WorkspaceSnapshotStore.Scope(runId2, convId, true), boxB);
+                    assertEquals("hello-from-s3-boxA\n", Files.readString(boxB.resolve("dir/hello.txt")));
+                }
+            } finally {
+                try (Connection c = ds.dataSource().getConnection()) {
+                    try (PreparedStatement p1 = c.prepareStatement("DELETE FROM runs WHERE run_id IN (?, ?)")) {
+                        p1.setString(1, runId1);
+                        p1.setString(2, runId2);
+                        p1.executeUpdate();
+                    }
+                    try (PreparedStatement p2 = c.prepareStatement("DELETE FROM conversations WHERE conversation_id = ?")) {
+                        p2.setString(1, convId);
+                        p2.executeUpdate();
+                    }
+                }
+            }
+        }
+    }
 }

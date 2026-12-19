@@ -523,6 +523,16 @@ public class Config {
         return getOrDefault("AWS_REGION", "ap-south-1");
     }
 
+    public static String getAwsAccessKeyId() {
+        String value = get("AWS_ACCESS_KEY_ID");
+        return (value != null && !value.isBlank()) ? value.trim() : null;
+    }
+
+    public static String getAwsSecretAccessKey() {
+        String value = get("AWS_SECRET_ACCESS_KEY");
+        return (value != null && !value.isBlank()) ? value.trim() : null;
+    }
+
     public static long getWorkspaceSnapshotMaxBytes() {
         long mb = parsePositiveLong("WORKSPACE_SNAPSHOT_MAX_MB", get("WORKSPACE_SNAPSHOT_MAX_MB"), 256L);
         return mb * 1024L * 1024L;
