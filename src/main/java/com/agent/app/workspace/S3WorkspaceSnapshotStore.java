@@ -36,10 +36,18 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
 
     record Pointer(String key, long rev) {}
 
+    /** One stored snapshot, with the time it was written, so retention can keep the newest. */
+    record StoredObject(String key, java.time.Instant lastModified) {}
+
     interface ObjectStorage extends AutoCloseable {
         void putObject(String key, Path file);
 
         void getObject(String key, Path destFile);
+
+        /** Every object under {@code keyPrefix}, unordered. */
+        java.util.List<StoredObject> listObjects(String keyPrefix);
+
+        void deleteObject(String key);
 
         @Override
         default void close() {}
@@ -57,6 +65,7 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
     private final PointerStore pointerStore;
     private final String prefix;
     private final long maxSnapshotBytes;
+    private final int retention;
 
     public S3WorkspaceSnapshotStore(
             DataSource dataSource,
@@ -79,11 +88,27 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
             String secretAccessKey,
             long maxSnapshotBytes
     ) {
+        this(dataSource, bucket, prefix, region, endpointOverride, accessKeyId, secretAccessKey,
+                maxSnapshotBytes, 3);
+    }
+
+    public S3WorkspaceSnapshotStore(
+            DataSource dataSource,
+            String bucket,
+            String prefix,
+            String region,
+            String endpointOverride,
+            String accessKeyId,
+            String secretAccessKey,
+            long maxSnapshotBytes,
+            int retention
+    ) {
         this(
                 new AwsS3ObjectStorage(bucket, region, endpointOverride, accessKeyId, secretAccessKey),
                 new PostgresPointerStore(dataSource),
                 prefix,
-                maxSnapshotBytes
+                maxSnapshotBytes,
+                retention
         );
     }
 
@@ -93,11 +118,22 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
             String prefix,
             long maxSnapshotBytes
     ) {
+        this(objectStorage, pointerStore, prefix, maxSnapshotBytes, 3);
+    }
+
+    S3WorkspaceSnapshotStore(
+            ObjectStorage objectStorage,
+            PointerStore pointerStore,
+            String prefix,
+            long maxSnapshotBytes,
+            int retention
+    ) {
         this.objectStorage = Objects.requireNonNull(objectStorage, "objectStorage must not be null");
         this.pointerStore = Objects.requireNonNull(pointerStore, "pointerStore must not be null");
         String cleanPrefix = (prefix == null || prefix.isBlank()) ? "workspaces/" : prefix.trim();
         this.prefix = cleanPrefix.endsWith("/") ? cleanPrefix : cleanPrefix + "/";
         this.maxSnapshotBytes = Math.max(1024L, maxSnapshotBytes);
+        this.retention = Math.max(0, retention);
     }
 
     @Override
@@ -110,7 +146,7 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
             return;
         }
         String remoteKey = remote.get().key();
-        Path marker = localWorkspaceDir.resolve(WorkspaceSnapshotArchiver.MARKER_FILE);
+        Path marker = WorkspaceSnapshotArchiver.markerFor(localWorkspaceDir);
         if (Files.isRegularFile(marker)) {
             try {
                 String localKey = Files.readString(marker, StandardCharsets.UTF_8).trim();
@@ -120,14 +156,21 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
             } catch (IOException ignored) {
             }
         }
+        if (localIsNewerThanTheSnapshot(marker, localWorkspaceDir)) {
+            // Unpacking replaces the directory, which would throw away work a run wrote after the last
+            // checkpoint. A crashed run is exactly the case this is for, so keep what is on disk and
+            // let the next checkpoint carry it.
+            System.out.println("Keeping the local workspace " + localWorkspaceDir
+                    + ": it holds work newer than snapshot " + remoteKey);
+            return;
+        }
 
         Path tempTar = null;
         try {
             tempTar = Files.createTempFile("workspace-hydrate-", ".tar.gz");
             objectStorage.getObject(remoteKey, tempTar);
             WorkspaceSnapshotArchiver.unpack(tempTar, localWorkspaceDir, maxSnapshotBytes);
-            Files.writeString(localWorkspaceDir.resolve(WorkspaceSnapshotArchiver.MARKER_FILE),
-                    remoteKey, StandardCharsets.UTF_8);
+            writeMarker(localWorkspaceDir, remoteKey);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to hydrate workspace from S3: " + remoteKey, e);
         } finally {
@@ -160,8 +203,8 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
 
             objectStorage.putObject(key, tempTar);
             pointerStore.commitPointer(scope, key, fencingToken);
-            Files.writeString(localWorkspaceDir.resolve(WorkspaceSnapshotArchiver.MARKER_FILE),
-                    key, StandardCharsets.UTF_8);
+            writeMarker(localWorkspaceDir, key);
+            pruneOldSnapshots(scope, key);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to checkpoint workspace to S3 for " + scope.id(), e);
         } finally {
@@ -172,6 +215,80 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
     @Override
     public void close() {
         objectStorage.close();
+    }
+
+    private void writeMarker(Path localWorkspaceDir, String key) throws IOException {
+        Path marker = WorkspaceSnapshotArchiver.markerFor(localWorkspaceDir);
+        Path parent = marker.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Files.writeString(marker, key, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Whether this directory holds work the snapshot does not. A marker older than a file means the file
+     * was written after the last checkpoint. No marker at all means nothing here has ever been
+     * checkpointed, so anything in it is unsaved.
+     */
+    static boolean localIsNewerThanTheSnapshot(Path marker, Path localWorkspaceDir) {
+        try {
+            if (!Files.isDirectory(localWorkspaceDir)) {
+                return false;
+            }
+            if (!Files.isRegularFile(marker)) {
+                try (java.util.stream.Stream<Path> entries = Files.list(localWorkspaceDir)) {
+                    return entries.findAny().isPresent();
+                }
+            }
+            long markerTime = Files.getLastModifiedTime(marker).toMillis();
+            try (java.util.stream.Stream<Path> walk = Files.walk(localWorkspaceDir)) {
+                return walk.filter(Files::isRegularFile)
+                        .anyMatch(file -> lastModifiedMillis(file) > markerTime);
+            }
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static long lastModifiedMillis(Path file) {
+        try {
+            return Files.getLastModifiedTime(file).toMillis();
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Keeps the newest {@code retention} snapshots for this conversation and deletes the rest. Every
+     * checkpoint writes a whole tarball and the pointer only ever moves forward, so without this the
+     * bucket grows with every step of every run and nothing ever removes it.
+     */
+    private void pruneOldSnapshots(WorkspaceSnapshotStore.Scope scope, String keepKey) {
+        if (retention < 1) {
+            return;
+        }
+        String scopePrefix = prefix + (scope.conversation() ? "conversations/" : "runs/") + scope.id() + "/";
+        java.util.List<StoredObject> objects;
+        try {
+            objects = new java.util.ArrayList<>(objectStorage.listObjects(scopePrefix));
+        } catch (RuntimeException e) {
+            System.err.println("Could not list snapshots under " + scopePrefix + ": " + e.getMessage());
+            return;
+        }
+        objects.sort(java.util.Comparator.comparing(StoredObject::lastModified).reversed());
+        int kept = 0;
+        for (StoredObject object : objects) {
+            if (object.key().equals(keepKey) || kept < retention) {
+                kept++;
+                continue;
+            }
+            try {
+                objectStorage.deleteObject(object.key());
+            } catch (RuntimeException e) {
+                System.err.println("Could not delete old snapshot " + object.key() + ": " + e.getMessage());
+            }
+        }
     }
 
     private static void deleteFileQuietly(Path file) {
@@ -215,6 +332,29 @@ public final class S3WorkspaceSnapshotStore implements WorkspaceSnapshotStore {
         @Override
         public void putObject(String key, Path file) {
             s3.putObject(PutObjectRequest.builder().bucket(bucket).key(key).build(), file);
+        }
+
+        @Override
+        public java.util.List<StoredObject> listObjects(String keyPrefix) {
+            java.util.List<StoredObject> found = new java.util.ArrayList<>();
+            software.amazon.awssdk.services.s3.model.ListObjectsV2Request request =
+                    software.amazon.awssdk.services.s3.model.ListObjectsV2Request.builder()
+                            .bucket(bucket)
+                            .prefix(keyPrefix)
+                            .build();
+            for (software.amazon.awssdk.services.s3.model.S3Object object
+                    : s3.listObjectsV2(request).contents()) {
+                found.add(new StoredObject(object.key(), object.lastModified()));
+            }
+            return found;
+        }
+
+        @Override
+        public void deleteObject(String key) {
+            s3.deleteObject(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.builder()
+                    .bucket(bucket)
+                    .key(key)
+                    .build());
         }
 
         @Override

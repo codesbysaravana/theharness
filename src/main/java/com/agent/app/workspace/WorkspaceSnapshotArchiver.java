@@ -28,9 +28,19 @@ import java.util.stream.Stream;
  */
 final class WorkspaceSnapshotArchiver {
 
-    static final String MARKER_FILE = ".theharness-workspace-rev";
+    /**
+     * Where the snapshot a directory was hydrated from is written down. It sits next to the directory,
+     * not inside it: a sandbox can write anything inside its workspace, and a marker the container can
+     * rewrite would let a run convince the host that a stale directory is current.
+     */
+    static final String MARKER_SUFFIX = ".workspace-rev";
 
     private WorkspaceSnapshotArchiver() {}
+
+    static Path markerFor(Path workspaceDir) {
+        Path dir = workspaceDir.toAbsolutePath().normalize();
+        return dir.resolveSibling(dir.getFileName() + MARKER_SUFFIX);
+    }
 
     static long pack(Path sourceDir, Path targetTarGz, long maxUncompressedBytes) throws IOException {
         if (!Files.isDirectory(sourceDir)) {
@@ -70,9 +80,6 @@ final class WorkspaceSnapshotArchiver {
                     }
                     Path rel = realRoot.relativize(file);
                     String entryName = toUnixPath(rel);
-                    if (MARKER_FILE.equals(entryName)) {
-                        return FileVisitResult.CONTINUE;
-                    }
                     long size = attrs.size();
                     totalBytes[0] += size;
                     if (totalBytes[0] > maxUncompressedBytes) {

@@ -201,6 +201,12 @@ public final class WorkspaceManager {
                 }
                 if (latestModifiedMillis(dir) <= cutoffMillis) {
                     deleteRecursively(dir);
+                    // The snapshot marker lives beside the directory, so it goes with it.
+                    try {
+                        Files.deleteIfExists(WorkspaceSnapshotArchiver.markerFor(dir));
+                    } catch (IOException e) {
+                        System.err.println("Could not delete the snapshot marker for " + dir + ": " + e.getMessage());
+                    }
                     pruned++;
                 }
             }
