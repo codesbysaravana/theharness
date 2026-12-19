@@ -6,9 +6,42 @@ on:
 
 jobs:
   test:
-    name: mvn test (JDK 21)
+    name: mvn test (JDK 21, live Postgres, Redis and S3)
+    # The Postgres, Redis and S3 tests used to skip themselves in CI, so the whole distributed layer
+    # (run store, leases, event bridge, admission queue, workspace snapshots) never touched a real
+    # service before merge. They run here against throwaway containers, and a skip is no longer how a
+    # broken query stays hidden.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: theharness
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      # MinIO stopped publishing public images (Docker Hub 404, quay 401), so the S3 endpoint here is
+      # s3mock: small, no credentials, and enough of the API for put, get, list and delete.
+      s3mock:
+        image: adobe/s3mock:5.2
+        ports:
+          - 9090:9090
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -16,7 +49,46 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - run: mvn -B -ntp test
+      - name: wait for S3 and make the bucket
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_DEFAULT_REGION: ap-south-1
+        run: |
+          for i in $(seq 1 30); do
+            if aws --endpoint-url http://localhost:9090 s3 mb s3://theharness-test 2>/dev/null; then
+              echo "bucket ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "minio did not come up"; exit 1
+      - name: mvn test with every live service wired in
+        env:
+          DATABASE_URI: postgresql://postgres:postgres@localhost:5432/theharness
+          REDIS_URI: redis://localhost:6379
+          S3_WORKSPACE_BUCKET: theharness-test
+          S3_ENDPOINT: http://localhost:9090
+          AWS_REGION: ap-south-1
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+        run: mvn -B -ntp test -Dtest.postgres=true -Dtest.redis=true -Dtest.s3=true
+      - name: fail when a live test skipped instead of running
+        env:
+          DATABASE_URI: postgresql://postgres:postgres@localhost:5432/theharness
+          REDIS_URI: redis://localhost:6379
+          S3_WORKSPACE_BUCKET: theharness-test
+          S3_ENDPOINT: http://localhost:9090
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+        # A skip is how this suite lied before: green because nothing ran. The live tests are the only
+        # ones allowed to skip, and only when the service they need is genuinely absent, which it is
+        # not here.
+        run: |
+          skipped=$(grep -ho 'Skipped: [0-9]*' target/surefire-reports/*.txt | awk '{s+=$2} END {print s+0}')
+          echo "skipped: $skipped"
+          if [ "$skipped" -ne 0 ]; then
+            echo "a test skipped while its service was up; see target/surefire-reports"; exit 1
+          fi
 
   docker-it:
     name: real container (JDK 21, Docker)
