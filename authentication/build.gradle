@@ -33,13 +33,6 @@ dependencies {
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
-// The schema the service creates on an empty database ships inside the jar.
-processResources {
-    from('src/main/java') {
-        include '**/*.sql'
-    }
-}
-
 test {
     useJUnitPlatform()
 }

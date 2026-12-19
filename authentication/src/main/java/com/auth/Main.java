@@ -7,7 +7,6 @@ import java.net.http.HttpResponse;
 
 import com.auth.config.Config;
 import com.auth.handler.AuthHandler;
-import com.auth.infrastructure.db.SchemaBootstrap;
 import com.auth.infrastructure.db.repository.PostgresUserRepository;
 import com.auth.infrastructure.redis.repository.RedisSessionRepository;
 import com.auth.service.AuthService;
@@ -30,10 +29,6 @@ public class Main {
         // Fail-fast configuration validation: abort startup immediately if JWT_SECRET is missing or invalid
         Config config = Config.loadConfig();
         System.out.println("Config verified: JWT secret configured (" + config.jwtConfig().secret().length() + " chars).");
-
-        // A database with no tables is a working database as far as Hikari is concerned, so a
-        // fresh install used to come up healthy and then refuse every signup.
-        SchemaBootstrap.applyIfEmpty();
 
         AuthService authService = new AuthService();
         // Sessions of an account deleted straight in Postgres are ended here, once per interval. The
