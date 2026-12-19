@@ -17,8 +17,13 @@ public final class StubModelProvider implements ModelProvider {
     /** What the stub says, so nobody mistakes a stubbed run for a real one in a trace. */
     static final String RESPONSE_TEXT = "stub model response";
 
-    /** The stub's fixed cost per call: one wait, one input count, one output count. */
-    public record Settings(long delayMs, int inputTokens, int outputTokens) {
+    /**
+     * The stub's fixed cost per call: one wait, one input count, one output count, and optionally one
+     * tool call. A non-empty {@code toolCommand} makes the first step of every run a
+     * {@code run_command} call, so a run under the stub reaches the sandbox instead of only the model
+     * loop; the step after the tool result is the text answer.
+     */
+    public record Settings(long delayMs, int inputTokens, int outputTokens, String toolCommand) {
         public Settings {
             if (delayMs < 0L) {
                 throw new IllegalArgumentException("delayMs must not be negative");
@@ -26,13 +31,20 @@ public final class StubModelProvider implements ModelProvider {
             if (inputTokens < 1 || outputTokens < 1) {
                 throw new IllegalArgumentException("token counts must be at least 1");
             }
+            toolCommand = toolCommand == null ? "" : toolCommand.trim();
+        }
+
+        /** A stub that never calls a tool. */
+        public Settings(long delayMs, int inputTokens, int outputTokens) {
+            this(delayMs, inputTokens, outputTokens, "");
         }
 
         static Settings fromConfig() {
             return new Settings(
                     Config.getStubModelDelayMs(),
                     Config.getStubModelInputTokens(),
-                    Config.getStubModelOutputTokens()
+                    Config.getStubModelOutputTokens(),
+                    Config.getStubModelToolCommand()
             );
         }
     }
@@ -54,14 +66,14 @@ public final class StubModelProvider implements ModelProvider {
 
     @Override
     public ModelReply call(ModelRequest request) throws Exception {
-        return ModelReply.fromResponse(responseJson());
+        return ModelReply.fromResponse(responseJson(request == null ? null : request.previousResponseId()));
     }
 
     /**
      * The stub's answer: the shape the real Responses API returns, after a fixed wait, with a fixed
      * token count. Read back through the same parser the real provider uses.
      */
-    JsonNode responseJson() throws InterruptedException {
+    JsonNode responseJson(String previousResponseId) throws InterruptedException {
         try {
             sleeper.sleep(settings.delayMs());
         } catch (InterruptedException e) {
@@ -70,15 +82,29 @@ public final class StubModelProvider implements ModelProvider {
         }
 
         ObjectNode root = mapper.createObjectNode();
-        root.put("id", "resp_stub_" + calls.incrementAndGet());
+        String id = "resp_stub_" + calls.incrementAndGet();
+        root.put("id", id);
         root.put("object", "response");
         root.put("status", "completed");
-        ObjectNode message = root.putArray("output").addObject();
-        message.put("type", "message");
-        message.put("role", "assistant");
-        message.putArray("content").addObject()
-                .put("type", "output_text")
-                .put("text", RESPONSE_TEXT);
+        // The first step of a run carries no previous response id, so that is where the tool call
+        // goes: one call, then the answer, which is the shortest run that still has a tool in it.
+        if (!settings.toolCommand().isEmpty() && previousResponseId == null) {
+            ObjectNode call = root.putArray("output").addObject();
+            call.put("type", "function_call");
+            call.put("id", "fc_stub_" + id);
+            call.put("call_id", "call_stub_" + id);
+            call.put("name", "run_command");
+            ObjectNode arguments = mapper.createObjectNode();
+            arguments.put("command", settings.toolCommand());
+            call.put("arguments", arguments.toString());
+        } else {
+            ObjectNode message = root.putArray("output").addObject();
+            message.put("type", "message");
+            message.put("role", "assistant");
+            message.putArray("content").addObject()
+                    .put("type", "output_text")
+                    .put("text", RESPONSE_TEXT);
+        }
         ObjectNode usage = root.putObject("usage");
         usage.put("input_tokens", settings.inputTokens());
         usage.put("output_tokens", settings.outputTokens());

@@ -1,6 +1,7 @@
 package com.agent.app.services;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.agent.app.runs.FileRunStore;
@@ -43,8 +44,8 @@ class StubModelProviderTest {
     void theStubbedReplyHasTheShapeTheRealApiReturns() throws Exception {
         StubModelProvider provider = new StubModelProvider(new Settings(0L, 1000, 50), millis -> {});
 
-        JsonNode first = provider.responseJson();
-        JsonNode second = provider.responseJson();
+        JsonNode first = provider.responseJson(null);
+        JsonNode second = provider.responseJson(null);
 
         assertEquals("response", first.path("object").asText());
         assertEquals("completed", first.path("status").asText());
@@ -95,5 +96,33 @@ class StubModelProviderTest {
                 4,
                 new StubModelProvider(settings, sleeps::add)
         );
+    }
+
+    @Test
+    void asksForOneRunCommandOnTheFirstStepWhenItIsGivenOne() throws Exception {
+        StubModelProvider provider = new StubModelProvider(
+                new Settings(0L, 1000, 50, "ls -la /workspace"), millis -> {});
+
+        ModelReply first = provider.call(new ModelRequest(null, null, null, null, null, null, null));
+        assertEquals(1, first.toolCalls().size(), "one tool call on the first step");
+        assertEquals("run_command", first.toolCalls().get(0).name());
+        assertTrue(first.toolCalls().get(0).arguments().contains("ls -la /workspace"),
+                first.toolCalls().get(0).arguments());
+        assertNull(first.outputText(), "a tool call is not also an answer");
+
+        ModelReply second = provider.call(
+                new ModelRequest(null, null, null, first.responseId(), null, null, null));
+        assertTrue(second.toolCalls().isEmpty(), "the step after the tool result is the answer");
+        assertEquals(StubModelProvider.RESPONSE_TEXT, second.outputText());
+    }
+
+    @Test
+    void aStubWithNoCommandNeverCallsATool() throws Exception {
+        StubModelProvider provider = new StubModelProvider(new Settings(0L, 1000, 50), millis -> {});
+
+        ModelReply reply = provider.call(new ModelRequest(null, null, null, null, null, null, null));
+
+        assertTrue(reply.toolCalls().isEmpty());
+        assertEquals(StubModelProvider.RESPONSE_TEXT, reply.outputText());
     }
 }

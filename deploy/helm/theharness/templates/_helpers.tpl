@@ -4,8 +4,23 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- end }}
 
+{{/* Repository for one of our images. An empty registry means a locally loaded image, which is how
+kind works: the tag alone, no leading slash. */}}
 {{- define "theharness.image" -}}
+{{- if .root.Values.image.registry -}}
 {{ .root.Values.image.registry }}/theharness/{{ .name }}:{{ .root.Values.image.tag }}
+{{- else -}}
+theharness/{{ .name }}:{{ .root.Values.image.tag }}
+{{- end -}}
+{{- end }}
+
+{{/* The sandbox image: the value when set, otherwise the registry shape. */}}
+{{- define "theharness.sandboxImage" -}}
+{{- if .Values.sandbox.image -}}
+{{ .Values.sandbox.image }}
+{{- else -}}
+{{ include "theharness.image" (dict "root" . "name" "sandbox") }}
+{{- end -}}
 {{- end }}
 
 {{/* Environment that turns the OpenTelemetry Java agent on and points it at the collector. */}}

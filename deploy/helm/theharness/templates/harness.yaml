@@ -7,7 +7,11 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
 spec:
-  accessModes: [ReadWriteOnce]
+  # ReadWriteOnce is right for the one-box shape and for replicas that share a node. More than one
+  # node needs a claim that can be mounted everywhere (EFS with ReadWriteMany), or one claim per pod
+  # with the S3 snapshots as the only shared truth; the harness hydrates a workspace at the start of
+  # a turn either way.
+  accessModes: [{{ .Values.harness.storage.accessMode }}]
   storageClassName: {{ .Values.harness.storage.storageClass }}
   resources:
     requests:
@@ -21,11 +25,12 @@ metadata:
     {{- include "theharness.labels" . | nindent 4 }}
     app.kubernetes.io/name: harness
 spec:
-  # Conversations and workspaces live on one ReadWriteOnce volume, so there is one pod and an
-  # upgrade stops the old one before the new one mounts it.
-  replicas: 1
+  replicas: {{ .Values.harness.replicas }}
+  # Two pods on a ReadWriteOnce claim have to live on the node that holds it, and an upgrade that
+  # rolls one at a time can land the new pod on another node and hang on the attach. Recreate is the
+  # honest strategy there; a ReadWriteMany claim can roll.
   strategy:
-    type: Recreate
+    type: {{ .Values.harness.strategy }}
   selector:
     matchLabels:
       app.kubernetes.io/name: harness
@@ -35,6 +40,10 @@ spec:
         {{- include "theharness.labels" . | nindent 8 }}
         app.kubernetes.io/name: harness
     spec:
+      {{- if eq .Values.sandbox.backend "kubernetes" }}
+      serviceAccountName: {{ .Values.sandbox.serviceAccount }}
+      {{- end }}
+      {{- if eq .Values.sandbox.backend "docker" }}
       initContainers:
         # A native sidecar: it starts first, must pass its startup probe before the harness starts,
         # and lives as long as the pod. Sandbox bind mounts name paths in this container's view of
@@ -58,6 +67,7 @@ spec:
             - {name: data, mountPath: /var/lib/docker, subPath: docker}
           resources:
             {{- toYaml .Values.harness.dind.resources | nindent 12 }}
+      {{- end }}
       containers:
         - name: harness
           image: {{ include "theharness.image" (dict "root" . "name" "app") }}
@@ -69,19 +79,36 @@ spec:
             - secretRef:
                 name: {{ .Values.envSecret }}
           env:
-            - {name: DOCKER_HOST, value: "unix:///run/dind/docker.sock"}
+            - {name: SANDBOX_BACKEND, value: "{{ .Values.sandbox.backend }}"}
             - {name: AUTH_SERVICE_URL, value: "http://auth:8081"}
             - {name: METRICS_BIND, value: "0.0.0.0"}
             - {name: SANDBOX_WORKSPACE_DIR, value: /data/workspaces}
             - {name: CONVERSATIONS_DIR, value: /data/conversations}
             - {name: CLONE_CACHE_DIR, value: /data/cache/repos}
+            {{- if eq .Values.sandbox.backend "docker" }}
+            - {name: DOCKER_HOST, value: "unix:///run/dind/docker.sock"}
             - {name: SANDBOX_IMAGE_STORE, value: /data/cache/images}
+            {{- else }}
+            # One pod per run, in this namespace, mounting this claim at the same path the harness
+            # has it at, so a workspace path here is a subPath there.
+            - {name: SANDBOX_NAMESPACE, value: "{{ .Release.Namespace }}"}
+            - {name: SANDBOX_PVC, value: harness-data}
+            - {name: SANDBOX_PVC_MOUNT, value: /data}
+            - {name: SANDBOX_IMAGE, value: "{{ include "theharness.sandboxImage" . }}"}
+            - {name: SANDBOX_NETWORK, value: "{{ ternary "bridge" "none" .Values.sandbox.networkEnabled }}"}
+            - name: SANDBOX_NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            {{- end }}
+            # What the lease store and the event bridge use to tell two replicas apart.
+            - name: INSTANCE_ID
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
             {{- range $k, $v := .Values.harness.env }}
             - {name: {{ $k }}, value: {{ $v | quote }}}
             {{- end }}
             {{- include "theharness.otelEnv" (dict "root" . "service" "theharness-app") | nindent 12 }}
-          # The first start builds the sandbox image inside the dind daemon, which takes minutes;
-          # after that it is on the volume and the start is quick.
+          # The first start with the docker backend builds the sandbox image inside the dind daemon,
+          # which takes minutes; after that it is on the volume and the start is quick. The Kubernetes
+          # backend has nothing to build, so the same budget only has to cover a JVM start.
           startupProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 10
@@ -94,13 +121,17 @@ spec:
             periodSeconds: 20
             failureThreshold: 6
           volumeMounts:
+            {{- if eq .Values.sandbox.backend "docker" }}
             - {name: dind-socket, mountPath: /run/dind}
+            {{- end }}
             - {name: data, mountPath: /data}
           resources:
             {{- toYaml .Values.harness.resources | nindent 12 }}
       volumes:
+        {{- if eq .Values.sandbox.backend "docker" }}
         - name: dind-socket
           emptyDir: {}
+        {{- end }}
         - name: data
           persistentVolumeClaim:
             claimName: harness-data

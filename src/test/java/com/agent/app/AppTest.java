@@ -24,7 +24,7 @@ import org.junit.jupiter.api.io.TempDir;
 public class AppTest {
 
     @Test
-    void reapOrphanedSandboxesMarksStaleRunsInterruptedAndSweepsEveryContainerOfTheEarlierProcess(@TempDir Path runsDir) throws Exception {
+    void reapOrphanedSandboxesMarksStaleRunsInterruptedAndKeepsTheSandboxOfARunThatMayBeLiveElsewhere(@TempDir Path runsDir) throws Exception {
         FileRunStore store = new FileRunStore(runsDir);
         long now = 1_000_000L;
 
@@ -57,7 +57,8 @@ public class AppTest {
         });
 
         assertEquals(2, reaped);
-        assertEquals(Set.of(), keptLiveIds.get(), "nothing runs in the new process, so no container is kept");
+        assertEquals(Set.of("run-fresh"), keptLiveIds.get(),
+                "a run with a fresh heartbeat may be live in another replica, so its sandbox is not a leftover");
         assertEquals(RunStatus.RUNNING, store.load("run-fresh").orElseThrow().status);
 
         RunRecord staleReloaded = store.load("run-stale").orElseThrow();

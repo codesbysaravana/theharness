@@ -41,6 +41,7 @@ import com.agent.app.services.ModelProviders;
 import com.agent.app.services.RedisAdmissionBackend;
 import com.agent.app.tools.DockerCommandTool;
 import com.agent.app.tools.DockerSandboxExecutor;
+import com.agent.app.tools.KubernetesSandboxExecutor;
 import com.agent.app.tools.HostFetchTools;
 import com.agent.app.tools.SandboxImage;
 import com.agent.app.tools.SandboxExecutor;
@@ -90,9 +91,8 @@ public class App {
         MetricsServer.start();
 
         WorkspaceManager workspaces = new WorkspaceManager();
-        ensureSandboxImage();
         SandboxSpec sandboxSpec = SandboxSpec.fromConfig();
-        SandboxExecutor sandboxExecutor = new DockerSandboxExecutor(sandboxSpec, Config.getSandboxIdleTtl());
+        SandboxExecutor sandboxExecutor = createSandboxExecutor(sandboxSpec);
 
         ToolRegistry tools = new ToolRegistry();
         tools.register(new Tool(
@@ -305,6 +305,25 @@ public class App {
      * answers and the reason is in the log, which is easier to read than the same error arriving later
      * as a failed run.
      */
+    private static SandboxExecutor createSandboxExecutor(SandboxSpec sandboxSpec) {
+        if ("kubernetes".equals(Config.getSandboxBackend())) {
+            // A pod pulls its image from the registry the cluster can reach, so there is no local
+            // daemon to inspect or build on and the image check has nothing to say here.
+            SandboxExecutor executor = new KubernetesSandboxExecutor(
+                    sandboxSpec,
+                    KubernetesSandboxExecutor.Options.fromConfig(),
+                    Config.getSandboxIdleTtl()
+            );
+            System.out.println("SandboxExecutor: Kubernetes (namespace=" + Config.getSandboxNamespace()
+                    + ", pvc=" + Config.getSandboxPvcName()
+                    + ", node=" + Config.getSandboxNodeName() + ")");
+            return executor;
+        }
+        ensureSandboxImage();
+        System.out.println("SandboxExecutor: Docker");
+        return new DockerSandboxExecutor(sandboxSpec, Config.getSandboxIdleTtl());
+    }
+
     private static void ensureSandboxImage() {
         if (!Config.isSandboxImageEnsureEnabled()) {
             return;
@@ -337,10 +356,15 @@ public class App {
             long staleTimeoutMs,
             java.util.function.ToIntFunction<Set<String>> orphanSweeper
     ) {
+        java.util.Set<String> liveRunIds = new java.util.HashSet<>();
         for (RunRecord record : runStore.listAll()) {
             if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
                 long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
-                if (nowMillis - heartbeat >= staleTimeoutMs) {
+                if (nowMillis - heartbeat < staleTimeoutMs) {
+                    // Its heartbeat is fresh, so it may be running right now in another replica. The
+                    // sandbox for it belongs to that replica, not to this process's leftovers.
+                    liveRunIds.add(record.runId);
+                } else {
                     try (RunStore.RunLock ignored = runStore.acquireLock(record.runId)) {
                         RunRecord latest = runStore.load(record.runId).orElse(record);
                         long latestHeartbeat = latest.lastHeartbeatAt > 0L ? latest.lastHeartbeatAt : latest.startedAt;
@@ -360,7 +384,7 @@ public class App {
                 }
             }
         }
-        int reaped = orphanSweeper.applyAsInt(Set.of());
+        int reaped = orphanSweeper.applyAsInt(java.util.Set.copyOf(liveRunIds));
         if (reaped > 0) {
             System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
         }

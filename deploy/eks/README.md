@@ -99,6 +99,26 @@ kubectl -n theharness logs -f job/trace-probe        # three "GET /runs -> 401"
 A changed secret in `/srv/theharness/.env`: rerun `box-secret.sh` on the box, then
 `kubectl -n theharness rollout restart deploy/auth deploy/harness`.
 
+## Sandbox backend
+
+The chart installs the Docker sandbox backend by default: one harness pod with a privileged `dind`
+sidecar, sandboxes as containers inside it. To run sandboxes as pods instead:
+
+```
+helm upgrade theharness deploy/helm/theharness -n theharness \
+  --set image.tag=<sha> \
+  --set sandbox.backend=kubernetes \
+  --set sandbox.image=$REG/theharness/sandbox:<sha> \
+  --set harness.replicas=2
+```
+
+That also installs the ServiceAccount, Role (pods, pods/exec, pods/log, pods/status), RoleBinding and
+the default-deny NetworkPolicy. `box-build.sh` builds and pushes the sandbox image along with the two
+services, so the cluster pulls it from ECR. Two replicas on a ReadWriteOnce claim have to sit on the
+same node, which is what the single node group gives you; the sandbox pod is pinned to the harness
+pod's node for the same reason. For a harness pod per node, give each replica its own claim and let
+the S3 snapshots be the shared truth.
+
 ## Notes
 
 - The harness pod is a single replica on a ReadWriteOnce EBS volume (`harness-data`, kept even if the

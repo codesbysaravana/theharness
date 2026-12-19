@@ -1,0 +1,55 @@
+{{- if .Values.console.enabled }}
+# The console: the Vite build served by nginx, which proxies /api to the harness and /auth to the
+# auth service. Optional, because the box setup serves it from nginx on the box instead.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+    app.kubernetes.io/name: console
+spec:
+  replicas: {{ .Values.console.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: console
+  template:
+    metadata:
+      labels:
+        {{- include "theharness.labels" . | nindent 8 }}
+        app.kubernetes.io/name: console
+    spec:
+      containers:
+        - name: console
+          image: {{ include "theharness.image" (dict "root" . "name" "web") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 80}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.console.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: console
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+    app.kubernetes.io/name: console
+spec:
+  type: {{ .Values.console.service.type }}
+  selector:
+    app.kubernetes.io/name: console
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      {{- if and (eq .Values.console.service.type "NodePort") .Values.console.service.nodePort }}
+      nodePort: {{ .Values.console.service.nodePort }}
+      {{- end }}
+{{- end }}
