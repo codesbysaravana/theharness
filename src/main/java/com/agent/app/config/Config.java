@@ -393,6 +393,16 @@ public class Config {
         return parsePositiveInt("STUB_MODEL_INPUT_TOKENS", get("STUB_MODEL_INPUT_TOKENS"), 1024);
     }
 
+    /**
+     * A command the stub asks {@code run_command} to run on the first step of every run, so a run
+     * under the stub reaches the sandbox (a pod or a container) instead of only the model loop. Empty
+     * means the stub never calls a tool, which is what it always did before this existed.
+     */
+    public static String getStubModelToolCommand() {
+        String value = get("STUB_MODEL_TOOL_COMMAND");
+        return value == null ? "" : value.trim();
+    }
+
     public static int getStubModelOutputTokens() {
         return parsePositiveInt("STUB_MODEL_OUTPUT_TOKENS", get("STUB_MODEL_OUTPUT_TOKENS"), 64);
     }

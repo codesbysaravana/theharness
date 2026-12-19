@@ -381,6 +381,7 @@ Read from the environment first, then from a `.env` at the repo root.
 | `GIT_PUSH_TOKEN` | none | The token `git_push` authenticates with. Unset means every push is refused |
 | `GIT_PUSH_ALLOWED_REMOTES` | none | Where `git_push` may push, comma separated. An entry is `host` (any repository on that host), `host/owner` (any repository of that owner), `host/owner/repo` (that repository), `*.host` for subdomains, for example `github.com/codesbysaravana/theharness`, or a literal prefix such as a `file:` URL for a remote that is not on the network. **Unset refuses every push**, even with `GIT_PUSH_TOKEN` set: a token with no allowlist is one `git remote add` away from a run handing it to whatever host a cloned repository names |
 | `SANDBOX_IMAGE` | `theharness-sandbox:latest` | Image for `run_command` |
+| `STUB_MODEL_TOOL_COMMAND` | unset | With `MODEL_PROVIDER=stub`, a command the stub asks `run_command` to run on the first step of every run, so a stubbed run still exercises the sandbox. Unset means the stub never calls a tool |
 | `SANDBOX_BACKEND` | `docker` | Where a command runs: `docker` (one container per run through `DOCKER_HOST`) or `kubernetes` (one pod per run, created and exec'd through `kubectl`) |
 | `SANDBOX_NAMESPACE` | `theharness` | Namespace the sandbox pods are created in |
 | `SANDBOX_PVC` | `harness-data` | Claim the run workspaces live on, mounted in the harness and in every sandbox pod |
