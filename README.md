@@ -280,6 +280,28 @@ run stops, which is the same moment it gives its global slot back.
 - `deploy/helm/observability/*.yaml` are values files for kube-prometheus-stack, Tempo and the OpenTelemetry collector.
 - `deploy/eks/trace-probe.yaml` is a Job that calls `GET /runs` three times with a token signed for a session that does not exist, so the harness asks auth to validate it and auth answers `401`: three traces that span both services.
 
+### Measured on EKS
+
+A run of the Kubernetes path on a live EKS cluster in `ap-south-1`, 2026-12-20, is written up in
+[`docs/eks-measured-2026-12-20.md`](docs/eks-measured-2026-12-20.md) with the command and the output
+behind every claim. The conditions travel with the numbers: EKS v1.37.3, two replicas on two nodes
+with required anti-affinity, the workspace on an EFS `ReadWriteMany` claim, sandbox pods with no
+service account token and no capabilities, and the **stub** model provider, so each number measures the
+harness and the cluster rather than a model.
+
+| what | number | conditions |
+|---|---|---|
+| Two replicas, one per node, both Ready | 2/2 | 2 x t3.large, ap-south-1a + 1b |
+| Sandbox pod on the other node from the admitting replica | yes | scheduler's choice, no pinning |
+| A file written on one node read on the other | yes | EFS ReadWriteMany |
+| Trace of a run streamed from the replica not running it | 9 events | Redis pub/sub bridge |
+| Admission cap across the cluster | 4 active, 2 queued | `MAX_CONCURRENT_RUNS=4`, two replicas |
+| Run resumed on the other replica after its own was killed | COMPLETED, 62.3s | no repeated side effect (1 line) |
+| Sandbox egress to internet and metadata | closed | VPC CNI policy agent on |
+| Highest concurrency that held | **200 of 200 completed** | 6 x t3.xlarge, stub, one `run_command` per run |
+| p50 / p95 / p99 end to end at 200 | 45.5s / 62.4s / 63.1s | same |
+| What binds at 200 | sandbox pod startup, 61-75s | first tool call at ~600ms |
+
 **There is no console in the chart.** The harness image is built from `pom.xml`, `src/` and `sandbox/` only (`.dockerignore` excludes everything else), so `web/` is not in it, and the chart has no nginx and no static files. What the EKS path serves is the API on `8082` and the metrics endpoint on `9091`, both reached with `kubectl port-forward`; nothing in it is exposed to the internet.
 
 The images come from `deploy/eks/box-build.sh`, which exports the committed tree with `git archive` so no `.env` or untracked file reaches the image, and pushes `theharness/app` and `theharness/auth` to ECR tagged with the short commit. Both Dockerfiles are in that tree at the paths they build from (`Dockerfile`, `authentication/Dockerfile`), so nothing has to be renamed first; a directory given as its argument replaces the two root files. `deploy/eks/box-secret.sh` copies the box's `/srv/theharness/.env` into the `theharness-env` secret the chart reads.

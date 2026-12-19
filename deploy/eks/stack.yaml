@@ -1,5 +1,18 @@
 # Postgres and Redis in the cluster, so the local proof needs nothing outside the box. Both are
 # single replicas with a claim each: this is a test fixture, not a production database.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+spec:
+  # EFS, not EBS: this claim has to survive a node group being replaced, and the EBS driver in this
+  # cluster has no credentials. Postgres on NFS is not a production choice; it is a test fixture.
+  storageClassName: efs-rwx
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 5Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,13 +47,12 @@ spec:
           resources:
             requests: {cpu: 100m, memory: 256Mi}
             limits: {memory: 512Mi}
-          # emptyDir: this is a test fixture. Its data does not outlive the pod, and the harness
-          # recreates its schema on startup, so nothing here needs a volume from the cluster.
           volumeMounts:
             - {name: data, mountPath: /var/lib/postgresql/data}
       volumes:
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: postgres-data
 ---
 apiVersion: v1
 kind: Service
