@@ -122,3 +122,22 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm test
+
+  auth:
+    name: auth module tests (gradle)
+    # The authentication service has its own build and its own tests, and until now neither could be
+    # run from a clean checkout: there was a build.gradle and no wrapper. The tests use in-memory
+    # repositories, so no database or Redis is needed here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: authentication
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - run: ./gradlew --no-daemon test
