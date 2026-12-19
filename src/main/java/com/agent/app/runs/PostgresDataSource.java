@@ -1,5 +1,6 @@
 package com.agent.app.runs;
 
+import com.agent.app.config.Config;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
@@ -52,7 +53,7 @@ public final class PostgresDataSource implements AutoCloseable {
         HikariConfig config = new HikariConfig();
         config.setDriverClassName("org.postgresql.Driver");
         config.setConnectionTimeout(30_000L);
-        config.setMaximumPoolSize(10);
+        config.setMaximumPoolSize(Config.getDatabasePoolSize());
         config.setPoolName("theharness-postgres");
 
         if (trimmed.startsWith("postgres://") || trimmed.startsWith("postgresql://")) {

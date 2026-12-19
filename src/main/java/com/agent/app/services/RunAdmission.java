@@ -11,6 +11,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -78,6 +81,18 @@ public final class RunAdmission {
     private final Executor executor;
     private final AdmissionBackend backend;
     private final Clock clock;
+    /**
+     * Renews the slots of distributed runs while they work. A slot in Redis is a lease with a
+     * deadline, and until now nothing extended it, so a run that outlived RUN_WALL_CLOCK_SECONDS plus
+     * its grace quietly lost its place and the cluster admitted past MAX_CONCURRENT_RUNS. Two threads
+     * rather than one so a slow renewal cannot hold up every other run's.
+     */
+    private static final ScheduledExecutorService SLOT_HEARTBEATS =
+            Executors.newScheduledThreadPool(2, r -> {
+                Thread t = new Thread(r, "run-slot-heartbeat");
+                t.setDaemon(true);
+                return t;
+            });
 
     public RunAdmission(int maxConcurrentRuns, Executor executor) {
         this(maxConcurrentRuns, Config.getMaxRunsPerUser(), executor, null, Config.getAdmissionSlotTtl(), Clock.systemUTC());
@@ -225,11 +240,13 @@ public final class RunAdmission {
             case ADMITTED -> {
                 try {
                     return CompletableFuture.supplyAsync(() -> {
+                        AutoCloseable heartbeat = startSlotHeartbeat(runId, userId);
                         try {
                             return work.run(0L);
                         } catch (Exception e) {
                             throw new CompletionException(e);
                         } finally {
+                            closeQuietly(heartbeat);
                             backend.release(runId, userId);
                         }
                     }, executor);
@@ -279,11 +296,13 @@ public final class RunAdmission {
                             ));
                         }
                         long waitedMs = Math.max(0L, clock.millis() - queuedAtMs);
+                        AutoCloseable heartbeat = startSlotHeartbeat(runId, userId);
                         try {
                             return work.run(waitedMs);
                         } catch (Exception e) {
                             throw new CompletionException(e);
                         } finally {
+                            closeQuietly(heartbeat);
                             backend.release(runId, userId);
                         }
                     }, executor);
@@ -421,7 +440,7 @@ public final class RunAdmission {
                         "Too many concurrent runs in progress; retry shortly"
                 );
             }
-            return new Permit(userId, key);
+            return new Permit(userId, key, startSlotHeartbeat(key, userId));
         }
         CapacityException refused = takeUserSlot(userId, key);
         if (refused != null) {
@@ -436,24 +455,27 @@ public final class RunAdmission {
                     "Too many concurrent runs in progress; retry shortly"
             );
         }
-        return new Permit(userId, key);
+        return new Permit(userId, key, null);
     }
 
     /** One held slot. Closing it is the only way it goes back, and closing twice gives nothing back. */
     public final class Permit implements AutoCloseable {
         private final String userId;
         private final String runId;
+        private final AutoCloseable heartbeat;
         private boolean released;
 
-        private Permit(String userId, String runId) {
+        private Permit(String userId, String runId, AutoCloseable heartbeat) {
             this.userId = userId;
             this.runId = runId;
+            this.heartbeat = heartbeat;
         }
 
         @Override
         public void close() {
             if (!released) {
                 released = true;
+                closeQuietly(heartbeat);
                 if (backend != null) {
                     backend.release(runId, userId);
                 } else {
@@ -510,6 +532,50 @@ public final class RunAdmission {
     private void dropIfEmpty(String userId, Set<String> runs) {
         if (runs.isEmpty()) {
             runsByUser.remove(userId, runs);
+        }
+    }
+
+    /**
+     * Keeps a distributed run's slot alive for as long as it works. Renews at a third of the deadline,
+     * so two renewals can be lost before the slot is. A slot that is already gone is reported once and
+     * stops being renewed: the run itself is still allowed to finish, because losing the slot does not
+     * make its work wrong, only its accounting.
+     */
+    private AutoCloseable startSlotHeartbeat(String runId, String userId) {
+        if (backend == null || runId == null || runId.isBlank()) {
+            return null;
+        }
+        long periodMs = Math.max(1_000L, slotTtl.toMillis() / 3L);
+        ScheduledFuture<?> future = SLOT_HEARTBEATS.scheduleAtFixedRate(() -> {
+            try {
+                if (!backend.renew(runId, userId, slotTtl)) {
+                    System.err.println("Admission slot for run " + runId
+                            + " expired while the run was still going; the cluster may admit past its cap");
+                    throw new SlotLostException();
+                }
+            } catch (SlotLostException lost) {
+                throw lost;
+            } catch (RuntimeException e) {
+                System.err.println("Admission slot renewal failed for run " + runId + ": " + e.getMessage());
+            }
+        }, periodMs, periodMs, TimeUnit.MILLISECONDS);
+        return () -> future.cancel(false);
+    }
+
+    /** Thrown inside the renewal task to stop the schedule without a stack trace. */
+    private static final class SlotLostException extends RuntimeException {
+        SlotLostException() {
+            super(null, null, false, false);
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Exception ignored) {
         }
     }
 
