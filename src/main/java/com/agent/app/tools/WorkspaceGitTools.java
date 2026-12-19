@@ -175,6 +175,12 @@ public final class WorkspaceGitTools {
         } catch (RuntimeException e) {
             return "Error: " + e.getMessage() + "; nothing was pushed";
         }
+        String rewrittenTo = rewrittenDestination(runner, repo, remoteUrl);
+        if (rewrittenTo != null) {
+            return "Error: git_push refuses to push to " + remoteUrl + ": this repository's git config "
+                    + "rewrites that URL to " + rewrittenTo + ", so the check above would not be the host "
+                    + "the token reaches. Remove the url.*.insteadOf entry and try again; nothing was pushed";
+        }
         if (!remoteAllowed(pushSettings.allowedRemotes(), remoteUrl)) {
             return "Error: git_push refuses to push to " + remoteUrl + ": that remote is not on "
                     + "GIT_PUSH_ALLOWED_REMOTES, so the harness will not hand its push token to it. "
@@ -226,6 +232,53 @@ public final class WorkspaceGitTools {
                 }
             }
         }
+    }
+
+    /**
+     * Where git would really connect, when a {@code url.<base>.insteadOf} or {@code pushInsteadOf} rule
+     * in this repository's own config would rewrite the URL we just checked. git applies those rules
+     * from every config it reads, including the workspace's, and a run can write that config with
+     * run_command (and a cloned repository can tell it to), so the checked URL is not necessarily the
+     * one the token reaches. Returns the rewritten URL, or null when the push goes where it says.
+     */
+    static String rewrittenDestination(GitRunner runner, Path repo, String remoteUrl) {
+        ExecutionResult configured;
+        try {
+            configured = run(runner, List.of("git", "-C", repo.toString(), "config", "--get-regexp",
+                    "^url\\..*\\.(insteadof|pushinsteadof)$"));
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (configured == null || configured.exitCode() != 0 || configured.output() == null) {
+            return null;
+        }
+        String bestPrefix = null;
+        String bestBase = null;
+        for (String line : configured.output().split("\n")) {
+            String trimmed = line.trim();
+            int space = trimmed.indexOf(' ');
+            if (space <= 0) {
+                continue;
+            }
+            String key = trimmed.substring(0, space);
+            String value = trimmed.substring(space + 1).trim();
+            // key is url.<base>.insteadof, so the base is what sits between the first and last dots
+            int firstDot = key.indexOf('.');
+            int lastDot = key.lastIndexOf('.');
+            if (firstDot < 0 || lastDot <= firstDot || value.isEmpty()) {
+                continue;
+            }
+            String base = key.substring(firstDot + 1, lastDot);
+            if (remoteUrl.startsWith(value) && (bestPrefix == null || value.length() > bestPrefix.length())) {
+                bestPrefix = value;
+                bestBase = base;
+            }
+        }
+        if (bestPrefix == null) {
+            return null;
+        }
+        String rewritten = bestBase + remoteUrl.substring(bestPrefix.length());
+        return rewritten.equals(remoteUrl) ? null : rewritten;
     }
 
     /**
