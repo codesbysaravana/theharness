@@ -189,6 +189,24 @@ public class Config {
     }
 
     /**
+     * Connections the harness keeps to Postgres. Every step of a run reads and writes the run row a
+     * few times, so a pool narrower than the runs that can be active at once is the whole harness
+     * queueing on ten connections. Default: the run cap plus four, for the lease renewer, the
+     * workspace pointer and the request threads. Capped at 64 because a Supabase pooler has its own
+     * ceiling and a pool wider than the database allows is worse than a queue.
+     */
+    public static int getDatabasePoolSize() {
+        return resolveDatabasePoolSize(get("DATABASE_POOL_SIZE"), getMaxConcurrentRuns());
+    }
+
+    static int resolveDatabasePoolSize(String raw, int maxConcurrentRuns) {
+        if (raw != null && !raw.isBlank()) {
+            return (int) Math.min(200L, parsePositiveLong("DATABASE_POOL_SIZE", raw, 36L));
+        }
+        return Math.min(64, Math.max(10, Math.max(1, maxConcurrentRuns) + 4));
+    }
+
+    /**
      * How many runs may wait for a free run slot once MAX_CONCURRENT_RUNS are active. Past this the
      * request is refused with a 429 as before; below it the request waits its turn, first come first
      * served, instead of being told to retry. 0 turns the queue off.

@@ -17,7 +17,10 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -149,6 +152,23 @@ class RedisAdmissionBackendTest {
         }
 
         @Override
+        public synchronized long evalRenew(String[] keys, String[] args) {
+            String runId = args[0];
+            long now = Long.parseLong(args[1]);
+            long slotExp = Long.parseLong(args[2]);
+            String userId = args[3];
+            prune(now);
+            if (!active.containsKey(runId)) {
+                return 0L;
+            }
+            active.put(runId, slotExp);
+            if (!userId.isEmpty()) {
+                users.computeIfAbsent(keys[3], k -> new HashMap<>()).put(runId, slotExp);
+            }
+            return 1L;
+        }
+
+        @Override
         public void publishFreed(String channel) {
             for (Runnable r : listeners) {
                 r.run();
@@ -259,6 +279,95 @@ class RedisAdmissionBackendTest {
         assertEquals(0, backend.activeRuns());
         assertEquals(AdmissionBackend.EnqueueState.ADMITTED,
                 backend.tryAcquireOrEnqueue("r-recovered", "u1", 1, 1, 1, Duration.ofSeconds(10), 0L, true));
+    }
+
+    @Test
+    void aRenewedSlotHoldsTheCapPastItsOriginalDeadline() {
+        SharedInMemoryCluster cluster = new SharedInMemoryCluster();
+        Clock clock = fixedClock(cluster.clockMs);
+        RedisAdmissionBackend backend = new RedisAdmissionBackend(cluster, "adm:", clock);
+
+        assertEquals(AdmissionBackend.EnqueueState.ADMITTED,
+                backend.tryAcquireOrEnqueue("r-live", "u1", 1, 1, 1, Duration.ofSeconds(10), 0L, true));
+
+        // Past the original deadline, but the run says it is still working.
+        cluster.clockMs.addAndGet(8_000L);
+        assertTrue(backend.renew("r-live", "u1", Duration.ofSeconds(10)), "a live slot renews");
+        cluster.clockMs.addAndGet(5_000L);
+        assertEquals(1, backend.activeRuns(), "the renewed slot is still held at 13s");
+        assertEquals(AdmissionBackend.EnqueueState.REJECTED_SLOTS_FULL,
+                backend.tryAcquireOrEnqueue("r-other", "u2", 1, 1, 1, Duration.ofSeconds(10), 0L, false),
+                "the cap still holds because the slot was renewed");
+
+        // Without another renewal it expires at 18s, which is what lets a crashed run self-heal.
+        cluster.clockMs.addAndGet(6_000L);
+        assertEquals(0, backend.activeRuns());
+        assertTrue(!backend.renew("r-live", "u1", Duration.ofSeconds(10)), "a slot that is gone does not renew");
+    }
+
+    /** Counts renewals and never loses the slot, so the test does not depend on Redis or timing races. */
+    private static final class CountingBackend implements AdmissionBackend {
+        final AtomicInteger renewals = new AtomicInteger();
+        final Set<String> held = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public EnqueueState tryAcquireOrEnqueue(String runId, String userId, int maxConcurrentRuns,
+                                                int maxQueuedRuns, int maxRunsPerUser, Duration slotTtl,
+                                                long queueDeadlineMs, boolean allowQueue) {
+            held.add(runId);
+            return EnqueueState.ADMITTED;
+        }
+
+        @Override
+        public WaitState tryPromote(String runId, String userId, int maxConcurrentRuns, Duration slotTtl) {
+            return WaitState.PROMOTED;
+        }
+
+        @Override
+        public boolean renew(String runId, String userId, Duration slotTtl) {
+            renewals.incrementAndGet();
+            return held.contains(runId);
+        }
+
+        @Override
+        public void release(String runId, String userId) {
+            held.remove(runId);
+        }
+
+        @Override
+        public int activeRuns() {
+            return held.size();
+        }
+
+        @Override
+        public int queueDepth() {
+            return 0;
+        }
+
+        @Override
+        public int activeRunsFor(String userId) {
+            return 0;
+        }
+    }
+
+    @Test
+    void aDistributedRunKeepsItsSlotRenewedWhileItWorks() throws Exception {
+        CountingBackend backend = new CountingBackend();
+        ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            // A 1.5s deadline renews about once a second, so a 2.5s run must renew at least once.
+            RunAdmission admission = new RunAdmission(4, 4, exec, backend, Duration.ofMillis(1_500L), Clock.systemUTC());
+            CompletableFuture<String> run = admission.submit("user-1", "r-long", waited -> {
+                Thread.sleep(2_500L);
+                return "done";
+            });
+            assertEquals("done", run.get(10, TimeUnit.SECONDS));
+            assertTrue(backend.renewals.get() >= 1,
+                    "the slot was renewed " + backend.renewals.get() + " times while the run worked");
+            assertTrue(backend.held.isEmpty(), "the slot is given back when the run ends");
+        } finally {
+            exec.shutdownNow();
+        }
     }
 
     @Test

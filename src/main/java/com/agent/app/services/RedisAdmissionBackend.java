@@ -139,12 +139,25 @@ public final class RedisAdmissionBackend implements AdmissionBackend {
             return 1
             """;
 
+    static final String RENEW_SLOT_LUA = """
+            if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+                redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[1])
+                if ARGV[4] ~= '' then
+                    redis.call('ZADD', KEYS[4], tonumber(ARGV[3]), ARGV[1])
+                end
+                return 1
+            end
+            return 0
+            """;
+
     interface Transport extends AutoCloseable {
         long evalAcquire(String[] keys, String[] args);
 
         long evalPromote(String[] keys, String[] args);
 
         void evalRelease(String[] keys, String[] args);
+
+        long evalRenew(String[] keys, String[] args);
 
         void publishFreed(String channel);
 
@@ -286,6 +299,28 @@ public final class RedisAdmissionBackend implements AdmissionBackend {
     }
 
     @Override
+    public boolean renew(String runId, String userId, Duration slotTtl) {
+        if (runId == null || runId.isBlank()) {
+            return false;
+        }
+        String uid = userId == null ? "" : userId.trim();
+        long now = clock.millis();
+        long slotExp = now + Math.max(1L, slotTtl.toMillis());
+        try {
+            return transport.evalRenew(
+                    new String[]{activeKey(), queueKey(), qmetaKey(), userKey(uid)},
+                    new String[]{runId, Long.toString(now), Long.toString(slotExp), uid}
+            ) == 1L;
+        } catch (RuntimeException e) {
+            // A renewal that cannot reach Redis leaves the deadline where it is. The run keeps going;
+            // the slot may be taken by someone else if the outage outlasts it, which is the same
+            // outcome as the process dying, and it is not worth failing a live run over.
+            System.err.println("Failed to renew admission slot in Redis for run " + runId + ": " + e.getMessage());
+            return true;
+        }
+    }
+
+    @Override
     public int activeRuns() {
         return (int) Math.max(0L, transport.countActive(activeKey(), clock.millis()));
     }
@@ -374,6 +409,12 @@ public final class RedisAdmissionBackend implements AdmissionBackend {
         @Override
         public void evalRelease(String[] keys, String[] args) {
             conn.sync().eval(RELEASE_LUA, ScriptOutputType.INTEGER, keys, args);
+        }
+
+        @Override
+        public long evalRenew(String[] keys, String[] args) {
+            Long res = conn.sync().eval(RENEW_SLOT_LUA, ScriptOutputType.INTEGER, keys, args);
+            return res != null ? res : 0L;
         }
 
         @Override

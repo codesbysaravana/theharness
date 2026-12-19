@@ -108,6 +108,20 @@ class ConfigTest {
     }
 
     @Test
+    void theDatabasePoolFollowsTheRunCapInsteadOfAFixedNumber() {
+        // The old pinned value was 10 while 32 runs could be active, so the pool was the queue.
+        assertEquals(36, Config.resolveDatabasePoolSize(null, 32));
+        assertEquals(14, Config.resolveDatabasePoolSize(" ", 10));
+        // Never narrower than the floor, never wider than the cap a pooler will take.
+        assertEquals(10, Config.resolveDatabasePoolSize(null, 1));
+        assertEquals(64, Config.resolveDatabasePoolSize(null, 512));
+        // An explicit setting wins, and is clamped so a typo cannot ask for thousands.
+        assertEquals(24, Config.resolveDatabasePoolSize("24", 32));
+        assertEquals(200, Config.resolveDatabasePoolSize("5000", 32));
+        assertThrows(IllegalStateException.class, () -> Config.resolveDatabasePoolSize("0", 32));
+    }
+
+    @Test
     void admissionStoreModeSelectsRedisWhenConfiguredInAutoMode() {
         assertEquals("local", Config.parseAdmissionStoreMode(null, null));
         assertEquals("local", Config.parseAdmissionStoreMode("auto", " "));

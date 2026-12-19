@@ -47,6 +47,15 @@ public interface AdmissionBackend extends AutoCloseable {
         return () -> {};
     }
 
+    /**
+     * Extends the slot this run holds. A slot is a lease with a deadline, so a run that outlives that
+     * deadline has to say it is still alive, or the cluster admits past its cap while the run is still
+     * working. Returns false when the slot is gone, which means another run may already have taken it.
+     */
+    default boolean renew(String runId, String userId, Duration slotTtl) {
+        return true;
+    }
+
     void release(String runId, String userId);
 
     int activeRuns();
