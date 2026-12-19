@@ -65,12 +65,12 @@ public class PostgresRunStore implements RunStore {
             INSERT INTO runs (
                 run_id, user_id, conversation_id, turn_id, status, step,
                 last_response_id, container_id, current_tool_calls, prompt,
-                final_response, error, total_tokens, next_seq, writer_epoch,
+                final_response, error, total_tokens, next_seq, next_rev, writer_epoch,
                 started_at, admitted_at, sandbox_ready_at, sandbox_wait_ms,
                 queue_wait_ms, first_model_call_at, first_tool_call_at,
                 last_heartbeat_at, ended_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (run_id) DO UPDATE
                 SET user_id = EXCLUDED.user_id,
                     conversation_id = EXCLUDED.conversation_id,
@@ -84,6 +84,7 @@ public class PostgresRunStore implements RunStore {
                     final_response = EXCLUDED.final_response,
                     error = EXCLUDED.error,
                     total_tokens = EXCLUDED.total_tokens,
+                    next_rev = runs.next_rev + 1,
                     writer_epoch = EXCLUDED.writer_epoch,
                     started_at = EXCLUDED.started_at,
                     admitted_at = EXCLUDED.admitted_at,
@@ -95,25 +96,27 @@ public class PostgresRunStore implements RunStore {
                     last_heartbeat_at = EXCLUDED.last_heartbeat_at,
                     ended_at = EXCLUDED.ended_at
                 WHERE runs.writer_epoch <= EXCLUDED.writer_epoch
+            RETURNING next_rev - 1 AS current_rev
             """;
 
     private static final String APPEND_EVENT_CTE_SQL = """
             WITH locked AS (
-                SELECT next_seq, writer_epoch
+                SELECT next_seq, next_rev, writer_epoch
                 FROM runs
                 WHERE run_id = ?
                 FOR UPDATE
             ),
             upsert AS (
                 INSERT INTO run_events (
-                    run_id, seq, event_id, ts, kind, depth, label, meta, detail,
+                    run_id, seq, rev, event_id, ts, kind, depth, label, meta, detail,
                     latency_ms, tokens_in, tokens_out, cost_usd, status, error, writer_epoch
                 )
-                SELECT ?, l.next_seq, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, l.next_seq, l.next_rev, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?
                 FROM locked l
                 WHERE l.writer_epoch <= ?
                 ON CONFLICT (run_id, event_id) DO UPDATE
                     SET ts = EXCLUDED.ts,
+                        rev = EXCLUDED.rev,
                         detail = EXCLUDED.detail,
                         latency_ms = EXCLUDED.latency_ms,
                         status = EXCLUDED.status,
@@ -121,7 +124,7 @@ public class PostgresRunStore implements RunStore {
                         writer_epoch = EXCLUDED.writer_epoch
                     WHERE run_events.status IN ('PENDING', 'RUNNING')
                       AND EXCLUDED.writer_epoch >= run_events.writer_epoch
-                RETURNING (xmax = 0) AS inserted_new
+                RETURNING (xmax = 0) AS inserted_new, rev
             ),
             bumped AS (
                 UPDATE runs
@@ -129,12 +132,17 @@ public class PostgresRunStore implements RunStore {
                         WHEN EXISTS (SELECT 1 FROM upsert WHERE inserted_new) THEN 1
                         ELSE 0
                     END,
+                    next_rev = next_rev + CASE
+                        WHEN EXISTS (SELECT 1 FROM upsert) THEN 1
+                        ELSE 0
+                    END,
                     writer_epoch = GREATEST(writer_epoch, ?),
                     last_heartbeat_at = ?
                 WHERE run_id = ? AND writer_epoch <= ?
-                RETURNING run_id
+                RETURNING next_rev - 1 AS current_rev
             )
-            SELECT EXISTS (SELECT 1 FROM bumped) AS ok
+            SELECT EXISTS (SELECT 1 FROM bumped) AS ok,
+                   COALESCE((SELECT rev FROM upsert LIMIT 1), (SELECT current_rev FROM bumped LIMIT 1), 0) AS rev
             """;
 
     private static final String RUN_COLUMNS = """
@@ -147,11 +155,22 @@ public class PostgresRunStore implements RunStore {
 
     private static final String LOAD_RUN_SQL = "SELECT " + RUN_COLUMNS + " FROM runs WHERE run_id = ?";
 
+    private static final String LOAD_RUN_WITH_CURSOR_SQL =
+            "SELECT " + RUN_COLUMNS + ", GREATEST(next_rev - 1, 0) AS current_rev FROM runs WHERE run_id = ?";
+
     private static final String LOAD_EVENTS_SQL = """
-            SELECT event_id, ts, kind, depth, label, meta, detail,
+            SELECT rev, event_id, ts, kind, depth, label, meta, detail,
                    latency_ms, tokens_in, tokens_out, cost_usd, status, error
             FROM run_events
             WHERE run_id = ?
+            ORDER BY seq ASC
+            """;
+
+    private static final String LOAD_EVENTS_AFTER_SQL = """
+            SELECT rev, event_id, ts, kind, depth, label, meta, detail,
+                   latency_ms, tokens_in, tokens_out, cost_usd, status, error
+            FROM run_events
+            WHERE run_id = ? AND rev > ?
             ORDER BY seq ASC
             """;
 
@@ -256,13 +275,18 @@ public class PostgresRunStore implements RunStore {
 
     @Override
     public void save(RunRecord record) {
+        saveWithCursor(record);
+    }
+
+    @Override
+    public long saveWithCursor(RunRecord record) {
         Objects.requireNonNull(record, "record must not be null");
         requireRunId(record.runId);
         long now = clock.millis();
 
         try (Connection conn = dataSource.getConnection()) {
             long epoch = resolveAndRenewEpoch(conn, record.runId, now);
-            saveWithEpoch(conn, record, epoch, now);
+            return saveWithEpoch(conn, record, epoch, now);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save run record: " + record.runId, e);
         }
@@ -270,13 +294,18 @@ public class PostgresRunStore implements RunStore {
 
     @Override
     public void appendEvent(String runId, TraceEvent event) {
+        appendEventWithCursor(runId, event);
+    }
+
+    @Override
+    public long appendEventWithCursor(String runId, TraceEvent event) {
         requireRunId(runId);
         Objects.requireNonNull(event, "event must not be null");
         long now = clock.millis();
 
         try (Connection conn = dataSource.getConnection()) {
             long epoch = resolveAndRenewEpoch(conn, runId, now);
-            appendEventWithEpoch(conn, runId, event, epoch, now);
+            return appendEventWithEpoch(conn, runId, event, epoch, now);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to append event for run: " + runId, e);
         }
@@ -292,11 +321,11 @@ public class PostgresRunStore implements RunStore {
         }
     }
 
-    void appendEventWithEpoch(String runId, TraceEvent event, long writerEpoch) {
+    long appendEventWithEpoch(String runId, TraceEvent event, long writerEpoch) {
         requireRunId(runId);
         Objects.requireNonNull(event, "event must not be null");
         try (Connection conn = dataSource.getConnection()) {
-            appendEventWithEpoch(conn, runId, event, writerEpoch, clock.millis());
+            return appendEventWithEpoch(conn, runId, event, writerEpoch, clock.millis());
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to append event for run: " + runId, e);
         }
@@ -320,6 +349,45 @@ public class PostgresRunStore implements RunStore {
             return Optional.of(record);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to load run record: " + runId, e);
+        }
+    }
+
+    @Override
+    public Optional<ReplaySlice> loadReplay(String runId, Long afterCursor) {
+        requireRunId(runId);
+        try (Connection conn = dataSource.getConnection()) {
+            RunRecord record;
+            long currentRev;
+            try (PreparedStatement ps = conn.prepareStatement(LOAD_RUN_WITH_CURSOR_SQL)) {
+                ps.setString(1, runId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Optional.empty();
+                    }
+                    record = mapRunRow(rs);
+                    currentRev = rs.getLong("current_rev");
+                }
+            }
+            long after = afterCursor != null ? Math.max(0L, afterCursor) : 0L;
+            List<CursorEvent> slice = afterCursor == null
+                    ? loadCursorEvents(conn, runId, null)
+                    : loadCursorEvents(conn, runId, after);
+            long maxLoadedRev = currentRev;
+            for (CursorEvent item : slice) {
+                if (item.cursor() > maxLoadedRev) {
+                    maxLoadedRev = item.cursor();
+                }
+            }
+            if (afterCursor == null) {
+                List<TraceEvent> allEvents = new ArrayList<>(slice.size());
+                for (CursorEvent item : slice) {
+                    allEvents.add(item.event());
+                }
+                record.events = allEvents;
+            }
+            return Optional.of(new ReplaySlice(record, Math.max(after, maxLoadedRev), slice));
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to load replay for run: " + runId, e);
         }
     }
 
@@ -377,8 +445,9 @@ public class PostgresRunStore implements RunStore {
         return entry.epoch;
     }
 
-    private void saveWithEpoch(Connection conn, RunRecord record, long writerEpoch, long now) throws SQLException {
+    private long saveWithEpoch(Connection conn, RunRecord record, long writerEpoch, long now) throws SQLException {
         String toolCallsJson = writeJson(record.currentToolCalls == null ? List.of() : record.currentToolCalls);
+        long cursor;
         try (PreparedStatement ps = conn.prepareStatement(UPSERT_RUN_SQL)) {
             int i = 1;
             ps.setString(i++, record.runId);
@@ -405,19 +474,23 @@ public class PostgresRunStore implements RunStore {
             ps.setLong(i++, record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : now);
             setNullableLong(ps, i, record.endedAt);
 
-            if (ps.executeUpdate() == 0) {
-                throw new IllegalStateException("Run write fenced by newer epoch for run: " + record.runId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new IllegalStateException("Run write fenced by newer epoch for run: " + record.runId);
+                }
+                cursor = rs.getLong(1);
             }
         }
 
         if (record.events != null && !record.events.isEmpty() && countEvents(conn, record.runId) == 0) {
             for (TraceEvent ev : record.events) {
-                appendEventWithEpoch(conn, record.runId, ev, writerEpoch, now);
+                cursor = appendEventWithEpoch(conn, record.runId, ev, writerEpoch, now);
             }
         }
+        return cursor;
     }
 
-    private void appendEventWithEpoch(
+    private long appendEventWithEpoch(
             Connection conn,
             String runId,
             TraceEvent event,
@@ -457,6 +530,7 @@ public class PostgresRunStore implements RunStore {
                 if (!rs.next() || !rs.getBoolean(1)) {
                     throw new IllegalStateException("Run append fenced or run missing: " + runId);
                 }
+                return rs.getLong(2);
             }
         }
     }
@@ -471,36 +545,53 @@ public class PostgresRunStore implements RunStore {
     }
 
     private List<TraceEvent> loadEvents(Connection conn, String runId) throws SQLException {
-        List<TraceEvent> events = new ArrayList<>();
-        try (PreparedStatement ps = conn.prepareStatement(LOAD_EVENTS_SQL)) {
+        List<CursorEvent> cursorEvents = loadCursorEvents(conn, runId, null);
+        List<TraceEvent> events = new ArrayList<>(cursorEvents.size());
+        for (CursorEvent item : cursorEvents) {
+            events.add(item.event());
+        }
+        return events;
+    }
+
+    private List<CursorEvent> loadCursorEvents(Connection conn, String runId, Long afterRev) throws SQLException {
+        List<CursorEvent> events = new ArrayList<>();
+        String sql = afterRev == null ? LOAD_EVENTS_SQL : LOAD_EVENTS_AFTER_SQL;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, runId);
+            if (afterRev != null) {
+                ps.setLong(2, afterRev);
+            }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    String detailJson = rs.getString("detail");
-                    List<List<String>> detail = detailJson == null
-                            ? null
-                            : readJson(detailJson, DETAIL_LIST_TYPE);
-                    String statusRaw = rs.getString("status");
-                    ToolCallStatus status = statusRaw == null ? null : ToolCallStatus.valueOf(statusRaw);
-                    events.add(new TraceEvent(
-                            rs.getLong("ts"),
-                            rs.getString("event_id"),
-                            rs.getString("kind"),
-                            rs.getInt("depth"),
-                            rs.getString("label"),
-                            rs.getString("meta"),
-                            detail,
-                            getNullableLong(rs, "latency_ms"),
-                            getNullableInt(rs, "tokens_in"),
-                            getNullableInt(rs, "tokens_out"),
-                            getNullableDouble(rs, "cost_usd"),
-                            status,
-                            rs.getString("error")
-                    ));
+                    events.add(new CursorEvent(rs.getLong("rev"), mapEventRow(rs)));
                 }
             }
         }
         return events;
+    }
+
+    private TraceEvent mapEventRow(ResultSet rs) throws SQLException {
+        String detailJson = rs.getString("detail");
+        List<List<String>> detail = detailJson == null
+                ? null
+                : readJson(detailJson, DETAIL_LIST_TYPE);
+        String statusRaw = rs.getString("status");
+        ToolCallStatus status = statusRaw == null ? null : ToolCallStatus.valueOf(statusRaw);
+        return new TraceEvent(
+                rs.getLong("ts"),
+                rs.getString("event_id"),
+                rs.getString("kind"),
+                rs.getInt("depth"),
+                rs.getString("label"),
+                rs.getString("meta"),
+                detail,
+                getNullableLong(rs, "latency_ms"),
+                getNullableInt(rs, "tokens_in"),
+                getNullableInt(rs, "tokens_out"),
+                getNullableDouble(rs, "cost_usd"),
+                status,
+                rs.getString("error")
+        );
     }
 
     private RunRecord mapRunRow(ResultSet rs) throws SQLException {

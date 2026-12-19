@@ -271,6 +271,10 @@ public class LLMService {
         return eventBus.subscribe(runId, listener);
     }
 
+    public AutoCloseable subscribeRunUpdates(String runId, RunEventBus.UpdateListener listener) {
+        return eventBus.subscribeUpdates(runId, listener);
+    }
+
     public int subscriberCount(String runId) {
         return eventBus.subscriberCount(runId);
     }
@@ -422,6 +426,16 @@ public class LLMService {
         }, VIRTUAL_EXECUTOR);
     }
 
+    public CompletableFuture<RunStore.ReplaySlice> getRunReplayAsync(String runId, Long afterCursor, String userId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return getRunReplay(runId, afterCursor, userId);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
     public CompletableFuture<RunRecord> cancelRunAsync(String runId, String userId) {
         return CompletableFuture.supplyAsync(() -> {
             try {
@@ -513,6 +527,18 @@ public class LLMService {
             throw new SecurityException("Forbidden: run belongs to another user");
         }
         return record;
+    }
+
+    public RunStore.ReplaySlice getRunReplay(String runId, Long afterCursor, String userId) {
+        if (runId == null || runId.isBlank()) {
+            throw new IllegalArgumentException("runId must not be blank");
+        }
+        RunStore.ReplaySlice slice = runStore.loadReplay(runId, afterCursor)
+                .orElseThrow(() -> new NoSuchElementException("Run not found: " + runId));
+        if (userId != null && !userId.equals(slice.record().userId)) {
+            throw new SecurityException("Forbidden: run belongs to another user");
+        }
+        return slice;
     }
 
     public String generate(String prompt) throws Exception {

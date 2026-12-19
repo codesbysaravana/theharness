@@ -59,12 +59,20 @@ public final class JsonResponses {
      * stream instead of writing a frame a client would read as a value.
      */
     public boolean sendSse(ChannelHandlerContext ctx, String eventName, ObjectNode body) {
+        return sendSse(ctx, null, eventName, body);
+    }
+
+    public boolean sendSse(ChannelHandlerContext ctx, String id, String eventName, ObjectNode body) {
         String json = json(body);
         if (json == null) {
             return false;
         }
-        String frame = "event: " + eventName + "\ndata: " + json + "\n\n";
-        ctx.writeAndFlush(new DefaultHttpContent(Unpooled.copiedBuffer(frame, CharsetUtil.UTF_8)));
+        StringBuilder frame = new StringBuilder();
+        if (id != null && !id.isBlank()) {
+            frame.append("id: ").append(id).append('\n');
+        }
+        frame.append("event: ").append(eventName).append("\ndata: ").append(json).append("\n\n");
+        ctx.writeAndFlush(new DefaultHttpContent(Unpooled.copiedBuffer(frame.toString(), CharsetUtil.UTF_8)));
         return true;
     }
 

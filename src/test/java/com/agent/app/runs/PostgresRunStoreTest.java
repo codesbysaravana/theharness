@@ -128,14 +128,27 @@ class PostgresRunStoreTest {
                         "{}", List.of(List.of("call_id", "c1"), List.of("output", "exit_code: 0")),
                         15L, null, null, null, ToolCallStatus.COMPLETED, null);
 
-                storeA.appendEvent(runId, step1);
-                storeA.appendEvent(runId, toolRun);
-                storeA.appendEvent(runId, stdout0);
-                // Idempotent duplicates should not add rows or reorder
-                storeA.appendEvent(runId, step1);
-                storeA.appendEvent(runId, stdout0);
-                // Tool upgrade updates in-place keeping its original seq between step1 and stdout0
-                storeA.appendEvent(runId, toolDone);
+                long stepRev = storeA.appendEventWithCursor(runId, step1);
+                long toolRunRev = storeA.appendEventWithCursor(runId, toolRun);
+                long stdoutRev = storeA.appendEventWithCursor(runId, stdout0);
+                // Idempotent duplicates should not add rows, bump seq/rev, or reorder
+                long dupStepRev = storeA.appendEventWithCursor(runId, step1);
+                long dupStdoutRev = storeA.appendEventWithCursor(runId, stdout0);
+                assertTrue(toolRunRev > stepRev);
+                assertTrue(stdoutRev > toolRunRev);
+                assertEquals(stdoutRev, dupStepRev);
+                assertEquals(stdoutRev, dupStdoutRev);
+
+                // Tool upgrade updates in-place keeping its original seq between step1 and stdout0,
+                // while bumping rev past stdoutRev so cursor replay catches the transition
+                long toolDoneRev = storeA.appendEventWithCursor(runId, toolDone);
+                assertTrue(toolDoneRev > stdoutRev);
+
+                RunStore.ReplaySlice deltaAfterStdout = storeA.loadReplay(runId, stdoutRev).orElseThrow();
+                assertEquals(1, deltaAfterStdout.events().size());
+                assertEquals("ev-tool-c1", deltaAfterStdout.events().get(0).event().id());
+                assertEquals(ToolCallStatus.COMPLETED, deltaAfterStdout.events().get(0).event().status());
+                assertEquals(toolDoneRev, deltaAfterStdout.latestCursor());
 
                 RunRecord loaded = storeA.load(runId).orElseThrow();
                 assertEquals(3, loaded.events.size());
@@ -250,7 +263,9 @@ class PostgresRunStoreTest {
                     case "executeQuery" -> {
                         boolean hasRow = sql.contains("INSERT INTO run_leases")
                                 ? claimReturnsRow
-                                : !sql.stripLeading().startsWith("SELECT");
+                                : sql.contains("INSERT INTO runs")
+                                        ? updateCount > 0
+                                        : !sql.stripLeading().startsWith("SELECT");
                         yield stubResultSet(hasRow, cteOk);
                     }
                     case "close" -> null;

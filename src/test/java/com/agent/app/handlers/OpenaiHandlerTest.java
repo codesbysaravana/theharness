@@ -840,6 +840,147 @@ class OpenaiHandlerTest {
         assertFalse(channel.isOpen(), "the stream ends when its run cannot be written");
     }
 
+    @Test
+    void streamRunEventsReplaysAfterLastEventIdDedupesAndOmitsIdOnDelta() throws Exception {
+        com.agent.app.runs.RunEventBus bus = new com.agent.app.runs.RunEventBus();
+        com.agent.app.runs.RunRecord record = new com.agent.app.runs.RunRecord("run-replay", "prompt");
+        record.status = com.agent.app.runs.RunStatus.RUNNING;
+        record.step = 1;
+        var ev1 = new com.agent.app.runs.RunRecord.TraceEvent(
+                100L, "ev-step-1", "step", 0, "step 1", null, null, null, null, null, null, null, null);
+        var ev2 = new com.agent.app.runs.RunRecord.TraceEvent(
+                200L, "ev-tool-1", "tool", 2, "run_command", "{}", null, 5L, null, null, null,
+                com.agent.app.runs.RunRecord.ToolCallStatus.COMPLETED, null);
+        var ev3 = new com.agent.app.runs.RunRecord.TraceEvent(
+                300L, "ev-step-2", "step", 0, "step 2", null, null, null, null, null, null, null, null);
+        record.events = new java.util.ArrayList<>(java.util.List.of(ev1, ev2));
+
+        com.agent.app.runs.RunStore store = new com.agent.app.runs.RunStore() {
+            @Override
+            public void save(com.agent.app.runs.RunRecord toSave) {}
+
+            @Override
+            public java.util.Optional<com.agent.app.runs.RunRecord> load(String runId) {
+                return java.util.Optional.of(record);
+            }
+        };
+
+        LLMService service = new LLMService(
+                new ToolRegistry(),
+                store,
+                bus,
+                new com.agent.app.workspace.WorkspaceManager(),
+                new com.agent.app.tools.SandboxExecutor() {
+                    @Override public ExecutionResult execute(Request request) { return new ExecutionResult(0, "", false); }
+                    @Override public void release(String runId) {}
+                    @Override public int sweepOrphans(java.util.Set<String> liveRunIds) { return 0; }
+                },
+                new com.agent.app.conversations.FileConversationStore(java.nio.file.Path.of("target/test-conv-replay")),
+                new CannedModelProvider(body -> {
+                    throw new IllegalStateException("no model call expected");
+                })
+        ) {
+            @Override
+            public java.util.concurrent.CompletableFuture<com.agent.app.runs.RunStore.ReplaySlice> getRunReplayAsync(
+                    String runId, Long afterCursor, String userId) {
+                // Simulate a stale update (cursor=2) arriving before head completes, then send replay(cursor=2)
+                bus.publishEvent(2L, record, ev2);
+                return super.getRunReplayAsync(runId, afterCursor, userId);
+            }
+        };
+
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service);
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", handler::streamRunEvents);
+        EmbeddedChannel channel = new EmbeddedChannel(new DispatcherHandler(router));
+        DefaultFullHttpRequest req = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                "/runs/run-replay/events",
+                Unpooled.copiedBuffer("", CharsetUtil.UTF_8)
+        );
+        req.headers().set("Last-Event-ID", "1");
+        channel.writeInbound(req);
+
+        StringBuilder frames = new StringBuilder();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            channel.runPendingTasks();
+            Object out = channel.readOutbound();
+            if (out == null) {
+                if (frames.toString().contains("event: replay")) {
+                    break;
+                }
+                Thread.sleep(10);
+                continue;
+            }
+            if (out instanceof io.netty.handler.codec.http.HttpContent content) {
+                frames.append(content.content().toString(CharsetUtil.UTF_8));
+            }
+            io.netty.util.ReferenceCountUtil.release(out);
+        }
+        String initial = frames.toString();
+        assertTrue(initial.contains("id: 2\nevent: replay\n"), "expected id: 2 and replay event, got:\n" + initial);
+        assertFalse(initial.contains("ev-step-1"), "ev-step-1 (cursor 1) must not be replayed");
+        assertTrue(initial.contains("ev-tool-1"), "ev-tool-1 (cursor 2) must be replayed");
+        // Duplicate buffered cursor=2 must be skipped
+        assertEquals(initial.indexOf("ev-tool-1"), initial.lastIndexOf("ev-tool-1"));
+
+        // Stream delta (no id:) then live event (cursor=3) then terminal state (cursor=4)
+        bus.publishDelta("run-replay", "text", "hel");
+        bus.publishEvent(3L, record, ev3);
+        record.status = com.agent.app.runs.RunStatus.COMPLETED;
+        bus.publishState(4L, record);
+
+        StringBuilder live = new StringBuilder();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            channel.runPendingTasks();
+            Object out = channel.readOutbound();
+            if (out == null) {
+                if (!channel.isOpen() || live.toString().contains("event: done")) {
+                    break;
+                }
+                Thread.sleep(10);
+                continue;
+            }
+            if (out instanceof io.netty.handler.codec.http.HttpContent content) {
+                live.append(content.content().toString(CharsetUtil.UTF_8));
+            }
+            io.netty.util.ReferenceCountUtil.release(out);
+        }
+        String tail = live.toString();
+        assertTrue(tail.contains("event: delta\ndata:"), "delta frame missing");
+        assertFalse(tail.contains("id: \nevent: delta"), "delta must not emit id");
+        assertTrue(tail.contains("id: 3\nevent: update\n"), "live event must carry cursor 3, got:\n" + tail);
+        assertTrue(tail.contains("ev-step-2"), tail);
+        assertTrue(tail.contains("id: 4\nevent: done\n"), "terminal frame must carry cursor 4, got:\n" + tail);
+    }
+
+    @Test
+    void streamRunEventsRejectsInvalidCursor() {
+        StubLLMService service = new StubLLMService();
+        Router router = new Router();
+        OpenaiHandler handler = new OpenaiHandler(service);
+        router.addRoute(HttpMethod.GET, "/runs/{id}/events", handler::streamRunEvents);
+
+        EmbeddedChannel ch1 = new EmbeddedChannel(new DispatcherHandler(router));
+        ch1.writeInbound(new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/runs/r1/events?afterSeq=-5",
+                Unpooled.copiedBuffer("", CharsetUtil.UTF_8)));
+        ch1.runPendingTasks();
+        FullHttpResponse r1 = ch1.readOutbound();
+        assertEquals(HttpResponseStatus.BAD_REQUEST, r1.status());
+
+        EmbeddedChannel ch2 = new EmbeddedChannel(new DispatcherHandler(router));
+        DefaultFullHttpRequest badHeader = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/runs/r1/events",
+                Unpooled.copiedBuffer("", CharsetUtil.UTF_8));
+        badHeader.headers().set("Last-Event-ID", "not-a-num");
+        ch2.writeInbound(badHeader);
+        ch2.runPendingTasks();
+        FullHttpResponse r2 = ch2.readOutbound();
+        assertEquals(HttpResponseStatus.BAD_REQUEST, r2.status());
+    }
+
     private FullHttpResponse dispatch(LLMService service, HttpMethod method, String path, String body) {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(service);

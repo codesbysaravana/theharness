@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>Counting is in this process and in memory, deliberately. A run that a dead process left behind
  * is marked INTERRUPTED at startup and holds nothing here, because nothing here survived the restart:
  * there is no counter to leak and no cleanup step to get wrong. The trade is that a second harness
- * process would keep its own counts, which is the same trade the global semaphore already makes.
+ * process would keep its000n counts, which is the same trade the global semaphore already makes.
  */
 public final class RunAdmission {
 

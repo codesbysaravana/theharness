@@ -6,8 +6,10 @@ import com.agent.app.auth.AuthVerifier.AuthPrincipal;
 import com.agent.app.router.JsonResponses;
 import com.agent.app.router.RouteHandler;
 import com.agent.app.router.Router;
+import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
+import com.agent.app.runs.RunStore;
 import com.agent.app.services.LLMService;
 import com.agent.app.services.RunAdmission.CapacityException;
 import com.agent.app.services.LLMService.RunResult;
@@ -36,6 +38,7 @@ import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class OpenaiHandler implements RouteHandler {
@@ -264,47 +267,45 @@ public class OpenaiHandler implements RouteHandler {
             return;
         }
 
+        final Long afterCursor;
+        try {
+            afterCursor = parseAfterCursor(req);
+        } catch (IllegalArgumentException e) {
+            responses.sendBody(ctx, HttpResponseStatus.BAD_REQUEST, RunView.error(runId, e.getMessage()), keepAlive);
+            return;
+        }
+
         String userId = callerUserId(ctx);
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicReference<AutoCloseable> subscriptionRef = new AtomicReference<>();
         AtomicReference<AutoCloseable> deltaSubscriptionRef = new AtomicReference<>();
-        // Nothing may go out before the response head. An update that arrives while the head is still
-        // being written is held here and replayed the moment the head is out.
+        // Subscribe before reading the store so nothing emitted mid-read can slip through a gap.
+        // Anything arriving before the initial/replay frame goes out buffers here and is deduped
+        // against the replayed cursor when drained.
         AtomicBoolean headWritten = new AtomicBoolean(false);
-        java.util.Queue<Runnable> beforeHead = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        AtomicLong highWaterCursor = new AtomicLong(afterCursor != null ? afterCursor : 0L);
+        java.util.Queue<RunEventBus.RunUpdate> beforeHead = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
-        AutoCloseable sub = llmService.subscribeRun(runId, snapshot ->
+        AutoCloseable sub = llmService.subscribeRunUpdates(runId, update ->
                 ctx.executor().execute(() -> {
                     if (closed.get() || !ctx.channel().isActive()) {
                         return;
                     }
-                    Runnable write = () -> {
-                        boolean terminal = isTerminal(snapshot.status);
-                        if (!sendRunFrame(ctx, terminal ? "done" : "update", snapshot)) {
-                            return;
-                        }
-                        if (terminal && closed.compareAndSet(false, true)) {
-                            closeQuietly(subscriptionRef.get());
-                            closeQuietly(deltaSubscriptionRef.get());
-                            ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT)
-                                    .addListener(ChannelFutureListener.CLOSE);
-                        }
-                    };
                     if (!headWritten.get()) {
-                        beforeHead.add(write);
+                        beforeHead.add(update);
                         return;
                     }
-                    write.run();
+                    emitRunUpdate(ctx, update, highWaterCursor, closed, subscriptionRef, deltaSubscriptionRef);
                 })
         );
         subscriptionRef.set(sub);
         ctx.channel().closeFuture().addListener(f -> {
             closed.set(true);
             closeQuietly(subscriptionRef.get());
-                        closeQuietly(deltaSubscriptionRef.get());
+            closeQuietly(deltaSubscriptionRef.get());
         });
 
-        llmService.getRunAsync(runId, userId).whenComplete((record, err) ->
+        llmService.getRunReplayAsync(runId, afterCursor, userId).whenComplete((slice, err) ->
                 ctx.executor().execute(() -> {
                     if (closed.get() || !ctx.channel().isActive()) {
                         closeQuietly(subscriptionRef.get());
@@ -327,18 +328,35 @@ public class OpenaiHandler implements RouteHandler {
                     headers.headers().set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
                     ctx.writeAndFlush(headers);
 
+                    RunRecord record = slice.record();
+                    long replayCursor = slice.latestCursor();
+                    highWaterCursor.accumulateAndGet(replayCursor, Math::max);
+                    String frameId = replayCursor > 0L ? String.valueOf(replayCursor) : null;
+
                     boolean terminal = isTerminal(record.status);
-                    if (!sendRunFrame(ctx, terminal ? "done" : "snapshot", record)) {
+                    String initialEvent = terminal ? "done" : (afterCursor != null ? "replay" : "snapshot");
+                    List<RunRecord.TraceEvent> initialEvents = afterCursor != null
+                            ? slice.events().stream().map(RunStore.CursorEvent::event).toList()
+                            : record.events;
+                    if (!sendRunFrame(ctx, frameId, initialEvent, record, initialEvents)) {
                         return;
                     }
                     headWritten.set(true);
-                    for (Runnable queued = beforeHead.poll(); queued != null; queued = beforeHead.poll()) {
-                        queued.run();
+
+                    for (RunEventBus.RunUpdate queued = beforeHead.poll(); queued != null; queued = beforeHead.poll()) {
+                        if (queued.cursor() > 0L && queued.cursor() <= highWaterCursor.get()) {
+                            continue;
+                        }
+                        emitRunUpdate(ctx, queued, highWaterCursor, closed, subscriptionRef, deltaSubscriptionRef);
+                        if (closed.get()) {
+                            return;
+                        }
                     }
-                    if (!terminal) {
-                        // Model output as it streams. Subscribed after the headers and snapshot so a
-                        // delta never arrives before them; what the current call has produced so far
-                        // is replayed first.
+
+                    if (!terminal && !closed.get()) {
+                        // Model output as it streams. Subscribed after headers and snapshot/replay so
+                        // deltas never arrive ahead of them, and emitted without `id:` so browser
+                        // Last-Event-ID stays anchored to the last durable Postgres rev cursor.
                         deltaSubscriptionRef.set(llmService.subscribeDeltas(runId, (kind, text) ->
                                 ctx.executor().execute(() -> {
                                     if (closed.get() || !ctx.channel().isActive()) {
@@ -347,7 +365,7 @@ public class OpenaiHandler implements RouteHandler {
                                     ObjectNode delta = mapper.createObjectNode();
                                     delta.put("kind", kind);
                                     delta.put("text", text);
-                                    responses.sendSse(ctx, "delta", delta);
+                                    responses.sendSse(ctx, null, "delta", delta);
                                 })));
                     }
                     if (terminal && closed.compareAndSet(false, true)) {
@@ -357,6 +375,57 @@ public class OpenaiHandler implements RouteHandler {
                     }
                 })
         );
+    }
+
+    private void emitRunUpdate(
+            ChannelHandlerContext ctx,
+            RunEventBus.RunUpdate update,
+            AtomicLong highWaterCursor,
+            AtomicBoolean closed,
+            AtomicReference<AutoCloseable> subscriptionRef,
+            AtomicReference<AutoCloseable> deltaSubscriptionRef
+    ) {
+        if (closed.get() || !ctx.channel().isActive() || update == null || update.summary() == null) {
+            return;
+        }
+        if (update.cursor() > 0L) {
+            long current = highWaterCursor.get();
+            if (update.cursor() <= current) {
+                return;
+            }
+            highWaterCursor.accumulateAndGet(update.cursor(), Math::max);
+        }
+        boolean terminal = isTerminal(update.summary().status);
+        String eventName = terminal ? "done" : "update";
+        String frameId = update.cursor() > 0L ? String.valueOf(update.cursor()) : null;
+        List<RunRecord.TraceEvent> events = update.event() != null ? List.of(update.event()) : List.of();
+        if (!sendRunFrame(ctx, frameId, eventName, update.summary(), events)) {
+            return;
+        }
+        if (terminal && closed.compareAndSet(false, true)) {
+            closeQuietly(subscriptionRef.get());
+            closeQuietly(deltaSubscriptionRef.get());
+            ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT)
+                    .addListener(ChannelFutureListener.CLOSE);
+        }
+    }
+
+    private static Long parseAfterCursor(FullHttpRequest req) {
+        QueryStringDecoder qsd = new QueryStringDecoder(req.uri());
+        List<String> param = qsd.parameters().get("afterSeq");
+        String raw = (param != null && !param.isEmpty()) ? param.get(0) : req.headers().get("Last-Event-ID");
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            long parsed = Long.parseLong(raw.trim());
+            if (parsed < 0L) {
+                throw new IllegalArgumentException("afterSeq/Last-Event-ID must be non-negative");
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid afterSeq/Last-Event-ID cursor: " + raw);
+        }
     }
 
 
@@ -382,8 +451,14 @@ public class OpenaiHandler implements RouteHandler {
      * has gone out cannot be taken back. Closing is what the channel's own close listener already
      * cleans up after, so the subscriptions go with it.
      */
-    private boolean sendRunFrame(ChannelHandlerContext ctx, String eventName, RunRecord record) {
-        if (responses.sendSse(ctx, eventName, RunView.detail(record))) {
+    private boolean sendRunFrame(
+            ChannelHandlerContext ctx,
+            String id,
+            String eventName,
+            RunRecord record,
+            List<RunRecord.TraceEvent> events
+    ) {
+        if (responses.sendSse(ctx, id, eventName, RunView.detail(record, events))) {
             return true;
         }
         ctx.close();

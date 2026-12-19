@@ -47,6 +47,7 @@ public class FileRunStore implements RunStore {
      * machine as about the code.
      */
     private final AtomicLong parsedRecords = new AtomicLong();
+    private final ConcurrentHashMap<String, AtomicLong> runCursors = new ConcurrentHashMap<>();
 
     public FileRunStore() {
         this(Path.of("runs"));
@@ -66,23 +67,32 @@ public class FileRunStore implements RunStore {
 
     @Override
     public void save(RunRecord record) {
+        saveWithCursor(record);
+    }
+
+    @Override
+    public long saveWithCursor(RunRecord record) {
         Objects.requireNonNull(record, "record must not be null");
         Path target = resolveRunFile(record.runId, ".json");
         Path eventsFile = resolveRunFile(record.runId, ".events.jsonl");
 
+        final long[] cursorOut = {0L};
         withWriteLock(record.runId, "Failed to save run record: " + record.runId, () -> {
             // If an external caller populated events directly without appendEvent, persist the ones
             // the log does not already hold. The record carries the whole ordered history, so the log's
             // own length says where to start; writing only when the file was missing used to drop
             // every event a later save brought with it.
+            int logged = countEventLines(eventsFile);
             if (record.events != null && !record.events.isEmpty()) {
-                int alreadyLogged = countEventLines(eventsFile);
-                if (record.events.size() > alreadyLogged) {
-                    appendEventLines(eventsFile, record.events.subList(alreadyLogged, record.events.size()));
+                if (record.events.size() > logged) {
+                    appendEventLines(eventsFile, record.events.subList(logged, record.events.size()));
+                    logged = record.events.size();
                 }
             }
             writeAtomically(metadataSnapshot(record), target);
+            cursorOut[0] = bumpCursor(record.runId, logged);
         });
+        return cursorOut[0];
     }
 
     /** How many events the append-only log already holds, so a save adds only the new ones. */
@@ -99,11 +109,72 @@ public class FileRunStore implements RunStore {
 
     @Override
     public void appendEvent(String runId, RunRecord.TraceEvent event) {
+        appendEventWithCursor(runId, event);
+    }
+
+    @Override
+    public long appendEventWithCursor(String runId, RunRecord.TraceEvent event) {
         Objects.requireNonNull(event, "event must not be null");
         Path eventsFile = resolveRunFile(runId, ".events.jsonl");
-        withWriteLock(runId, "Failed to append event for run: " + runId, () ->
-                appendEventLines(eventsFile, List.of(event))
-        );
+        final long[] cursorOut = {0L};
+        withWriteLock(runId, "Failed to append event for run: " + runId, () -> {
+            appendEventLines(eventsFile, List.of(event));
+            int logged = countEventLines(eventsFile);
+            cursorOut[0] = bumpCursor(runId, logged);
+        });
+        return cursorOut[0];
+    }
+
+    @Override
+    public Optional<ReplaySlice> loadReplay(String runId, Long afterCursor) {
+        Optional<RunRecord> loaded = load(runId);
+        if (loaded.isEmpty()) {
+            return Optional.empty();
+        }
+        RunRecord record = loaded.get();
+        Path eventsFile = resolveRunFile(runId, ".events.jsonl");
+        List<CursorEvent> slice = new ArrayList<>();
+        long after = afterCursor != null ? Math.max(0L, afterCursor) : 0L;
+        long maxSeen = currentCursor(runId);
+        if (Files.exists(eventsFile)) {
+            try {
+                List<String> lines = Files.readAllLines(eventsFile, StandardCharsets.UTF_8);
+                long seq = 0L;
+                Map<String, CursorEvent> coalesced = new LinkedHashMap<>();
+                List<CursorEvent> unkeyed = new ArrayList<>();
+                for (String line : lines) {
+                    if (line.isBlank()) {
+                        continue;
+                    }
+                    seq++;
+                    if (afterCursor == null || seq > after) {
+                        RunRecord.TraceEvent ev = mapper.readValue(line, RunRecord.TraceEvent.class);
+                        CursorEvent ce = new CursorEvent(seq, ev);
+                        if (ev.id() != null && !ev.id().isBlank()) {
+                            coalesced.put(ev.id(), ce);
+                        } else {
+                            unkeyed.add(ce);
+                        }
+                    }
+                }
+                slice.addAll(coalesced.values());
+                slice.addAll(unkeyed);
+                maxSeen = Math.max(maxSeen, seq);
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to read events log: " + eventsFile, e);
+            }
+        }
+        return Optional.of(new ReplaySlice(record, Math.max(after, maxSeen), slice));
+    }
+
+    private long bumpCursor(String runId, int minimumFloor) {
+        AtomicLong counter = runCursors.computeIfAbsent(runId, id -> new AtomicLong(minimumFloor));
+        return counter.updateAndGet(cur -> Math.max(cur + 1L, minimumFloor));
+    }
+
+    private long currentCursor(String runId) {
+        AtomicLong counter = runCursors.get(runId);
+        return counter != null ? counter.get() : 0L;
     }
 
     @Override

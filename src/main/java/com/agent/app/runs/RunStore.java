@@ -11,11 +11,46 @@ public interface RunStore {
         void close();
     }
 
+    /** An event paired with its monotonic change-stream cursor ({@code rev} in Postgres). */
+    record CursorEvent(long cursor, RunRecord.TraceEvent event) {}
+
+    /** A run snapshot or replay slice paired with the latest committed cursor for SSE {@code id:}. */
+    record ReplaySlice(RunRecord record, long latestCursor, List<CursorEvent> events) {}
+
     void save(RunRecord record);
+
+    default long saveWithCursor(RunRecord record) {
+        save(record);
+        return 0L;
+    }
 
     default void appendEvent(String runId, RunRecord.TraceEvent event) {}
 
+    default long appendEventWithCursor(String runId, RunRecord.TraceEvent event) {
+        appendEvent(runId, event);
+        return 0L;
+    }
+
     Optional<RunRecord> load(String runId);
+
+    default Optional<ReplaySlice> loadReplay(String runId, Long afterCursor) {
+        Optional<RunRecord> loaded = load(runId);
+        if (loaded.isEmpty()) {
+            return Optional.empty();
+        }
+        RunRecord record = loaded.get();
+        List<RunRecord.TraceEvent> all = record.events != null ? record.events : List.of();
+        long after = afterCursor != null ? Math.max(0L, afterCursor) : 0L;
+        List<CursorEvent> slice = new ArrayList<>();
+        for (int i = 0; i < all.size(); i++) {
+            long cursor = i + 1L;
+            if (afterCursor == null || cursor > after) {
+                slice.add(new CursorEvent(cursor, all.get(i)));
+            }
+        }
+        long latest = Math.max(after, all.size());
+        return Optional.of(new ReplaySlice(record, latest, slice));
+    }
 
     default List<RunRecord> listAll() {
         return List.of();

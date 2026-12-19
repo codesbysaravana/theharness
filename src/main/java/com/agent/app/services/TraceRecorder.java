@@ -121,15 +121,15 @@ final class TraceRecorder {
             record.events = new ArrayList<>();
         }
         upsert(record.events, event);
-        runStore.appendEvent(record.runId, event);
-        eventBus.publish(snapshotOf(record));
+        long cursor = runStore.appendEventWithCursor(record.runId, event);
+        eventBus.publishEvent(cursor, snapshotOf(record), event);
     }
 
     /** Writes the record down and hands the new snapshot to every watcher. */
     void save(RunRecord record) {
         record.lastHeartbeatAt = clock.millis();
-        runStore.save(record);
-        eventBus.publish(snapshotOf(record));
+        long cursor = runStore.saveWithCursor(record);
+        eventBus.publishState(cursor, snapshotOf(record));
     }
 
     /** Drops the half-streamed text a watcher may be holding, once a model call is done with it. */

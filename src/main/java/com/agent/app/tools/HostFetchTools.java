@@ -27,17 +27,6 @@ import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
-/**
- * Public read-only reads that run on the harness host instead of inside the sandbox: {@code fetch_url}
- * returns one page as text, {@code git_clone} puts one public repository into the conversation
- * workspace the sandbox already has mounted at {@code /workspace}. The sandbox keeps its network off
- * and content still gets in.
- *
- * <p>Both tools refuse any host that is not on the allowlist, and a redirect is checked exactly like
- * the first request, so an allowed host cannot hand the fetch to a host that is not allowed. Neither
- * tool sends credentials, cookies or a request body, and neither writes anything outside the
- * workspace.
- */
 public final class HostFetchTools {
 
     public static final String FETCH_TOOL = "fetch_url";

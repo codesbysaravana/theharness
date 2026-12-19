@@ -28,6 +28,11 @@ final class RunView {
 
     /** GET /runs/{id} and the event stream's snapshot: everything a reader needs to draw a run. */
     static ObjectNode detail(RunRecord run) {
+        return detail(run, run.events);
+    }
+
+    /** Same detail envelope carrying an explicit subset of events (for cursor replay and live updates). */
+    static ObjectNode detail(RunRecord run, List<TraceEvent> eventsToInclude) {
         ObjectNode node = summaryFields(run);
         timingFields(node, run);
         if (run.lastResponseId != null) {
@@ -50,8 +55,8 @@ final class RunView {
             }
         }
         ArrayNode events = node.putArray("events");
-        if (run.events != null) {
-            for (TraceEvent event : run.events) {
+        if (eventsToInclude != null) {
+            for (TraceEvent event : eventsToInclude) {
                 events.add(eventFields(event));
             }
         }

@@ -25,6 +25,8 @@ import com.agent.app.router.Router;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.PostgresDataSource;
 import com.agent.app.runs.PostgresRunStore;
+import com.agent.app.runs.RedisRunEventBridge;
+import com.agent.app.runs.RunEventBus;
 import com.agent.app.runs.RunRecord;
 import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
@@ -120,9 +122,23 @@ public class App {
         ScheduledExecutorService workspacePruner = scheduleWorkspacePrune(
                 () -> pruneExpiredWorkspaces(runStore, workspaces),
                 WORKSPACE_PRUNE_INTERVAL.toMillis());
+        RunEventBus eventBus = new RunEventBus();
+        RedisRunEventBridge redisEventBridge = null;
+        String redisUri = Config.getRedisUri();
+        if (redisUri != null) {
+            redisEventBridge = new RedisRunEventBridge(
+                    eventBus,
+                    redisUri,
+                    Config.getRedisEventChannelPrefix(),
+                    Config.getInstanceId()
+            );
+            eventBus.setBridge(redisEventBridge);
+            System.out.println("RunEventBus: Redis Pub/Sub enabled (prefix=" + Config.getRedisEventChannelPrefix() + ")");
+        }
         LLMService llmService = new LLMService(
                 tools,
                 runStore,
+                eventBus,
                 workspaces,
                 sandboxExecutor,
                 conversationStore,
@@ -196,6 +212,9 @@ public class App {
         } finally {
             workspacePruner.shutdownNow();
             sandboxExecutor.close();
+            if (redisEventBridge != null) {
+                redisEventBridge.close();
+            }
             if (postgresDataSource != null) {
                 postgresDataSource.close();
             }
@@ -341,7 +360,11 @@ public class App {
     public static CorsHandler createCorsHandler() {
         CorsConfig corsConfig = CorsConfigBuilder.forAnyOrigin()
                 .allowedRequestMethods(HttpMethod.GET, HttpMethod.POST, HttpMethod.OPTIONS)
-                .allowedRequestHeaders(HttpHeaderNames.CONTENT_TYPE, HttpHeaderNames.AUTHORIZATION)
+                .allowedRequestHeaders(
+                        HttpHeaderNames.CONTENT_TYPE.toString(),
+                        HttpHeaderNames.AUTHORIZATION.toString(),
+                        "Last-Event-ID"
+                )
                 .build();
         return new CorsHandler(corsConfig);
     }

@@ -313,6 +313,30 @@ export interface StreamDelta {
  * `onDelta` gets each piece of model output as it streams (`event: delta`), and `null` whenever a
  * snapshot, update or done event arrives, because by then the finished call is in the run itself.
  */
+function isTerminalRunStatus(status: RunStatus): boolean {
+  return status === 'COMPLETED' || status === 'FAILED' || status === 'INTERRUPTED' || status === 'CANCELLED';
+}
+
+function mergeRunUpdate(prev: Run | null, incoming: Run, replaceEvents: boolean): Run {
+  if (!prev || replaceEvents) {
+    return incoming;
+  }
+  const mergedEvents = [...prev.events];
+  for (const ev of incoming.events) {
+    const idx = ev.id ? mergedEvents.findIndex((existing) => existing.id === ev.id) : -1;
+    if (idx >= 0) {
+      mergedEvents[idx] = ev;
+    } else {
+      mergedEvents.push(ev);
+    }
+  }
+  return {
+    ...prev,
+    ...incoming,
+    events: mergedEvents
+  };
+}
+
 export function subscribeRun(
   runId: string,
   onUpdate: (run: Run | null) => void,
@@ -320,49 +344,104 @@ export function subscribeRun(
 ): () => void {
   const controller = new AbortController();
   let cancelled = false;
+  let currentRun: Run | null = null;
+  let lastCursor: string | null = null;
+
+  const RECONNECT_DELAYS_MS = [1000, 2000, 5000];
+
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      controller.signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+    });
 
   const pump = async () => {
-    try {
-      const res = await authorizedFetch(`/api/runs/${encodeURIComponent(runId)}/events`, {
-        headers: { Accept: 'text/event-stream' },
-        signal: controller.signal
-      });
-      if (cancelled) return;
+    let reconnectAttempt = 0;
 
-      if (res.status === 404 || res.status === 403 || res.status === 401 || !res.ok || !res.body) {
-        onUpdate(null);
-        return;
-      }
+    while (!cancelled) {
+      try {
+        const headers: Record<string, string> = { Accept: 'text/event-stream' };
+        if (lastCursor !== null) {
+          headers['Last-Event-ID'] = lastCursor;
+        }
+        const res = await authorizedFetch(`/api/runs/${encodeURIComponent(runId)}/events`, {
+          headers,
+          signal: controller.signal
+        });
+        if (cancelled) return;
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+        if (res.status === 404 || res.status === 403 || res.status === 401 || !res.ok || !res.body) {
+          onUpdate(null);
+          return;
+        }
 
-      while (!cancelled) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        reconnectAttempt = 0;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
 
-        let boundary = buffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const rawBlock = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          handleSseBlock(rawBlock, onUpdate, onDelta);
-          boundary = buffer.indexOf('\n\n');
+        const processBlock = (rawBlock: string) => {
+          const parsed = parseSseBlock(rawBlock);
+          if (!parsed) return;
+          if (parsed.type === 'delta') {
+            onDelta?.(parsed.delta);
+            return;
+          }
+          if (parsed.id) {
+            lastCursor = parsed.id;
+          }
+          const isSnapshot = parsed.eventName === 'snapshot';
+          const isTerminalInitialDone = parsed.eventName === 'done' && currentRun === null;
+          currentRun = mergeRunUpdate(currentRun, parsed.run, isSnapshot || isTerminalInitialDone);
+          onDelta?.(null);
+          onUpdate(currentRun);
+        };
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const rawBlock = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            processBlock(rawBlock);
+            boundary = buffer.indexOf('\n\n');
+          }
+        }
+        if (buffer.trim()) {
+          processBlock(buffer);
+        }
+
+        if (cancelled || (currentRun && isTerminalRunStatus(currentRun.status))) {
+          return;
+        }
+      } catch {
+        if (cancelled || controller.signal.aborted) {
+          return;
         }
       }
-      if (buffer.trim()) {
-        handleSseBlock(buffer, onUpdate, onDelta);
-      }
-    } catch {
-      if (!cancelled && !controller.signal.aborted) {
+
+      if (reconnectAttempt >= RECONNECT_DELAYS_MS.length) {
         try {
           const fallback = await getRun(runId);
           if (!cancelled) onUpdate(fallback);
         } catch {
-          if (!cancelled) onUpdate(null);
+          if (!cancelled && !currentRun) onUpdate(null);
         }
+        return;
       }
+
+      const delayMs = RECONNECT_DELAYS_MS[reconnectAttempt++];
+      await sleep(delayMs);
     }
   };
 
@@ -373,34 +452,39 @@ export function subscribeRun(
   };
 }
 
-function handleSseBlock(
-  block: string,
-  onUpdate: (run: Run | null) => void,
-  onDelta?: (delta: StreamDelta | null) => void
-) {
+type ParsedSseBlock =
+  | { type: 'delta'; delta: StreamDelta }
+  | { type: 'run'; eventName: string; id: string | null; run: Run };
+
+function parseSseBlock(block: string): ParsedSseBlock | null {
+  let id: string | null = null;
   let eventName = '';
   const dataLines: string[] = [];
   for (const rawLine of block.split(/\r?\n/)) {
-    if (rawLine.startsWith('event:')) {
+    if (rawLine.startsWith('id:')) {
+      id = rawLine.slice(3).trim();
+    } else if (rawLine.startsWith('event:')) {
       eventName = rawLine.slice(6).trim();
     } else if (rawLine.startsWith('data:')) {
       dataLines.push(rawLine.slice(5).trimStart());
     }
   }
-  if (dataLines.length === 0) return;
+  if (dataLines.length === 0) return null;
   try {
     if (eventName === 'delta') {
       const delta = JSON.parse(dataLines.join('\n')) as { kind?: string; text?: string };
       if (typeof delta.text === 'string' && delta.text) {
-        onDelta?.({ kind: delta.kind === 'reasoning' ? 'reasoning' : 'text', text: delta.text });
+        return {
+          type: 'delta',
+          delta: { kind: delta.kind === 'reasoning' ? 'reasoning' : 'text', text: delta.text }
+        };
       }
-      return;
+      return null;
     }
     const parsed = JSON.parse(dataLines.join('\n')) as BackendRunDetail;
-    onDelta?.(null);
-    onUpdate(mapRunDetail(parsed));
+    return { type: 'run', eventName, id, run: mapRunDetail(parsed) };
   } catch {
-    // Ignore malformed partial frame
+    return null;
   }
 }
 

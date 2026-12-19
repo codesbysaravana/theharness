@@ -382,6 +382,22 @@ public class Config {
         return getOrDefault("INSTANCE_ID", DEFAULT_INSTANCE_ID);
     }
 
+    public static String getRedisUri() {
+        String uri = get("REDIS_URI");
+        return (uri != null && !uri.isBlank()) ? uri.trim() : null;
+    }
+
+    public static String getRedisEventChannelPrefix() {
+        return parseChannelPrefix(get("REDIS_EVENT_CHANNEL_PREFIX"));
+    }
+
+    static String parseChannelPrefix(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "agenthandler:run:";
+        }
+        return raw.trim();
+    }
+
     private static String buildDefaultInstanceId() {
         String host = "harness";
         try {

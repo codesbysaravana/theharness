@@ -89,4 +89,11 @@ class ConfigTest {
         assertEquals(false, Config.isTrue("yes"));
         assertEquals(false, Config.isTrue(null));
     }
+
+    @Test
+    void redisEventChannelPrefixDefaultsAndTrims() {
+        assertEquals("agenthandler:run:", Config.parseChannelPrefix(null));
+        assertEquals("agenthandler:run:", Config.parseChannelPrefix("   "));
+        assertEquals("custom:run:", Config.parseChannelPrefix(" custom:run: "));
+    }
 }
