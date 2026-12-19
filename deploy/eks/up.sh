@@ -112,16 +112,53 @@ case "$STAGE" in
     # that uses a managed database does not need it.
     aws iam attach-role-policy --role-name "$NODE_ROLE_NAME" \
       --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
-    for addon in vpc-cni coredns kube-proxy aws-efs-csi-driver aws-ebs-csi-driver; do
+    # The VPC CNI only enforces NetworkPolicy when its policy agent is on. Without this the chart's
+    # default-deny for sandbox pods is a document, not a rule: a sandbox reaches the internet and the
+    # instance metadata endpoint, which is exactly what a sandbox must not do.
+    for addon in vpc-cni coredns kube-proxy aws-efs-csi-driver aws-ebs-csi-driver eks-pod-identity-agent; do
       if aws eks describe-addon --region "$REGION" --cluster-name "$CLUSTER" --addon-name "$addon" >/dev/null 2>&1; then
         say "$addon exists"
       else
         say "addon $addon"
-        aws eks create-addon --region "$REGION" --cluster-name "$CLUSTER" --addon-name "$addon" \
-          --query 'addon.status' --output text 2>/dev/null \
-          || echo "  (the cluster may need to be ACTIVE first)"
+        if [ "$addon" = "vpc-cni" ]; then
+          aws eks create-addon --region "$REGION" --cluster-name "$CLUSTER" --addon-name "$addon" \
+            --configuration-values '{"enableNetworkPolicy":"true"}' \
+            --query 'addon.status' --output text 2>/dev/null \
+            || echo "  (the cluster may need to be ACTIVE first)"
+        else
+          aws eks create-addon --region "$REGION" --cluster-name "$CLUSTER" --addon-name "$addon" \
+            --query 'addon.status' --output text 2>/dev/null \
+            || echo "  (the cluster may need to be ACTIVE first)"
+        fi
       fi
     done
+
+    # Both storage drivers need their own credentials. Attaching the policies to the node role does
+    # nothing for the controller pods, which cannot reach IMDS, and the symptom is a claim stuck in
+    # Pending with "no EC2 IMDS role found".
+    for pair in "efs-csi-controller-sa theharness-efs-csi AmazonEFSCSIDriverPolicy" \
+                "ebs-csi-controller-sa theharness-ebs-csi AmazonEBSCSIDriverPolicy"; do
+      set -- $pair
+      sa=$1; role=$2; policy=$3
+      if ! aws iam get-role --role-name "$role" >/dev/null 2>&1; then
+        aws iam create-role --role-name "$role" --assume-role-policy-document '{
+          "Version":"2012-10-17",
+          "Statement":[{"Effect":"Allow","Principal":{"Service":"pods.eks.amazonaws.com"},
+                        "Action":["sts:AssumeRole","sts:TagSession"]}]}' >/dev/null
+      fi
+      aws iam attach-role-policy --role-name "$role" \
+        --policy-arn "arn:aws:iam::aws:policy/service-role/$policy" >/dev/null
+      if ! aws eks list-pod-identity-associations --region "$REGION" --cluster-name "$CLUSTER" \
+             --namespace kube-system --query "associations[?serviceAccount=='$sa'].associationId | [0]" \
+             --output text 2>/dev/null | grep -qv '^None$'; then
+        aws eks create-pod-identity-association --region "$REGION" --cluster-name "$CLUSTER" \
+          --namespace kube-system --service-account "$sa" \
+          --role-arn "$(aws iam get-role --role-name "$role" --query 'Role.Arn' --output text)" \
+          --query 'association.associationId' --output text
+      fi
+      say "pod identity: $sa -> $role"
+    done
+    kubectl -n kube-system rollout restart deploy/efs-csi-controller deploy/ebs-csi-controller 2>/dev/null || true
     ;;
 
   efs)
