@@ -332,16 +332,6 @@
   will-change: transform;
 }
 
-.lp-hero__letter--serif {
-  font-family: var(--lp-serif);
-  font-style: italic;
-  font-weight: 400;
-  font-size: 0.96em;
-  letter-spacing: -0.03em;
-  color: var(--lp-gold);
-  transform: translateY(-0.02em);
-}
-
 .lp-hero__sub {
   display: flex;
   flex-direction: column;

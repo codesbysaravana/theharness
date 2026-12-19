@@ -101,18 +101,11 @@ export default function Hero() {
         <p className="lp-eyebrow">Java 21 · Netty · virtual threads · Responses API</p>
 
         <h1 className="lp-hero__word lp-display" aria-label="theharness">
-          {WORD.split('').map((letter, index) => {
-            const serif = index >= WORD.length - 2;
-            return (
-              <span
-                key={`${letter}-${index}`}
-                className={`lp-hero__letter${serif ? ' lp-hero__letter--serif' : ''}`}
-                aria-hidden="true"
-              >
-                {serif ? letter.toLowerCase() : letter}
-              </span>
-            );
-          })}
+          {WORD.split('').map((letter, index) => (
+            <span key={`${letter}-${index}`} className="lp-hero__letter" aria-hidden="true">
+              {letter}
+            </span>
+          ))}
         </h1>
 
         <div className="lp-hero__sub">
