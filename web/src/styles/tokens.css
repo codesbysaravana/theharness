@@ -1,76 +1,133 @@
 /* ---------------------------------------------------------------------------
-   Tokens: deep ground with drifting colour, frosted glass, one accent family.
-   The trace is the exception: it sits on a near-solid backing so mono text
-   stays crisp.
+   Tokens: the Raycast design language.
+   Neutral greys do the work, one accent, a small radius scale, flat surfaces
+   separated by hairline borders. Values are Raycast's own (grey scale, border,
+   fg scale, rounding, spacing, spring easing); the accent stays theharness gold.
    --------------------------------------------------------------------------- */
 
 :root {
   color-scheme: dark;
 
-  --bg: #07080b;
-  --bg-deep: #05060a;
+  /* --- neutrals: Raycast's grey scale ------------------------------------- */
+  --grey-50: #e6e6e6;
+  --grey-100: #cdcece;
+  --grey-200: #9c9c9d;
+  --grey-300: #6a6b6c;
+  --grey-400: #434345;
+  --grey-500: #2f3031;
+  --grey-600: #1b1c1e;
+  --grey-700: #111214;
+  --grey-800: #0c0d0f;
+  --grey-900: #07080a;
 
-  --glass: rgba(255, 255, 255, 0.055);
-  --glass-strong: rgba(255, 255, 255, 0.085);
-  --glass-edge: rgba(255, 255, 255, 0.12);
-  --glass-edge-soft: rgba(255, 255, 255, 0.07);
-  --glass-blur: 22px;
+  --bg: var(--grey-900);
+  --bg-deep: var(--grey-900);
+  --surface: var(--grey-800);
+  --surface-raised: var(--grey-700);
+  --surface-hover: var(--grey-600);
+  --border: #242728;
+  --border-soft: rgba(255, 255, 255, 0.07);
+  --border-strong: var(--grey-500);
+
+  /* the console's old glass names, kept so existing rules resolve */
+  --glass: var(--grey-800);
+  --glass-strong: var(--grey-700);
+  --glass-edge: var(--border);
+  --glass-edge-soft: var(--border-soft);
+  --glass-blur: 0px;
 
   /* readable backing for anything monospaced */
-  --solid: rgba(8, 9, 13, 0.9);
-  --solid-2: rgba(12, 14, 19, 0.94);
-  /* opaque backing for the prompt bars: they float over the thread, so they cannot be see-through */
-  --bar: #14151a;
+  --solid: var(--grey-800);
+  --solid-2: var(--grey-700);
+  --bar: var(--grey-700);
 
-  --text: #f2f1ee;
-  --text-2: #b8b6c2;
-  --text-3: #86848f;
-  --text-4: #5d5b66;
+  /* --- text: Raycast's fg scale ------------------------------------------- */
+  --text: #f4f4f6;
+  --text-2: #c2c7ca;
+  --text-3: #78787c;
+  --text-4: #5e6366;
 
-  --violet: #a78bfa;
-  --violet-soft: rgba(167, 139, 250, 0.16);
-  --teal: #5eead4;
-  --teal-soft: rgba(94, 234, 212, 0.14);
+  /* --- accent: one gold, used sparingly ----------------------------------- */
   --gold: #f5c86b;
-  --gold-soft: rgba(245, 200, 107, 0.14);
-  --rose: #f472b6;
+  --gold-soft: rgba(245, 200, 107, 0.12);
+  --accent: var(--gold);
+  --accent-soft: var(--gold-soft);
 
-  --ok: #4ade80;
-  --ok-soft: rgba(74, 222, 128, 0.14);
-  --fail: #fb7185;
-  --fail-soft: rgba(251, 113, 133, 0.14);
-  --run: #60a5fa;
-  --run-soft: rgba(96, 165, 250, 0.14);
+  /* --- status: Raycast's functional palette ------------------------------- */
+  --red: #ff6363;
+  --blue: #57c1ff;
+  --green: #59d499;
+  --yellow: #ffc533;
 
-  --mono: 'Geist Mono Variable', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
-  --sans: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --ok: var(--green);
+  --ok-soft: rgba(89, 212, 153, 0.14);
+  --fail: var(--red);
+  --fail-soft: rgba(255, 99, 99, 0.14);
+  --run: var(--blue);
+  --run-soft: rgba(87, 193, 255, 0.14);
 
-  --r-lg: 22px;
-  --r-md: 16px;
-  --r-sm: 11px;
+  /* older names still referenced in the console */
+  --violet: var(--accent);
+  --violet-soft: var(--accent-soft);
+  --teal: var(--green);
+  --teal-soft: var(--ok-soft);
+  --rose: var(--red);
+
+  /* --- type --------------------------------------------------------------- */
+  --sans: 'Inter Variable', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --fs-display: clamp(44px, 6.4vw, 76px);
+  --fs-h2: clamp(30px, 3.6vw, 48px);
+  --fs-h3: 24px;
+  --fs-title: 20px;
+  --fs-lede: clamp(16px, 1.1vw, 18px);
+  --fs-body: 16px;
+  --fs-ui: 14px;
+  --fs-small: 13px;
+  --fs-eyebrow: 11px;
+  --fs-mono: 12px;
+
+  --lh-display: 1.04;
+  --lh-h2: 1.1;
+  --lh-body: 1.6;
+
+  --track-display: -0.025em;
+  --track-h2: -0.02em;
+  --track-body: 0;
+  --track-eyebrow: 0.08em;
+
+  /* --- shape -------------------------------------------------------------- */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-xl: 16px;
+  --r-xxl: 20px;
   --pill: 999px;
 
-  --topbar-h: 62px;
-  --gutter: 34px;
+  --topbar-h: 56px;
+  --gutter: 32px;
 
-  --shadow: 0 24px 70px -28px rgba(0, 0, 0, 0.9), 0 2px 10px -4px rgba(0, 0, 0, 0.6);
-  --ease: cubic-bezier(0.22, 1, 0.36, 1);
-
-  /* one spacing rhythm: 4 / 8 / 12 / 16 / 22 / 30 / 44 */
+  /* --- space: 4 / 8 / 12 / 16 / 20 / 24 / 32 / 40 / 48 / 64 ---------------- */
   --s-1: 4px;
   --s-2: 8px;
   --s-3: 12px;
   --s-4: 16px;
-  --s-5: 22px;
-  --s-6: 30px;
-  --s-7: 44px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-7: 32px;
+  --s-8: 40px;
+  --s-9: 48px;
+  --s-10: 64px;
 
-  /* display scale: loud headings, quiet everything else */
-  --fs-display: clamp(38px, 4.2vw, 56px);
-  --fs-title: clamp(23px, 2.1vw, 30px);
-  --fs-eyebrow: 10.5px;
-  --fs-body: 13.5px;
-  --fs-mono: 11.5px;
+  /* --- depth and motion --------------------------------------------------- */
+  --shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.8);
+  --shadow-lg: 0 16px 40px -16px rgba(0, 0, 0, 0.9);
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-1: 100ms;
+  --dur-2: 150ms;
+  --dur-3: 250ms;
 }
 
 *,
@@ -89,7 +146,7 @@ body {
   background: var(--bg-deep);
   color: var(--text);
   font-family: var(--sans);
-  font-size: 13.5px;
+  font-size: var(--fs-ui);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -124,13 +181,13 @@ button {
 }
 
 ::selection {
-  background: rgba(167, 139, 250, 0.35);
+  background: rgba(245, 200, 107, 0.28);
   color: #fff;
 }
 
 :focus-visible {
-  outline: 2px solid var(--violet);
-  outline-offset: 3px;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 * {
@@ -167,48 +224,46 @@ button {
   color: var(--text-3);
 }
 
-/* frosted panel */
+/* panel: flat surface, hairline border, no blur, no gradient */
 .glass {
   position: relative;
-  background: linear-gradient(158deg, var(--glass-strong), var(--glass) 46%, rgba(255, 255, 255, 0.028));
-  border: 1px solid var(--glass-edge-soft);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
   border-radius: var(--r-lg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(150%);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
-  box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  box-shadow: var(--shadow);
 }
 
 .pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 26px;
-  padding: 0 11px;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
   border-radius: var(--pill);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--glass-edge-soft);
-  font-size: 11.5px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  font-size: var(--fs-small);
   color: var(--text-2);
   white-space: nowrap;
 }
 
 .pill--mono {
   font-family: var(--mono);
-  font-size: 11px;
-  letter-spacing: -0.01em;
+  font-size: var(--fs-mono);
+  letter-spacing: 0;
 }
 
 /* Headings: one strong solid colour. No gradient, no glow. */
 .shine {
-  color: #f8f5ee;
+  color: var(--text);
 }
 
 /* Names from before the skin change, kept as aliases so older rules still resolve. */
 :root {
-  --bg-raise: rgba(255, 255, 255, 0.05);
-  --bg-hover: rgba(255, 255, 255, 0.08);
-  --line: rgba(255, 255, 255, 0.07);
-  --line-strong: rgba(255, 255, 255, 0.16);
-  --err-text: #ffc2cb;
+  --bg-raise: var(--surface-raised);
+  --bg-hover: var(--surface-hover);
+  --line: var(--border-soft);
+  --line-strong: var(--border);
+  --err-text: var(--red);
   --gold-dim: rgba(245, 200, 107, 0.62);
 }
