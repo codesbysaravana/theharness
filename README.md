@@ -17,7 +17,10 @@ This README describes what the code does today, including what does not work yet
 measured, and the conditions it was measured under travel with it.
 
 - **288 tests, four CI jobs**, green on `main` at `b0a5f12` on 20 December 2026.
-- **200 of 200 concurrent runs completed on EKS** at a cap of 200, nothing rejected: p50 45.5 s, p95 62.4 s.
+- **100 of 100 concurrent runs completed on EKS with a real `gpt-4o-mini` loop**, four model calls and
+  three tool calls each: p50 28.9 s, p95 34.8 s, nothing rejected, nothing failed.
+- **200 of 200 concurrent runs completed on EKS** with the **stub** provider (no model call, one
+  `run_command` per run), at a cap of 200: p50 45.5 s, p95 62.4 s.
 - **194 runs in a 20-minute soak on one `t3.xlarge`** with a real `gpt-4o-mini`: 0 failed, p50 2.8 s, p95 6.5 s.
 
 [Measured](#measured) has every number with the conditions it was taken under.
@@ -225,6 +228,40 @@ sandbox pod is ready" (`startup_ms`) is **61-75 s**, against **1.6 s** at low co
 already on the node and the pod is warm. At 200 concurrent the time to the first tool call is still **~600 ms**. The
 queue is not the model, Postgres or the network: it is starting 200 sandbox pods (scheduling, image pull, the
 EFS mount), and that is what binds on this deployment.
+
+### EKS with the model in the loop, 20 December 2026
+
+The 200-concurrent ramp above ran the **stub** provider: no model call, one `run_command` per run, so it
+measured the harness and the cluster and nothing upstream. This one puts the model back in the loop, and
+every number below is read from the run records rather than from the load client's own timers.
+
+Conditions: EKS `theharness`, Kubernetes v1.37.3-eks-609cc31, ap-south-1; 8 x `t3.xlarge` (4 vCPU / 16 GiB);
+two harness replicas, one per node, required anti-affinity; workspace on an EFS `ReadWriteMany` claim;
+Postgres 17 and Redis 7 in-cluster; sandbox one pod per run at 250m CPU / 256 MiB; `MAX_CONCURRENT_RUNS=100`,
+queue 400, per-user cap off; `MODEL_PROVIDER=openai` with `gpt-4o-mini` and streaming on; commit `819dda3`.
+Every run's prompt asks for three `run_command` steps, one command per response, so a run that follows it
+is a four-call loop.
+
+| what | number | conditions |
+|---|---|---|
+| Runs accepted / rejected / failed | 100 / 0 / 0 | all 100 completed; the whole burst took 40.4 s of wall clock |
+| Model calls | 4 per run, 400 total, 3 tool calls per run | real Responses API calls, real sandbox pods; every run made exactly 4 |
+| Run completion | p50 28.9 s, p95 34.8 s, p99 35.8 s | min 17.2 s, max 36.2 s |
+| First model call dispatched | p50 134 ms, p95 187 ms, p99 223 ms | admitted -> request on the wire |
+| First text token of the run | p50 27.4 s, p95 33.4 s | the first call answers with a tool call, so the first text lands on the last call; this is not provider latency on its own |
+| First tool call dispatched | p50 3.3 s, p95 4.1 s | admitted -> the tool call starts, before the pod it needs is ready |
+| Sandbox pod readiness | p50 20.3 s, p95 26.6 s, p99 26.8 s, min 6.5 s | against 1.6 s warm at low concurrency |
+| Model requests per minute achieved | 593.7 | the key's own ceiling: 5000 requests/min, 2,000,000 tokens/min |
+| Model retries (429, 500, 502, 503) | 0 | `harness_model_retries_total` had no samples after the burst |
+
+**Sandbox startup is the binding constraint at this scale, not the provider.** The harness puts the first
+model call on the wire in 134 ms, and the cluster needs about 20 s to have a sandbox pod ready for that
+run's first command. Over the same burst the provider sat at 12% of its request ceiling and never asked for
+a retry. If the number that matters is "how many agents at once", the cluster is what has to be fixed
+first: pod scheduling, the sandbox image pull on a node that has not run it, and the EFS mount.
+
+Reproduce it with `bench/loadtest.py burst --concurrency 100` and the shape in
+[`deploy/eks/values-burst.yaml`](deploy/eks/values-burst.yaml).
 
 ## Kubernetes
 
