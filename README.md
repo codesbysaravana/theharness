@@ -178,8 +178,9 @@ adoption by name, and what the sandbox is not.
 
 ![Grafana during the 400-run ramp](docs/screenshots/grafana-400-runs.png)
 
-*The cluster under the ramp: 1,760 runs started in the hour, no HTTP 5xx counted, no harness pod restarts,
-run outcomes per minute, and the p95 of run duration, admission wait and sandbox startup side by side.*
+*The cluster under the ramp: 1,760 runs started in the hour, no harness pod restarts, run outcomes per
+minute, and the p95 of run duration, admission wait and sandbox startup side by side, with the span rate
+between the harness, Postgres and Redis underneath.*
 
 ### One box, 16 December 2026
 
