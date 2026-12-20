@@ -40,3 +40,11 @@ DATABASE_URI=postgres://theharness:theharness@postgres.theharness.svc.cluster.lo
 ```
 
 A managed Postgres (RDS, Supabase) keeps TLS and needs no change.
+
+## The database needs `pgcrypto`
+
+The auth service creates its own schema on first start, and the schema's first statement is
+`CREATE EXTENSION IF NOT EXISTS pgcrypto`. A server without contrib modules (a source build, a slim
+package) fails that statement and the auth pod exits instead of coming up empty. `postgres:17-alpine`
+and every managed option include it; where it is missing, install `postgresql-contrib` on the server,
+or run `CREATE EXTENSION IF NOT EXISTS pgcrypto;` against the database once.

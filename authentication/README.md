@@ -209,6 +209,29 @@ AUTH_RECONCILE_SECONDS=60
 # Server starts on http://localhost:8081
 ```
 
+## The database needs the pgcrypto extension
+
+The schema's first statement is `CREATE EXTENSION IF NOT EXISTS pgcrypto`, and the bootstrap runs
+it before it creates anything else, so a Postgres server that has no contrib modules fails on the
+first start with `extension "pgcrypto" is not available` and the service exits. Neon, Supabase and
+the official `postgres` image all ship it. A server built from source, or a slim package without
+`postgresql-contrib`, does not.
+
+The one-line fix on the database server:
+
+```bash
+apt-get install -y postgresql-contrib   # or the equivalent for your distribution
+```
+
+or, if the extension files are already installed and only the database is missing it:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+```
+
+A first start against an empty database logs `Auth schema created: N statements.`; every start after
+that logs `Auth schema present, nothing to create.` and creates nothing.
+
 ---
 
 ## External Services
