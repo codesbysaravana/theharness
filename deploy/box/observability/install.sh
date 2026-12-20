@@ -25,7 +25,8 @@ CONF=/etc/observability
 GRAFANA_HOME=$OPT/grafana
 CREDS=/root/observability.env
 HTPASSWD=/etc/nginx/.htpasswd-observability
-SITE=$(grep -rl 'server_name harness\.' /etc/nginx/sites-enabled/ | head -1)
+# sites-enabled holds symlinks, and grep -r does not follow those, so -R and a tolerant exit.
+SITE=$(grep -Rl 'server_name harness\.' /etc/nginx/sites-enabled/ 2>/dev/null | head -1 || true)
 
 log() { echo "[observability] $*"; }
 
@@ -92,7 +93,8 @@ ExecStart=$OPT/prometheus/prometheus \\
   --config.file=$CONF/prometheus.yml \\
   --storage.tsdb.path=/var/lib/prometheus \\
   --web.listen-address=127.0.0.1:9090 \\
-  --web.enable-remote-write-receiver
+  --web.enable-remote-write-receiver \\
+  --storage.tsdb.retention.time=15d
 Restart=always
 RestartSec=3
 User=root
@@ -170,7 +172,9 @@ location /grafana/ {
 SNIP
 
   if [ -n "$SITE" ] && ! grep -q 'theharness-observability.conf' "$SITE"; then
-    cp "$SITE" "$SITE.bak-$(date +%s)"
+    # Outside sites-enabled: nginx loads every file in there, and a second default_server is a
+    # configuration error rather than a backup.
+    cp "$SITE" "/root/theharness-nginx.bak-$(date +%s)"
     python3 - "$SITE" <<'PY'
 import sys
 path = sys.argv[1]

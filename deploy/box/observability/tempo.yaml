@@ -44,7 +44,7 @@ metrics_generator:
   traces_storage:
     path: /var/lib/tempo/generator/traces
   processor:
-    span-metrics:
+    span_metrics:
       enable_target_info: false
       # Buckets wide enough to tell 1.6 s warm startup from the tens of seconds a cold, contended
       # box takes, which is the number the dashboard exists to show.

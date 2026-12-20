@@ -31,8 +31,8 @@
   "panels": [
     {
       "type": "stat",
-      "title": "Runs in the last hour",
-      "description": "Root spans named run. Each one is a whole run, from admission to the final answer.",
+      "title": "Run spans recorded",
+      "description": "Every run the harness has traced since Tempo started. One span per run.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -86,7 +86,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(traces_spanmetrics_calls_total{span_name=\"run\"}[1h]))",
+          "expr": "sum(traces_spanmetrics_calls_total{span_name=\"run\"})",
           "instant": true,
           "range": false
         }
@@ -94,7 +94,7 @@
     },
     {
       "type": "stat",
-      "title": "Sandbox start p50, last 15m",
+      "title": "Sandbox start p50 (all traced runs)",
       "description": "Warm container or pod startup is about 1.6 s. Anything well above that is the cold-start cost the run paid.",
       "datasource": {
         "type": "prometheus",
@@ -149,7 +149,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(traces_spanmetrics_latency_bucket{span_name=\"sandbox.start\"}[15m])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (traces_spanmetrics_latency_bucket{span_name=\"sandbox.start\"}))",
           "instant": true,
           "range": false
         }
@@ -157,7 +157,7 @@
     },
     {
       "type": "stat",
-      "title": "Model call p95, last 15m",
+      "title": "Model call p95 (all traced runs)",
       "description": "One model round trip, from the request leaving the harness to the reply being read.",
       "datasource": {
         "type": "prometheus",
@@ -212,7 +212,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(traces_spanmetrics_latency_bucket{span_name=\"model.call\"}[15m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (traces_spanmetrics_latency_bucket{span_name=\"model.call\"}))",
           "instant": true,
           "range": false
         }
@@ -220,7 +220,7 @@
     },
     {
       "type": "stat",
-      "title": "Tool call p95, last 15m",
+      "title": "Tool call p95 (all traced runs)",
       "description": "A tool call including the sandbox command inside it. A cold run's first tool call carries the sandbox startup.",
       "datasource": {
         "type": "prometheus",
@@ -275,7 +275,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(traces_spanmetrics_latency_bucket{span_name=\"tool.call\"}[15m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (traces_spanmetrics_latency_bucket{span_name=\"tool.call\"}))",
           "instant": true,
           "range": false
         }
@@ -326,7 +326,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{span_name=~\"model.call|tool.call|sandbox.start|workspace.hydrate|workspace.checkpoint\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{span_name=~\"model.call|tool.call|sandbox.start|workspace.hydrate|workspace.checkpoint\"}[15m])))",
           "legendFormat": "{{span_name}}"
         }
       ]
@@ -376,20 +376,20 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(traces_spanmetrics_latency_bucket{span_name=\"sandbox.start\"}[5m])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(traces_spanmetrics_latency_bucket{span_name=\"sandbox.start\"}[15m])))",
           "legendFormat": "p50 sandbox.start"
         },
         {
-          "refId": "A",
+          "refId": "B",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(traces_spanmetrics_latency_bucket{span_name=\"sandbox.start\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(traces_spanmetrics_latency_bucket{span_name=\"sandbox.start\"}[15m])))",
           "legendFormat": "p95 sandbox.start"
         },
         {
-          "refId": "A",
+          "refId": "C",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -444,16 +444,16 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{span_name=~\"model.call|tool.call\"}[5m])))",
+          "expr": "histogram_quantile(0.5, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{span_name=~\"model.call|tool.call\"}[15m])))",
           "legendFormat": "p50 {{span_name}}"
         },
         {
-          "refId": "A",
+          "refId": "B",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{span_name=~\"model.call|tool.call\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, span_name) (rate(traces_spanmetrics_latency_bucket{span_name=~\"model.call|tool.call\"}[15m])))",
           "legendFormat": "p95 {{span_name}}"
         }
       ]
@@ -471,7 +471,7 @@
         "w": 10,
         "h": 9
       },
-      "description": "One bar per kind of work in a run. Sorted, so the expensive step is the top bar.",
+      "description": "The harness steps only, so the box's own database and Redis calls do not bury the bars that matter.",
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -516,7 +516,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (span_name) (rate(traces_spanmetrics_latency_sum[1h])) / sum by (span_name) (rate(traces_spanmetrics_latency_count[1h]))",
+          "expr": "sum by (span_name) (rate(traces_spanmetrics_latency_sum{span_name=~\"model.call|tool.call|sandbox.start|workspace.hydrate|workspace.checkpoint|run\"}[1h])) / sum by (span_name) (rate(traces_spanmetrics_latency_count{span_name=~\"model.call|tool.call|sandbox.start|workspace.hydrate|workspace.checkpoint|run\"}[1h]))",
           "legendFormat": "{{span_name}}",
           "instant": true,
           "range": false

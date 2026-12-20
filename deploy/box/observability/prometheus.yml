@@ -10,8 +10,5 @@ scrape_configs:
     static_configs:
       - targets: ['127.0.0.1:9090']
 
-storage:
-  tsdb:
-    path: /var/lib/prometheus
-    retention:
-      time: 15d
+# The data path and retention are command-line flags in Prometheus 3, not config file fields:
+# see prometheus.service in install.sh (--storage.tsdb.path, --storage.tsdb.retention.time).

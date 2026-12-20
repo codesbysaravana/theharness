@@ -263,6 +263,22 @@ first: pod scheduling, the sandbox image pull on a node that has not run it, and
 Reproduce it with `bench/loadtest.py burst --concurrency 100` and the shape in
 [`deploy/eks/values-burst.yaml`](deploy/eks/values-burst.yaml).
 
+## Observability
+
+A run is one OpenTelemetry trace. The `run` span carries the run id, conversation id, model, tokens and
+cost; `model.call`, `tool.call`, `sandbox.start`, `workspace.hydrate` and `workspace.checkpoint` hang under
+it, so a run's time splits by kind of work instead of being one number. The instrumentation compiles
+against the OpenTelemetry API only: with the java agent attached it exports over OTLP, and with no agent
+every span is a no-op and the service behaves exactly as before.
+
+On a single box, `deploy/box/observability/install.sh` installs Tempo, Prometheus and Grafana, all on
+`127.0.0.1`, and publishes the dashboard at `/grafana/` behind nginx basic auth. The dashboard shows where
+a run spends its time: model wait, tool execution and sandbox startup as bars, sandbox startup against the
+1.6 s warm floor, and a table of run traces that opens a single run's timeline.
+
+Measured on the box with one real run: 11.114 s total, 10.3 s of it in three model calls, 0.4 s in tools,
+0.273 s of that in a cold container start, $0.000962. Details in [docs/observability.md](docs/observability.md).
+
 ## Kubernetes
 
 `deploy/` runs the same services on EKS and on kind, through one chart: the harness, two auth pods, an
