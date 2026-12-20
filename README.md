@@ -359,8 +359,8 @@ directory.
 ## Status and limits
 
 - **Proven.** 288 tests at `b0a5f12` on 20 December 2026: `mvn clean test` from a fresh clone, JDK 21
-  (Temurin 21.0.13.1), Maven 3.9.9, on a box with no Docker. CI runs all 288 against live Postgres 16,
-  Redis 7 and an S3 stand-in. The sandbox image builds and `run_command` has executed real commands in a
+  (Temurin 21.0.13.1), Maven 3.9.9, on a box with no Docker. CI ran all 288 there against live Postgres 16,
+  Redis 7 and an S3 stand-in, and the suite has grown since. The sandbox image builds and `run_command` has executed real commands in a
   real container, on one box and in a cluster.
 - **Not covered by `mvn test`.** It starts no container: the Docker command lines are asserted against a
   fake executor. `DockerSandboxIT` builds the image and runs a command in it, under
@@ -390,8 +390,9 @@ directory.
 
 ## Development
 
-`mvn test` is the whole default suite: 288 tests, no network, no Docker. Use `mvn clean test` once a test
-file has changed, because Maven recompiles only the sources whose timestamps moved. `mvn -Pdocker-it
+`mvn test` is the whole default suite, no network and no Docker; the count moves with every commit, so the
+only number quoted here is the one measured at a named commit above. Use `mvn clean test` once a test file
+has changed, because Maven recompiles only the sources whose timestamps moved. `mvn -Pdocker-it
 verify` adds `DockerSandboxIT`, the one test that builds the sandbox image and runs a command in a real
 container. The console has its own tests: `cd web && npm test`.
 
