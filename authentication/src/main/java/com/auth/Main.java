@@ -23,6 +23,14 @@ import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpServerCodec;
 
 public class Main {
+
+    /**
+     * The one place the service's port lives: the bind, the startup line and the Boot Admin
+     * registration all read it. The startup line used to announce 8082 while the server bound 8081,
+     * so the log and the admin page pointed health checks at a port nothing was listening on.
+     */
+    static final int AUTH_PORT = 8081;
+
     public static void main(String[] args) throws Exception {
         System.setProperty("java.net.preferIPv4Stack", "true"); //force ipv4 for neon//by default jvm uses both ipv4and6
 
@@ -56,10 +64,10 @@ public class Main {
                     }
                 });
 
-                System.out.println("Starting Microps Auth port 8082...");
+                System.out.println("Starting auth service on port " + AUTH_PORT + "...");
                 registeredWithBootAdmin();
 
-                ChannelFuture f = server.bind(8081).sync();
+                ChannelFuture f = server.bind(AUTH_PORT).sync();
                 f.channel().closeFuture().sync();
         } finally {
             reconciler.close();
@@ -68,18 +76,24 @@ public class Main {
         }
     }
 
+    /** What Boot Admin is told about this service. Every URL in it is the port the server binds. */
+    static String bootAdminRegistration() {
+        String base = "http://localhost:" + AUTH_PORT;
+        return "{" +
+            "\"name\": \"auth-service\"," +
+            "\"healthUrl\": \"" + base + "/health\"," +
+            "\"managementUrl\": \"" + base + "\"," +
+            "\"serviceUrl\": \"" + base + "\"" +
+            "}";
+    }
+
     private static void registeredWithBootAdmin() {
         try {
-            String payload = "{" +
-                "\"name\": \"auth-service\"," +
-                "\"healthUrl\": \"http://localhost:8082/health\"," +
-                "\"managementUrl\": \"http://localhost:8082\"," +
-                "\"serviceUrl\": \"http://localhost:8082\"" +
-                "}";
+            String payload = bootAdminRegistration();
 
             HttpClient client = HttpClient.newHttpClient();
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("http://localhost:8081/instances"))
+                    .uri(URI.create("http://localhost:" + AUTH_PORT + "/instances"))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(payload))
                     .build();
