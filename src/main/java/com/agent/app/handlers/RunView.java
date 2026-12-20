@@ -150,6 +150,9 @@ final class RunView {
         if (run.firstModelCallAt > 0L) {
             node.put("first_model_call_at", run.firstModelCallAt);
         }
+        if (run.firstModelTokenAt > 0L) {
+            node.put("first_model_token_at", run.firstModelTokenAt);
+        }
         if (run.firstToolCallAt > 0L) {
             node.put("first_tool_call_at", run.firstToolCallAt);
         }
@@ -167,6 +170,9 @@ final class RunView {
         }
         if (run.admittedAt > 0L && run.firstModelCallAt >= run.admittedAt) {
             node.put("time_to_first_model_call_ms", run.firstModelCallAt - run.admittedAt);
+        }
+        if (run.admittedAt > 0L && run.firstModelTokenAt >= run.admittedAt) {
+            node.put("time_to_first_model_token_ms", run.firstModelTokenAt - run.admittedAt);
         }
         if (run.admittedAt > 0L && run.firstToolCallAt >= run.admittedAt) {
             node.put("time_to_first_tool_call_ms", run.firstToolCallAt - run.admittedAt);

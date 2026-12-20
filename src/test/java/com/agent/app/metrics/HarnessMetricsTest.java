@@ -57,6 +57,16 @@ class HarnessMetricsTest {
     }
 
     @Test
+    void aRetriedModelCallIsCountedWithTheStatusThatAskedForTheRetry() {
+        HarnessMetrics.modelRetry(429);
+        HarnessMetrics.modelRetry(429);
+        HarnessMetrics.modelRetry(503);
+
+        assertEquals(2.0, registry.get(HarnessMetrics.MODEL_RETRIES).tag("status", "429").counter().count());
+        assertEquals(1.0, registry.get(HarnessMetrics.MODEL_RETRIES).tag("status", "503").counter().count());
+    }
+
+    @Test
     void aCompletedRunIsCountedOnceWithItsDuration() throws Exception {
         LLMService service = new LLMService(
                 new ToolRegistry(),

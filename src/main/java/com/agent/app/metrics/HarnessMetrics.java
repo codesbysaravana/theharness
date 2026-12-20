@@ -41,6 +41,8 @@ public final class HarnessMetrics {
     public static final String RUN_FENCED = "harness.runs.fenced";
     /** Runs rejected by admission backpressure (user cap, queue full, queue timeout, slots full). */
     public static final String RUN_REJECTED = "harness.runs.rejected";
+    /** Model API responses the provider asked us to retry (429, 500, 502, 503), tagged by status. */
+    public static final String MODEL_RETRIES = "harness.model.retries";
     /** Every HTTP request, tagged by method, route template and status. */
     public static final String HTTP_REQUESTS = "http.server.requests";
 
@@ -100,6 +102,14 @@ public final class HarnessMetrics {
     public static void runFenced() {
         Counter.builder(RUN_FENCED)
                 .description("Stale run writes or renewals rejected by monotonic fencing token")
+                .register(Metrics.globalRegistry)
+                .increment();
+    }
+
+    public static void modelRetry(int status) {
+        Counter.builder(MODEL_RETRIES)
+                .description("Model API responses that were retried, tagged by the status the provider returned")
+                .tag("status", Integer.toString(status))
                 .register(Metrics.globalRegistry)
                 .increment();
     }

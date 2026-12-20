@@ -25,6 +25,15 @@ EMAIL = os.environ.get("BENCH_EMAIL", "bench@bench.invalid")
 PASSWORD = os.environ.get("BENCH_PASSWORD", "Bench-Pass-9137xq!")
 TOOL_PROMPT = "Use run_command to run: echo hello-from-sandbox. Then reply with its output only."
 PLAIN_PROMPT = "Say hello."
+# A real agent loop: three separate tool steps, so the run makes four model calls (three that ask for a
+# command and one that answers). The prompt asks for one command per response, which is what keeps the
+# step count in the range a burst is meant to measure.
+AGENT_PROMPT = (
+    "Work in exactly three steps. In each step call run_command once and wait for its result before "
+    "the next step: step 1 run 'echo step-one', step 2 run 'echo step-two', step 3 run 'echo step-three'. "
+    "Do not run more than one command per response. After the third result, reply with the three outputs "
+    "on one line."
+)
 # A spread of real tool steps, measured in BENCHMARKS.md: a trivial one, a 385 MiB one, a file scan and a CPU loop.
 MIXED_PROMPTS = [
     "Use run_command to run: echo hi. Reply with its output only.",
@@ -219,14 +228,117 @@ def curve(args):
     return out
 
 
+def terminal(run):
+    return run.get("status") in ("COMPLETED", "FAILED", "CANCELLED")
+
+
+def run_record(token, run_id):
+    st, run = call("GET", f"{HARNESS}/runs/{run_id}", token=token, timeout=60)
+    return run if st == 200 and isinstance(run, dict) else {}
+
+
+def burst(args):
+    """Fire N runs at once, each a real agent loop, then read every run's own timeline back."""
+    token = get_token()
+    prompts = args.prompt or [AGENT_PROMPT]
+    if args.workload == "mixed":
+        prompts = MIXED_PROMPTS
+    barrier = threading.Barrier(args.concurrency)
+    lock = threading.Lock()
+    posts = []
+    started = time.time()
+
+    def worker(i):
+        barrier.wait()
+        t0 = time.time()
+        status, body, ms = one_run(token, prompts[i % len(prompts)])
+        with lock:
+            posts.append({"i": i, "status": status, "wall_ms": ms,
+                          "run_id": body.get("run_id") if isinstance(body, dict) else None,
+                          "body": None if status == 200 else str(body)[:200]})
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(args.concurrency)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    post_wall = time.time() - started
+
+    accepted = [p for p in posts if p["status"] == 200 and p["run_id"]]
+    rejected = [p for p in posts if p["status"] != 200]
+    deadline = time.time() + args.wait
+    rows, unfinished = [], []
+    while time.time() < deadline:
+        pending = [p for p in accepted if p["run_id"] not in {r["run_id"] for r in rows}]
+        if not pending:
+            break
+        for p in pending:
+            run = run_record(token, p["run_id"])
+            if terminal(run):
+                rows.append({"run_id": p["run_id"], "post_wall_ms": round(p["wall_ms"]),
+                             "status": run.get("status"), "error": run.get("error"),
+                             "startup_ms": run.get("startup_ms"),
+                             "time_to_first_model_call_ms": run.get("time_to_first_model_call_ms"),
+                             "time_to_first_model_token_ms": run.get("time_to_first_model_token_ms"),
+                             "time_to_first_tool_call_ms": run.get("time_to_first_tool_call_ms"),
+                             "total_ms": run.get("total_ms"),
+                             "model_calls": sum(1 for e in run.get("events", []) if e.get("kind") == "request"),
+                             "tool_calls": len({e.get("label") + str(e.get("ts")) for e in run.get("events", [])
+                                                if e.get("kind") == "tool"}) if run.get("events") else None,
+                             "tokens": run.get("tokens")})
+        time.sleep(2)
+    done_ids = {r["run_id"] for r in rows}
+    unfinished = [p["run_id"] for p in accepted if p["run_id"] not in done_ids]
+    elapsed = time.time() - started
+
+    def stats(key):
+        v = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
+        if not v:
+            return None
+        return {"n": len(v), "p50": round(statistics.median(v)), "p95": round(pct(v, 95)),
+                "p99": round(pct(v, 99)), "max": round(max(v)), "min": round(min(v))}
+
+    model_calls = sum(r["model_calls"] for r in rows)
+    out = {
+        "mode": "burst",
+        "concurrency": args.concurrency,
+        "prompt": "mixed" if args.workload == "mixed" else prompts[0][:80],
+        "accepted": len(accepted),
+        "rejected": len(rejected),
+        "rejected_examples": [p["body"] for p in rejected[:5]],
+        "completed": sum(1 for r in rows if r["status"] == "COMPLETED"),
+        "failed": sum(1 for r in rows if r["status"] != "COMPLETED"),
+        "failed_examples": [{"run_id": r["run_id"], "error": r["error"]} for r in rows if r["status"] != "COMPLETED"][:5],
+        "still_running_at_deadline": unfinished,
+        "post_wall_s": round(post_wall, 1),
+        "all_runs_done_s": round(elapsed, 1),
+        "post_latency_ms": stats("post_wall_ms"),
+        "model_calls_total": model_calls,
+        "model_calls_per_run": stats("model_calls"),
+        "model_requests_per_minute": round(model_calls / elapsed * 60, 1) if elapsed else None,
+        "runs_per_minute": round(len(rows) / elapsed * 60, 1) if elapsed else None,
+        "startup_ms": stats("startup_ms"),
+        "time_to_first_model_call_ms": stats("time_to_first_model_call_ms"),
+        "time_to_first_model_token_ms": stats("time_to_first_model_token_ms"),
+        "time_to_first_tool_call_ms": stats("time_to_first_tool_call_ms"),
+        "total_ms": stats("total_ms"),
+        "rows": rows,
+    }
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("startup"); s.add_argument("--runs", type=int, default=12); s.add_argument("--out")
     c = sub.add_parser("curve"); c.add_argument("--levels", default="4,8,16,32"); c.add_argument("--duration", type=int, default=30)
     c.add_argument("--pause", type=int, default=5); c.add_argument("--tools", action="store_true"); c.add_argument("--workload", choices=["mixed"], help="mixed: a spread of real tool steps, so containers are made"); c.add_argument("--out")
+    b = sub.add_parser("burst", help="N runs at once, each a real agent loop; reads every run back")
+    b.add_argument("--concurrency", type=int, default=100)
+    b.add_argument("--wait", type=int, default=300, help="seconds to wait for every run to finish")
+    b.add_argument("--prompt", action="append", help="prompt to use; repeat to spread several")
+    b.add_argument("--workload", choices=["mixed"])
+    b.add_argument("--out")
     a = ap.parse_args()
-    res = startup(a) if a.cmd == "startup" else curve(a)
+    res = {"startup": startup, "curve": curve, "burst": burst}[a.cmd](a)
     text = json.dumps(res, indent=2)
     print(text)
     if a.out:

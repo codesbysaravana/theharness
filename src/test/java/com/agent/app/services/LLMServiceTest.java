@@ -900,6 +900,10 @@ class LLMServiceTest {
         assertEquals("Hello", result.response());
         assertEquals(List.of("reasoning:checking", "text:Hel", "text:lo"), seen);
         assertEquals(RunStatus.COMPLETED, store.load("run-s").orElseThrow().status);
+        RunRecord streamed = store.load("run-s").orElseThrow();
+        assertTrue(streamed.firstModelTokenAt > 0L, "the first streamed token is stamped on the run");
+        assertTrue(streamed.firstModelTokenAt >= streamed.firstModelCallAt,
+                "the first token cannot arrive before the call that asked for it");
     }
 
     @Test
@@ -1421,6 +1425,7 @@ class LLMServiceTest {
         assertEquals(5_000L, record.firstModelCallAt);
         assertEquals(0L, record.sandboxReadyAt, "no container was made, so there is no startup to report");
         assertEquals(0L, record.firstToolCallAt);
+        assertEquals(0L, record.firstModelTokenAt, "nothing streamed, so there is no first-token time to report");
     }
 
     @Test

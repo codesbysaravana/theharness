@@ -74,10 +74,10 @@ public class PostgresRunStore implements RunStore {
                 last_response_id, container_id, current_tool_calls, prompt,
                 final_response, error, total_tokens, next_seq, next_rev, writer_epoch,
                 started_at, admitted_at, sandbox_ready_at, sandbox_wait_ms,
-                queue_wait_ms, first_model_call_at, first_tool_call_at,
+                queue_wait_ms, first_model_call_at, first_model_token_at, first_tool_call_at,
                 last_heartbeat_at, ended_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (run_id) DO UPDATE
                 SET user_id = EXCLUDED.user_id,
                     conversation_id = EXCLUDED.conversation_id,
@@ -99,6 +99,7 @@ public class PostgresRunStore implements RunStore {
                     sandbox_wait_ms = EXCLUDED.sandbox_wait_ms,
                     queue_wait_ms = EXCLUDED.queue_wait_ms,
                     first_model_call_at = EXCLUDED.first_model_call_at,
+                    first_model_token_at = EXCLUDED.first_model_token_at,
                     first_tool_call_at = EXCLUDED.first_tool_call_at,
                     last_heartbeat_at = EXCLUDED.last_heartbeat_at,
                     ended_at = EXCLUDED.ended_at
@@ -157,7 +158,7 @@ public class PostgresRunStore implements RunStore {
             last_response_id, container_id, current_tool_calls, prompt,
             final_response, error, total_tokens, started_at, admitted_at,
             sandbox_ready_at, sandbox_wait_ms, queue_wait_ms,
-            first_model_call_at, first_tool_call_at, last_heartbeat_at, ended_at
+            first_model_call_at, first_model_token_at, first_tool_call_at, last_heartbeat_at, ended_at
             """;
 
     private static final String LOAD_RUN_SQL = "SELECT " + RUN_COLUMNS + " FROM runs WHERE run_id = ?";
@@ -664,6 +665,7 @@ public class PostgresRunStore implements RunStore {
             ps.setLong(i++, record.sandboxWaitMs);
             ps.setLong(i++, record.queueWaitMs);
             ps.setLong(i++, record.firstModelCallAt);
+            ps.setLong(i++, record.firstModelTokenAt);
             ps.setLong(i++, record.firstToolCallAt);
             ps.setLong(i++, record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : now);
             setNullableLong(ps, i, record.endedAt);
@@ -815,6 +817,7 @@ public class PostgresRunStore implements RunStore {
         rec.sandboxWaitMs = rs.getLong("sandbox_wait_ms");
         rec.queueWaitMs = rs.getLong("queue_wait_ms");
         rec.firstModelCallAt = rs.getLong("first_model_call_at");
+        rec.firstModelTokenAt = rs.getLong("first_model_token_at");
         rec.firstToolCallAt = rs.getLong("first_tool_call_at");
         rec.lastHeartbeatAt = rs.getLong("last_heartbeat_at");
         rec.endedAt = getNullableLong(rs, "ended_at");

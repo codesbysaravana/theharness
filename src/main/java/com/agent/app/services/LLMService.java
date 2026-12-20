@@ -810,7 +810,14 @@ public class LLMService {
         AutoCloseable cancelSub = eventBus.subscribeCancel(record.runId, active::cancel);
         long deadlineMs = clock.millis() + runWallClock.toMillis();
         java.util.function.BiConsumer<String, String> deltaSink = streamModelOutput
-                ? (kind, text) -> eventBus.publishDelta(record.runId, kind, text)
+                ? (kind, text) -> {
+                    // The first delta of the run is the provider's own latency: the gap from the
+                    // request to the first token, with none of this harness's work in it.
+                    if (record.firstModelTokenAt == 0L) {
+                        record.firstModelTokenAt = clock.millis();
+                    }
+                    eventBus.publishDelta(record.runId, kind, text);
+                }
                 : null;
         try {
             while (record.step < maxToolSteps) {

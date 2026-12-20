@@ -102,6 +102,12 @@ public class RunRecord {
     public long queueWaitMs;
     /** When the first model call of the run was sent. 0 before that happens. */
     public long firstModelCallAt;
+    /**
+     * When the first token of the first model call arrived, as the provider streamed it. 0 when the
+     * run made no model call, or when the call did not stream, so this figure is only present for a
+     * run that streamed: it is the provider's own latency, before any of this harness's work.
+     */
+    public long firstModelTokenAt;
     /** When the first tool call of the run started. 0 on a run that never called a tool. */
     public long firstToolCallAt;
     public long lastHeartbeatAt;
@@ -133,6 +139,7 @@ public class RunRecord {
         copy.sandboxWaitMs = sandboxWaitMs;
         copy.queueWaitMs = queueWaitMs;
         copy.firstModelCallAt = firstModelCallAt;
+        copy.firstModelTokenAt = firstModelTokenAt;
         copy.firstToolCallAt = firstToolCallAt;
         copy.lastHeartbeatAt = lastHeartbeatAt;
         copy.endedAt = endedAt;

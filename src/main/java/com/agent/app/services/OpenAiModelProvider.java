@@ -1,6 +1,7 @@
 package com.agent.app.services;
 
 import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -139,6 +140,7 @@ public class OpenAiModelProvider implements ModelProvider {
             if (deadline != null && deadline.now().getAsLong() + delayMs >= deadline.epochMs()) {
                 throw new RuntimeException(deadline.message());
             }
+            HarnessMetrics.modelRetry(status);
             try {
                 sleeper.sleep(delayMs);
             } catch (InterruptedException e) {
@@ -195,6 +197,7 @@ public class OpenAiModelProvider implements ModelProvider {
             if (deadline != null && deadline.now().getAsLong() + delayMs >= deadline.epochMs()) {
                 throw new RuntimeException(deadline.message());
             }
+            HarnessMetrics.modelRetry(status);
             try {
                 sleeper.sleep(delayMs);
             } catch (InterruptedException e) {
