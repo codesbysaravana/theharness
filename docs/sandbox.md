@@ -20,6 +20,10 @@ docker build -t theharness-sandbox:latest sandbox/
 | `--pids-limit` | `256` | Stops a fork bomb from exhausting the host's process table |
 | `--cap-drop ALL` | - | No `NET_RAW`, no `SYS_ADMIN`, no ability to mount or change ownership |
 | `--security-opt no-new-privileges` | - | `setuid` binaries inside the image cannot raise privilege |
+| `--read-only` | on | The image is read-only at run time, so a command cannot leave anything behind outside the workspace. `SANDBOX_READ_ONLY_ROOT=false` turns it off |
+| `--tmpfs` | `/tmp` 256m, `/run` 16m, `/var/tmp` 64m, `/home/agent` 256m | The writable paths a compiler, a package manager or git actually needs under a read-only root. They are memory, not disk, and they are gone with the container |
+| `--security-opt seccomp=` | `sandbox/seccomp.json` | An allowlist, not the runtime's default. See below |
+| `--security-opt apparmor=` | unset | Set `SANDBOX_APPARMOR_PROFILE` where the host has a profile loaded; unset keeps `docker-default` |
 | `--init` | - | Child processes get reaped; without it a long run fills the container with zombies |
 | `--network` | `none` | See below |
 
@@ -42,5 +46,17 @@ docker build -t theharness-sandbox:latest sandbox/
 
 **Reaping.** A sandbox is removed when its run reaches `COMPLETED` or `FAILED`, and a startup sweep removes every sandbox labelled `app=theharness` whose run is not live. Live means a run the store still has in progress with a heartbeat inside `RUN_STALE_TIMEOUT_MS`: with more than one replica that run is somebody else's, and its sandbox is not a leftover of this process. A run whose heartbeat has gone stale is marked `INTERRUPTED` by the same pass, so its sandbox is swept, and a resumed run adopts its sandbox by name when it is still there (the workspace is the same either way, so files outside `/workspace` survive adoption and not a replacement).
 
-**What the sandbox is not.** It is not a security boundary against a malicious image or a kernel bug. There is no seccomp profile, no read-only root filesystem, and the Docker socket is deliberately not mounted anywhere inside it. Treat it as a place to run code you asked for, not as a jail for code you did not.
+**The seccomp profile.** `sandbox/seccomp.json` is an allowlist: `defaultAction` is `SCMP_ACT_ERRNO`, so a syscall the profile does not name fails with `EPERM` instead of running. It is the Docker 27 default profile with the calls a coding sandbox never makes removed, pinned in the repository rather than inherited from whatever daemon happens to be on the host. Removed:
+
+- process introspection of other processes: `ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp`, `pidfd_getfd`, `process_madvise`
+- namespaces, mounts and chroots: `mount`, `umount`, `umount2`, `mount_setattr`, `move_mount`, `open_tree`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `setns`, `unshare`, `chroot`, `pivot_root`
+- kernel and module control: `bpf`, `perf_event_open`, `fanotify_init`, `init_module`, `finit_module`, `delete_module`, `reboot`, `acct`, `quotactl`, `lookup_dcookie`, `syslog`, `sethostname`, `setdomainname`, `swapon`, `swapoff`
+- clocks: `adjtimex`, `clock_adjtime`, `settimeofday`, `clock_settime` and their time64 forms
+- handles that bypass the path check: `open_by_handle_at`, `name_to_handle_at`; raw I/O and the console: `iopl`, `ioperm`, `vhangup`; legacy x86 `modify_ldt`; the other architectures' entries, since the image is amd64
+
+`clone` stays allowed for threads and forks with an argument filter that refuses the namespace flags, and `clone3` answers `ENOSYS` rather than `EPERM` so a glibc that tries it first falls back to `clone` instead of failing to create a thread. The profile is checked against the image's tools before it is trusted: `mvn test` asserts it parses, is an allowlist, still names what a process needs to start, and does not name what it exists to refuse.
+
+**What the read-only root costs.** A command cannot `npm install -g`, `pip install` into the system Python, or `apt-get install`: those write outside the writable paths, and they need root the container does not have anyway. Per-project installs (`npm install` in the workspace, `pip install --target`, a venv under `/workspace`) work, which is what a run should be doing. Anything written under `/tmp` or the home directory is gone when the container is removed; only `/workspace` outlives the run. If a host's toolchain genuinely needs to write to the image, `SANDBOX_READ_ONLY_ROOT=false` is the documented way out, and it is a decision to record rather than a default.
+
+**What the sandbox is not.** It is not a security boundary against a malicious image or a kernel bug. The seccomp profile, the read-only root, the dropped capabilities and `no-new-privileges` raise the cost of an escape and close the obvious paths, but a kernel bug in a syscall the profile allows is still a kernel bug. The Docker socket is deliberately not mounted anywhere inside it. Treat it as a place to run code you asked for, not as a jail for code you did not.
 

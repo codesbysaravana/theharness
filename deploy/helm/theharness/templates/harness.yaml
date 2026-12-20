@@ -106,6 +106,9 @@ spec:
             {{- if eq .Values.sandbox.backend "docker" }}
             - {name: DOCKER_HOST, value: "unix:///run/dind/docker.sock"}
             - {name: SANDBOX_IMAGE_STORE, value: /data/cache/images}
+            # The daemon runs in the sidecar and cannot read this container's image, so the seccomp
+            # profile is copied to the volume both of them mount before the first container starts.
+            - {name: SANDBOX_SECCOMP_PROFILE, value: /data/sandbox/seccomp.json}
             {{- else }}
             # One pod per run, in this namespace, mounting this claim at the same path the harness
             # has it at, so a workspace path here is a subPath there.

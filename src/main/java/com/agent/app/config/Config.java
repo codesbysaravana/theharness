@@ -230,6 +230,41 @@ public class Config {
     }
 
     /**
+     * The seccomp profile every sandbox container is created with. Defaults to the profile shipped in
+     * {@code sandbox/seccomp.json}, which is the one {@code sandbox/Dockerfile} lives beside.
+     *
+     * <p>{@code unconfined} turns it off and is the only way to run without one; a path that does not
+     * exist is a startup failure rather than a quiet fallback, because a sandbox that silently loses
+     * its profile is a sandbox that looks hardened and is not.
+     */
+    public static String getSandboxSeccompProfile() {
+        String configured = get("SANDBOX_SECCOMP_PROFILE");
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        return getSandboxBuildDir().resolve("seccomp.json").toString();
+    }
+
+    /**
+     * The AppArmor profile sandbox containers are created with. Empty means whatever the container
+     * runtime applies by default ({@code docker-default} on Docker), which is still a profile; naming
+     * one here needs that profile loaded on every host. {@code unconfined} asks for none.
+     */
+    public static String getSandboxAppArmorProfile() {
+        String configured = get("SANDBOX_APPARMOR_PROFILE");
+        return configured == null ? "" : configured.trim();
+    }
+
+    /**
+     * Whether the sandbox container's root filesystem is read-only, with the workspace and the tmp
+     * mounts left writable. {@code false} is the escape hatch for a host whose tools insist on writing
+     * outside them; it is a decision to record, not a default.
+     */
+    public static boolean isSandboxReadOnlyRoot() {
+        return !"false".equalsIgnoreCase(getOrDefault("SANDBOX_READ_ONLY_ROOT", "true"));
+    }
+
+    /**
      * How many runs may be in flight at once. The first version of this comment reasoned from a
      * t3.xlarge (4 vCPU, 16 GiB), but the box this runs on is a t3.large: 2 vCPU and 8 GiB. That
      * earlier figure assumed a different instance type than the one that exists. Measured on the

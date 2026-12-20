@@ -36,6 +36,97 @@ class DockerSandboxExecutorTest {
     }
 
     @Test
+    void theRunCommandCarriesAReadOnlyRootTmpfsMountsAndBothProfiles() throws Exception {
+        Path profile = tempDir.resolve("seccomp.json");
+        Files.writeString(profile, "{}");
+        List<List<String>> commands = new ArrayList<>();
+
+        DockerSandboxExecutor executor = new DockerSandboxExecutor(
+                spec(),
+                (cmd, timeout) -> {
+                    commands.add(cmd);
+                    if ("inspect".equals(cmd.get(1))) {
+                        return new ExecutionResult(1, "Error: No such object", false);
+                    }
+                    if ("run".equals(cmd.get(1))) {
+                        return new ExecutionResult(0, "cid-1\n", false);
+                    }
+                    return new ExecutionResult(0, "ok", false);
+                },
+                Duration.ofSeconds(30),
+                new MutableClock(1_000L),
+                false,
+                new SandboxHardening(profile.toString(), "theharness-sandbox", true, 1000)
+        );
+
+        executor.execute(SandboxExecutor.Request.of("run-42", executor.spec().workspaceRoot(), "ls",
+                Duration.ofSeconds(10)));
+
+        List<String> run = commands.stream().filter(c -> "run".equals(c.get(1))).findFirst().orElseThrow();
+        assertTrue(run.contains("--read-only"), "the root filesystem must be read-only: " + run);
+        assertTrue(run.contains("--security-opt"), "both profiles ride on --security-opt");
+        assertTrue(run.contains("seccomp=" + profile), "the seccomp profile must be named: " + run);
+        assertTrue(run.contains("apparmor=theharness-sandbox"), "the AppArmor profile must be named: " + run);
+        // Every writable path outside the workspace has to be a tmpfs, or a build fails on a read-only root.
+        assertTrue(run.contains("/tmp:rw,nosuid,nodev,size=256m"), "no tmpfs for /tmp: " + run);
+        assertTrue(run.contains("/run:rw,nosuid,nodev,size=16m"), "no tmpfs for /run: " + run);
+        assertTrue(run.contains("/var/tmp:rw,nosuid,nodev,size=64m"), "no tmpfs for /var/tmp: " + run);
+        assertTrue(run.stream().anyMatch(a -> a.startsWith("/home/agent:rw,")), "no tmpfs for the home directory: " + run);
+        // The workspace mount and the limits are still there.
+        assertTrue(run.contains("--cap-drop") && run.contains("ALL"));
+        assertTrue(run.stream().anyMatch(a -> a.startsWith("type=bind,source=")));
+    }
+
+    @Test
+    void withoutHardeningTheRunCommandIsWhatItWasBefore() throws Exception {
+        List<List<String>> commands = new ArrayList<>();
+        DockerSandboxExecutor executor = new DockerSandboxExecutor(
+                spec(),
+                (cmd, timeout) -> {
+                    commands.add(cmd);
+                    if ("inspect".equals(cmd.get(1))) {
+                        return new ExecutionResult(1, "Error: No such object", false);
+                    }
+                    if ("run".equals(cmd.get(1))) {
+                        return new ExecutionResult(0, "cid-1\n", false);
+                    }
+                    return new ExecutionResult(0, "ok", false);
+                },
+                Duration.ofSeconds(30),
+                new MutableClock(1_000L),
+                false,
+                SandboxHardening.none()
+        );
+
+        executor.execute(SandboxExecutor.Request.of("run-42", executor.spec().workspaceRoot(), "ls",
+                Duration.ofSeconds(10)));
+        List<String> run = commands.stream().filter(c -> "run".equals(c.get(1))).findFirst().orElseThrow();
+        assertFalse(run.contains("--read-only"));
+        assertTrue(run.stream().noneMatch(a -> a.startsWith("seccomp=") || a.startsWith("apparmor=")));
+    }
+
+    @Test
+    void aSeccompProfileThatIsNotThereStopsTheHarnessInsteadOfRunningUnconfined() {
+        SandboxHardening missing = new SandboxHardening(tempDir.resolve("absent.json").toString(), null, true, 1000);
+        IllegalStateException error = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalStateException.class, missing::validate);
+        assertTrue(error.getMessage().contains("does not exist"), error.getMessage());
+    }
+
+    @Test
+    void theShippedProfileIsCopiedToWhereTheContainerRuntimeCanReadIt() throws Exception {
+        Path bundled = tempDir.resolve("bundled/seccomp.json");
+        Files.createDirectories(bundled.getParent());
+        Files.writeString(bundled, "{\"defaultAction\":\"SCMP_ACT_ERRNO\"}");
+        Path target = tempDir.resolve("shared/sandbox/seccomp.json");
+
+        new SandboxHardening(target.toString(), null, true, 1000).publishProfile(bundled);
+
+        assertTrue(Files.exists(target), "the daemon cannot read the harness container's filesystem");
+        assertEquals("{\"defaultAction\":\"SCMP_ACT_ERRNO\"}", Files.readString(target));
+    }
+
+    @Test
     void cachesWarmContainerWithoutReinspectingAndEvictsAfterIdleTtl() throws Exception {
         List<List<String>> commands = new ArrayList<>();
         AtomicInteger createdCount = new AtomicInteger(0);

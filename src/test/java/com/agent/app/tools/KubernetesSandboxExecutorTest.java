@@ -253,6 +253,36 @@ class KubernetesSandboxExecutorTest {
     }
 
     @Test
+    void aReadOnlyRootComesWithAWritableTmpAndHomeAndTheWorkspaceStaysAClaim() {
+        KubernetesSandboxExecutor executor = new KubernetesSandboxExecutor(
+                spec(), options(), new FakeKubectl(), Duration.ofSeconds(30), new MutableClock(1_000L), false,
+                new SandboxHardening(null, null, true, 1000));
+        String manifest = executor.podManifest("theharness-run-9-abc", "run-9", "workspaces/conversations/c-9");
+
+        assertTrue(manifest.contains("readOnlyRootFilesystem: true"), manifest);
+        for (String path : List.of("/tmp", "/run", "/var/tmp", "/home/agent")) {
+            assertTrue(manifest.contains("mountPath: " + path), "no writable mount for " + path + ": " + manifest);
+        }
+        assertTrue(manifest.contains("claimName: harness-data"), manifest);
+        assertTrue(manifest.contains("sizeLimit: 256Mi"), manifest);
+        // The runtime's own seccomp profile, which is the one every node has.
+        assertTrue(manifest.contains("seccompProfile:\n      type: RuntimeDefault"), manifest);
+    }
+
+    @Test
+    void anAppArmorProfileBecomesThePodAnnotationAndABareNameIsANodeLocalProfile() {
+        KubernetesSandboxExecutor executor = new KubernetesSandboxExecutor(
+                spec(), options(), new FakeKubectl(), Duration.ofSeconds(30), new MutableClock(1_000L), false,
+                new SandboxHardening(null, "theharness-sandbox", true, 1000));
+        String manifest = executor.podManifest("theharness-run-9-abc", "run-9", "workspaces/conversations/c-9");
+
+        assertTrue(manifest.contains("container.apparmor.security.beta.kubernetes.io/sandbox: localhost/theharness-sandbox"),
+                manifest);
+        assertEquals("unconfined", KubernetesSandboxExecutor.appArmorValue("unconfined"));
+        assertEquals("runtime/default", KubernetesSandboxExecutor.appArmorValue("runtime/default"));
+    }
+
+    @Test
     void workspaceOutsideTheClaimIsRefused() {
         KubernetesSandboxExecutor executor = executor(new FakeKubectl(), new MutableClock(1_000L));
         assertThrows(IllegalArgumentException.class,

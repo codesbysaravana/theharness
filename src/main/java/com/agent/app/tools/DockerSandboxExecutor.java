@@ -79,6 +79,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     private final int maxContainers;
     private final Duration permitWait;
     private final Semaphore containerPermits;
+    private final SandboxHardening hardening;
 
     public DockerSandboxExecutor() {
         this(
@@ -127,7 +128,47 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             boolean startBackgroundReaper
     ) {
         this(spec, executor, idleTtl, clock, startBackgroundReaper,
-                Config.getMaxSandboxContainers(), Config.getSandboxPermitWait());
+                Config.getMaxSandboxContainers(), Config.getSandboxPermitWait(),
+                SandboxHardening.fromConfig());
+    }
+
+    DockerSandboxExecutor(
+            SandboxSpec spec,
+            SimpleCommandExecutor simpleExecutor,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper,
+            SandboxHardening hardening
+    ) {
+        this(
+                spec,
+                (cmd, timeout, onChunk, onKill, isCancelled) -> {
+                    ExecutionResult result = simpleExecutor.execute(cmd, timeout);
+                    if (result.output() != null && !result.output().isEmpty()) {
+                        onChunk.accept(result.output());
+                    }
+                    if ((result.timedOut() || isCancelled.getAsBoolean()) && onKill != null) {
+                        onKill.run();
+                    }
+                    return result;
+                },
+                idleTtl,
+                clock,
+                startBackgroundReaper,
+                hardening
+        );
+    }
+
+    DockerSandboxExecutor(
+            SandboxSpec spec,
+            CommandExecutor executor,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper,
+            SandboxHardening hardening
+    ) {
+        this(spec, executor, idleTtl, clock, startBackgroundReaper,
+                Config.getMaxSandboxContainers(), Config.getSandboxPermitWait(), hardening);
     }
 
     DockerSandboxExecutor(
@@ -139,6 +180,23 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
             int maxContainers,
             Duration permitWait
     ) {
+        this(spec, executor, idleTtl, clock, startBackgroundReaper, maxContainers, permitWait,
+                SandboxHardening.fromConfig());
+    }
+
+    DockerSandboxExecutor(
+            SandboxSpec spec,
+            CommandExecutor executor,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper,
+            int maxContainers,
+            Duration permitWait,
+            SandboxHardening hardening
+    ) {
+        this.hardening = Objects.requireNonNull(hardening, "hardening must not be null")
+                .publishProfile(Config.getSandboxBuildDir().resolve("seccomp.json"));
+        this.hardening.validate();
         if (maxContainers < 1) {
             throw new IllegalArgumentException("maxContainers must be at least 1");
         }
@@ -522,7 +580,7 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
     }
 
     private List<String> createCommand(String runId, Path workspace) {
-        return List.of(
+        List<String> command = new ArrayList<>(List.of(
                 "docker", "run", "-d",
                 "--name", spec.containerName(runId),
                 "--label", APP_LABEL,
@@ -533,13 +591,22 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
                 "--cpus", spec.cpus(),
                 "--pids-limit", String.valueOf(spec.pidsLimit()),
                 "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges",
+                "--security-opt", "no-new-privileges"
+        ));
+        // Read-only root with a tmpfs per writable path, the seccomp profile and the AppArmor profile.
+        command.addAll(hardening.dockerFlags());
+        command.addAll(List.of(
                 "--network", spec.network(),
                 "--mount", "type=bind,source=" + workspace + ",target=" + SandboxSpec.WORKSPACE_MOUNT,
                 "--workdir", SandboxSpec.WORKSPACE_MOUNT,
                 spec.image(),
                 "sleep", "infinity"
-        );
+        ));
+        return List.copyOf(command);
+    }
+
+    SandboxHardening hardening() {
+        return hardening;
     }
 
     boolean removeContainer(String containerRef) {

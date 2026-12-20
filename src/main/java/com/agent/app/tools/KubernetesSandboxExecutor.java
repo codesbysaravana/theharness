@@ -56,6 +56,13 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
     private static final Pattern POD_SAFE = Pattern.compile("[^a-z0-9-]");
     private static final Pattern LABEL_SAFE = Pattern.compile("[^A-Za-z0-9_.-]");
 
+    /**
+     * The writable paths inside a read-only root, and how much each may hold. They are emptyDir volumes,
+     * so they cost the node's disk and not the run's workspace, and they are gone with the pod.
+     */
+    private static final List<String> WRITABLE_PATHS = List.of("/tmp", "/run", "/var/tmp");
+    private static final List<String> WRITABLE_LIMITS = List.of("256Mi", "16Mi", "64Mi");
+
     @FunctionalInterface
     interface Kubectl {
         ExecutionResult run(
@@ -140,6 +147,7 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
     private final Kubectl kubectl;
     private final Duration idleTtl;
     private final Clock clock;
+    private final SandboxHardening hardening;
     private final ConcurrentHashMap<String, PodSlot> slots = new ConcurrentHashMap<>();
     private final ScheduledExecutorService reaperScheduler;
     private final Semaphore podPermits;
@@ -167,6 +175,19 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
             Clock clock,
             boolean startBackgroundReaper
     ) {
+        this(spec, options, kubectl, idleTtl, clock, startBackgroundReaper, SandboxHardening.fromConfig());
+    }
+
+    KubernetesSandboxExecutor(
+            SandboxSpec spec,
+            Options options,
+            Kubectl kubectl,
+            Duration idleTtl,
+            Clock clock,
+            boolean startBackgroundReaper,
+            SandboxHardening hardening
+    ) {
+        this.hardening = Objects.requireNonNull(hardening, "hardening must not be null");
         this.spec = Objects.requireNonNull(spec, "spec must not be null");
         this.options = Objects.requireNonNull(options, "options must not be null");
         this.kubectl = Objects.requireNonNull(kubectl, "kubectl must not be null");
@@ -497,6 +518,18 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
     }
 
     /**
+     * The AppArmor annotation's value. A bare profile name means a profile loaded on the node, which
+     * Kubernetes spells {@code localhost/<name>}; the two built-in values are passed through.
+     */
+    static String appArmorValue(String profile) {
+        String trimmed = profile == null ? "" : profile.trim();
+        if (trimmed.equals("unconfined") || trimmed.equals("runtime/default") || trimmed.startsWith("localhost/")) {
+            return trimmed;
+        }
+        return "localhost/" + trimmed;
+    }
+
+    /**
      * The pod manifest. It is a string rather than a client library so the harness keeps its one
      * dependency-free path to the cluster: whatever {@code kubectl} the image carries is the API this
      * code speaks.
@@ -507,8 +540,17 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
                 .append("kind: Pod\n")
                 .append("metadata:\n")
                 .append("  name: ").append(podName).append('\n')
-                .append("  namespace: ").append(options.namespace()).append('\n')
-                .append("  labels:\n")
+                .append("  namespace: ").append(options.namespace()).append('\n');
+        if (hardening.appArmorProfile() != null) {
+            // The runtime's own profile when none is named, a named profile loaded on the node when one
+            // is. The annotation is still the only way to set it for a pod on the Kubernetes versions
+            // this chart supports, and an unknown profile name makes the pod fail to start rather than
+            // run unconfined.
+            yaml.append("  annotations:\n")
+                    .append("    container.apparmor.security.beta.kubernetes.io/sandbox: ")
+                    .append(appArmorValue(hardening.appArmorProfile())).append('\n');
+        }
+        yaml.append("  labels:\n")
                 .append("    app: theharness\n")
                 .append("    ").append(RUN_LABEL).append(": \"").append(labelValueFor(runId)).append("\"\n")
                 .append("spec:\n")
@@ -540,8 +582,11 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
                 .append("        allowPrivilegeEscalation: false\n")
                 .append("        privileged: false\n")
                 .append("        capabilities:\n")
-                .append("          drop: [\"ALL\"]\n")
-                .append("      resources:\n")
+                .append("          drop: [\"ALL\"]\n");
+        if (hardening.readOnlyRoot()) {
+            yaml.append("        readOnlyRootFilesystem: true\n");
+        }
+        yaml.append("      resources:\n")
                 .append("        requests:\n")
                 .append("          cpu: \"").append(cpuQuantity(spec.cpus())).append("\"\n")
                 .append("          memory: \"").append(memoryQuantity(spec.memory())).append("\"\n")
@@ -551,11 +596,29 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
                 .append("      volumeMounts:\n")
                 .append("        - name: workspace\n")
                 .append("          mountPath: ").append(SandboxSpec.WORKSPACE_MOUNT).append('\n')
-                .append("          subPath: ").append(subPath).append('\n')
-                .append("  volumes:\n")
+                .append("          subPath: ").append(subPath).append('\n');
+        if (hardening.readOnlyRoot()) {
+            for (int i = 0; i < WRITABLE_PATHS.size(); i++) {
+                yaml.append("        - name: writable-").append(i).append('\n')
+                        .append("          mountPath: ").append(WRITABLE_PATHS.get(i)).append('\n');
+            }
+            yaml.append("        - name: writable-home\n")
+                    .append("          mountPath: /home/agent\n");
+        }
+        yaml.append("  volumes:\n")
                 .append("    - name: workspace\n")
                 .append("      persistentVolumeClaim:\n")
                 .append("        claimName: ").append(options.pvcName()).append('\n');
+        if (hardening.readOnlyRoot()) {
+            for (int i = 0; i < WRITABLE_PATHS.size(); i++) {
+                yaml.append("    - name: writable-").append(i).append('\n')
+                        .append("      emptyDir:\n")
+                        .append("        sizeLimit: ").append(WRITABLE_LIMITS.get(i)).append('\n');
+            }
+            yaml.append("    - name: writable-home\n")
+                    .append("      emptyDir:\n")
+                    .append("        sizeLimit: 256Mi\n");
+        }
         return yaml.toString();
     }
 
