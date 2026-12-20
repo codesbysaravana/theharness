@@ -1,5 +1,8 @@
 package com.agent.app.tools;
 
+import com.agent.app.telemetry.Telemetry;
+import io.opentelemetry.api.trace.Span;
+
 import com.agent.app.config.Config;
 import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.workspace.WorkspaceManager;
@@ -295,16 +298,24 @@ public final class DockerSandboxExecutor implements SandboxExecutor {
 
                 String containerRef;
                 long containerStart = System.nanoTime();
+                // Its own span because this is the number a run's trace has to make visible: at a
+                // hundred concurrent runs a cold container is tens of seconds against under two warm.
+                Span sandboxSpan = Telemetry.start("sandbox.start", Span.current());
+                sandboxSpan.setAttribute(Telemetry.SANDBOX_BACKEND, "docker");
+                sandboxSpan.setAttribute(Telemetry.SANDBOX_COLD_START, true);
+                sandboxSpan.setAttribute(Telemetry.RUN_ID, validRunId);
                 try {
                     containerRef = ensureContainer(validRunId, workspace, slot.containerRef);
                 } catch (IOException | InterruptedException | RuntimeException e) {
                     releasePermit(slot);
+                    Telemetry.markError(sandboxSpan, e);
                     throw e;
                 } finally {
                     // Creation or waking up a stopped container, whichever this run needed. A run that
                     // reused a live container never reaches here, which is the point: this is the
                     // startup a run pays for.
                     HarnessMetrics.sandboxStartup(java.time.Duration.ofNanos(System.nanoTime() - containerStart));
+                    sandboxSpan.end();
                 }
                 slot.containerRef = containerRef;
                 readySink.accept(containerRef);

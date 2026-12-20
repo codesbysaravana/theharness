@@ -20,6 +20,7 @@ import com.agent.app.runs.RunStatus;
 import com.agent.app.runs.RunStore;
 import com.agent.app.tools.SandboxExecutor;
 import com.agent.app.tools.Tool;
+import com.agent.app.telemetry.Telemetry;
 import com.agent.app.tools.ToolRegistry;
 import com.agent.app.workspace.WorkspaceManager;
 import com.agent.app.workspace.WorkspaceSnapshotStore;
@@ -27,6 +28,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Scope;
 
 import java.nio.file.Path;
 import java.time.Clock;
@@ -792,7 +796,24 @@ public class LLMService {
         }
     }
 
+    /**
+     * One trace per run. The run span is the root, every model call, tool call, sandbox start and
+     * workspace operation below it is a child, so a run's whole timeline is one trace that can be
+     * opened from its run id.
+     */
     private RunResult continueRun(RunRecord record, boolean retryRunning, RunStore.RunLock lock) throws Exception {
+        Span runSpan = Telemetry.runSpan(record, provider.modelName());
+        try (Scope ignored = runSpan.makeCurrent()) {
+            return continueRunSteps(record, retryRunning, lock);
+        } catch (Exception e) {
+            Telemetry.markError(runSpan, e);
+            throw e;
+        } finally {
+            Telemetry.finishRun(runSpan, record, provider.modelName());
+        }
+    }
+
+    private RunResult continueRunSteps(RunRecord record, boolean retryRunning, RunStore.RunLock lock) throws Exception {
         if (record.events == null) {
             record.events = new ArrayList<>();
         }
@@ -868,7 +889,7 @@ public class LLMService {
                 if (record.firstModelCallAt == 0L) {
                     record.firstModelCallAt = reqStart;
                 }
-                ModelReply reply = provider.call(modelRequest);
+                ModelReply reply = callModel(modelRequest);
                 trace.clearPartial(record.runId);
                 long reqLatencyMs = Math.max(0L, clock.millis() - reqStart);
 
@@ -946,6 +967,31 @@ public class LLMService {
             }
             trace.clearPartial(record.runId);
             activeRuns.remove(record.runId, active);
+        }
+    }
+
+    /**
+     * One model call as a span. The step's slowest bar is usually here, so the span carries the
+     * model and what the reply spent in tokens: a run's model wait can then be read off the trace
+     * rather than inferred from the gap between two events.
+     */
+    private ModelReply callModel(ModelRequest request) throws Exception {
+        Span span = Telemetry.start("model.call", Span.current());
+        span.setAttribute(Telemetry.MODEL, provider.modelName() == null ? "unknown" : provider.modelName());
+        try {
+            ModelReply reply = provider.call(request);
+            if (reply.inputTokens() != null) {
+                span.setAttribute(Telemetry.TOKENS_IN, reply.inputTokens().longValue());
+            }
+            if (reply.outputTokens() != null) {
+                span.setAttribute(Telemetry.TOKENS_OUT, reply.outputTokens().longValue());
+            }
+            return reply;
+        } catch (Exception e) {
+            Telemetry.markError(span, e);
+            throw e;
+        } finally {
+            span.end();
         }
     }
 
@@ -1032,7 +1078,23 @@ public class LLMService {
                 if (record.firstToolCallAt == 0L) {
                     record.firstToolCallAt = toolStart;
                 }
-                ToolOutcome outcome = runTool(record, call.callId(), call.name(), call.arguments(), active);
+                boolean toolFailed = false;
+                ToolOutcome outcome;
+                Span toolSpan = Telemetry.start("tool.call", Span.current());
+                toolSpan.setAttribute(Telemetry.TOOL_NAME, call.name() == null ? "" : call.name());
+                if (call.callId() != null) {
+                    toolSpan.setAttribute(Telemetry.TOOL_CALL_ID, call.callId());
+                }
+                try (Scope ignored = toolSpan.makeCurrent()) {
+                    outcome = runTool(record, call.callId(), call.name(), call.arguments(), active);
+                    toolFailed = outcome.failed();
+                } catch (RuntimeException | Error e) {
+                    Telemetry.markError(toolSpan, e);
+                    throw e;
+                } finally {
+                    toolSpan.setAttribute(Telemetry.TOOL_FAILED, toolFailed);
+                    toolSpan.end();
+                }
                 long toolLatencyMs = Math.max(0L, clock.millis() - toolStart);
                 result = outcome.output();
                 failed = outcome.failed() || active.cancelled.get();
@@ -1211,14 +1273,36 @@ public class LLMService {
         if (workspaceSnapshots == null) {
             return;
         }
-        workspaceSnapshots.hydrate(WorkspaceSnapshotStore.Scope.forRun(record), workspaceFor(record));
+        Span span = Telemetry.start("workspace.hydrate", Span.current());
+        span.setAttribute(Telemetry.WORKSPACE_SCOPE, workspaceScope(record));
+        try {
+            workspaceSnapshots.hydrate(WorkspaceSnapshotStore.Scope.forRun(record), workspaceFor(record));
+        } catch (RuntimeException e) {
+            Telemetry.markError(span, e);
+            throw e;
+        } finally {
+            span.end();
+        }
     }
 
     private void checkpointWorkspace(RunRecord record, long fencingToken) {
         if (workspaceSnapshots == null) {
             return;
         }
-        workspaceSnapshots.checkpoint(WorkspaceSnapshotStore.Scope.forRun(record), workspaceFor(record), fencingToken);
+        Span span = Telemetry.start("workspace.checkpoint", Span.current());
+        span.setAttribute(Telemetry.WORKSPACE_SCOPE, workspaceScope(record));
+        try {
+            workspaceSnapshots.checkpoint(WorkspaceSnapshotStore.Scope.forRun(record), workspaceFor(record), fencingToken);
+        } catch (RuntimeException e) {
+            Telemetry.markError(span, e);
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    private static String workspaceScope(RunRecord record) {
+        return record.conversationId == null || record.conversationId.isBlank() ? "run" : "conversation";
     }
 
     private void checkpointWorkspaceQuietly(RunRecord record, long fencingToken) {

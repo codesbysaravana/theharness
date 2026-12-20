@@ -1,5 +1,8 @@
 package com.agent.app.tools;
 
+import com.agent.app.telemetry.Telemetry;
+import io.opentelemetry.api.trace.Span;
+
 import com.agent.app.config.Config;
 import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.workspace.WorkspaceManager;
@@ -287,13 +290,21 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
 
                 String podName;
                 long podStart = System.nanoTime();
+                // A pod is ready in about 1.6 s warm and 20 s or more at a hundred concurrent runs.
+                // That gap is the point of this span.
+                Span sandboxSpan = Telemetry.start("sandbox.start", Span.current());
+                sandboxSpan.setAttribute(Telemetry.SANDBOX_BACKEND, "kubernetes");
+                sandboxSpan.setAttribute(Telemetry.SANDBOX_COLD_START, true);
+                sandboxSpan.setAttribute(Telemetry.RUN_ID, runId);
                 try {
                     podName = ensurePod(runId, workspace);
                 } catch (IOException | InterruptedException | RuntimeException e) {
                     releasePermit(slot);
+                    Telemetry.markError(sandboxSpan, e);
                     throw e;
                 } finally {
                     HarnessMetrics.sandboxStartup(Duration.ofNanos(System.nanoTime() - podStart));
+                    sandboxSpan.end();
                 }
                 slot.podName = podName;
                 slot.ready = true;

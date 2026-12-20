@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.agent.app.telemetry.Telemetry;
 import com.agent.app.tools.SandboxExecutor.ExecutionResult;
 import com.agent.app.workspace.WorkspaceManager;
 
@@ -23,6 +24,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -584,6 +592,56 @@ class DockerSandboxExecutorTest {
                 return;
             }
             Thread.sleep(5L);
+        }
+    }
+
+    @Test
+    void startingAContainerIsItsOwnSpanUnderTheToolCallThatNeededIt() throws Exception {
+        Path profile = tempDir.resolve("seccomp.json");
+        Files.writeString(profile, "{}");
+
+        InMemorySpanExporter exporter = InMemorySpanExporter.create();
+        SdkTracerProvider provider = SdkTracerProvider.builder()
+                .addSpanProcessor(SimpleSpanProcessor.create(exporter))
+                .build();
+        GlobalOpenTelemetry.resetForTest();
+        GlobalOpenTelemetry.set(OpenTelemetrySdk.builder().setTracerProvider(provider).build());
+        try {
+            DockerSandboxExecutor executor = new DockerSandboxExecutor(
+                    spec(),
+                    (cmd, timeout) -> {
+                        if ("inspect".equals(cmd.get(1))) {
+                            return new ExecutionResult(1, "Error: No such object", false);
+                        }
+                        if ("run".equals(cmd.get(1))) {
+                            return new ExecutionResult(0, "cid-1\n", false);
+                        }
+                        return new ExecutionResult(0, "ok", false);
+                    },
+                    Duration.ofSeconds(30),
+                    new MutableClock(1_000L),
+                    false,
+                    new SandboxHardening(profile.toString(), "theharness-sandbox", true, 1000)
+            );
+
+            Span parent = Telemetry.tracer().spanBuilder("tool.call").startSpan();
+            try (var ignored = parent.makeCurrent()) {
+                executor.execute(SandboxExecutor.Request.of("run-77", executor.spec().workspaceRoot(), "ls",
+                        Duration.ofSeconds(10)));
+            } finally {
+                parent.end();
+            }
+
+            SpanData sandbox = exporter.getFinishedSpanItems().stream()
+                    .filter(s -> s.getName().equals("sandbox.start"))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("no sandbox.start span: " + exporter.getFinishedSpanItems()));
+            assertEquals("docker", sandbox.getAttributes().get(Telemetry.SANDBOX_BACKEND));
+            assertEquals(Boolean.TRUE, sandbox.getAttributes().get(Telemetry.SANDBOX_COLD_START));
+            assertEquals("run-77", sandbox.getAttributes().get(Telemetry.RUN_ID));
+            assertEquals(parent.getSpanContext().getSpanId(), sandbox.getParentSpanId());
+        } finally {
+            GlobalOpenTelemetry.resetForTest();
         }
     }
 }

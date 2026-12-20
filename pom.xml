@@ -57,6 +57,18 @@
             <artifactId>micrometer-core</artifactId>
             <version>1.14.2</version>
         </dependency>
+        <!--
+            The spans in com.agent.app.telemetry use the OpenTelemetry API only. The SDK and the
+            OTLP exporter come from the java agent the image carries (OTEL_JAVA_AGENT in
+            run-app.sh), which puts its own copy of the API in the bootstrap classloader. With no
+            agent attached, GlobalOpenTelemetry holds the no-op implementation, so the service
+            starts and runs exactly as it did before the instrumentation existed.
+        -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api</artifactId>
+            <version>1.45.0</version>
+        </dependency>
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-registry-prometheus</artifactId>
@@ -115,6 +127,19 @@
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- A real SDK in test scope, so a test can assert on the spans a run actually produces. -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk</artifactId>
+            <version>1.45.0</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-testing</artifactId>
+            <version>1.45.0</version>
             <scope>test</scope>
         </dependency>
         <dependency>
