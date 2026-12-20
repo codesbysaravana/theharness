@@ -16,14 +16,31 @@ It is built on Netty, Jackson and `java.net.http`, with no framework in between.
 This README describes what the code does today, including what does not work yet. Every figure in it was
 measured, and the conditions it was measured under travel with it.
 
-- **288 tests, four CI jobs**, green on `main` at `b0a5f12` on 20 December 2026.
-- **100 of 100 concurrent runs completed on EKS with a real `gpt-4o-mini` loop**, four model calls and
-  three tool calls each: p50 28.9 s, p95 34.8 s, nothing rejected, nothing failed.
-- **200 of 200 concurrent runs completed on EKS** with the **stub** provider (no model call, one
-  `run_command` per run), at a cap of 200: p50 45.5 s, p95 62.4 s.
-- **194 runs in a 20-minute soak on one `t3.xlarge`** with a real `gpt-4o-mini`: 0 failed, p50 2.8 s, p95 6.5 s.
+![The console on one run: the prompt, the trace, and the file the run wrote](docs/screenshots/console-run-trace.png)
 
-[Measured](#measured) has every number with the conditions it was taken under.
+*The console on a real run: 8 events, 4,187 tokens, $0.000661, 7.54 s end to end, and the `write_file` call
+rebuilt as a diff.*
+
+## Numbers
+
+Every figure here was measured on the build, and each one carries the conditions it was taken under.
+[Measured](#measured) has the tables and the commands behind them.
+
+| what | number | conditions |
+|---|---|---|
+| 400 concurrent runs, attempted | 374 completed, 0 rejected, 26 unfinished at the client's 4-minute window | EKS, 3 replicas, real `gpt-4o-mini`, cap 250, queue 400 |
+| 300 concurrent runs | 300 of 300 completed, p50 24.7 s, p95 45.4 s | same run |
+| Sandbox pod ready, p50 | 12.1 s at 100 concurrent, 27.7 s at 400, p95 56 s at 400 | against a 1.6 s warm floor |
+| First model call on the wire, p50 | 26-174 ms | admitted to request sent, same runs |
+| Provider throughput | 593.7 requests/min, 12% of the key's 5,000/min ceiling, 0 retries | 100 runs, 4 model calls and 3 tool calls each |
+| Failover, the replica holding 41 leases force-deleted | 79 completed, 41 `INTERRUPTED`, nothing ran twice | recovery in 20-28 s: 20 s lease TTL plus one 5 s reclaim pass |
+| One box, 20-minute soak | 194 completed, 0 failed, p50 2.8 s, p95 6.5 s, p99 10.4 s | `t3.xlarge`, cap 4, real `gpt-4o-mini` |
+| Tests | 288, four CI jobs | `b0a5f12`, 20 December 2026 |
+
+**What binds at scale is the sandbox, not the model.** The first model call is on the wire in 26-174 ms and
+the provider sat at 12% of its request ceiling, while the cluster took 12 to 28 seconds to have a sandbox pod
+ready for that run's first command. If the question is how many agents at once, the cluster is what has to
+be fixed first: pod scheduling, the image pull on a node that has not run it, and the EFS mount.
 
 ## Quickstart
 
@@ -57,7 +74,7 @@ setting with its default, and [docs/configuration.md](docs/configuration.md) say
 
 - **No framework between the socket and the handler.** Java 21, Netty, Jackson, `java.net.http`; the agent loop runs on virtual threads, so the event loop never blocks on model latency.
 - **Every transition is on disk before the next network call.** Step count, `previous_response_id` and each tool call's status go into `runs/<runId>.json`, and `POST /resume` picks a dead run up from there. A call left `RUNNING` is not re-run silently: `resume` answers `409` until the caller passes `retry_running: true`, because some commands are safe to run twice and some are `rm -rf`. [docs/architecture.md](docs/architecture.md)
-- **The sandbox is a container with limits, and the network is off.** 1 GB, 1 CPU, 256 pids, all capabilities dropped, no-new-privileges, `--network none` by default. Content gets in through host-side `fetch_url` and `git_clone` behind an allowlist, not through the sandbox. [docs/sandbox.md](docs/sandbox.md)
+- **The sandbox is a container with limits, and the network is off.** 1 GB, 1 CPU, 256 pids, all capabilities dropped, no-new-privileges, a read-only root, a pinned seccomp allowlist, `--network none` by default. Content gets in through host-side `fetch_url` and `git_clone` behind an allowlist, not through the sandbox. [docs/sandbox.md](docs/sandbox.md)
 - **A conversation owns the workspace.** One host directory per conversation is bind-mounted at `/workspace` and reused by every turn, so the next turn comes back to the files instead of an empty disk.
 - **Two caps, not one.** `MAX_CONCURRENT_RUNS` protects the box; `MAX_RUNS_PER_USER` stops the first caller from taking every slot. Past either one, `429` with `Retry-After`.
 - **The trace streams while the run is going.** `GET /runs/{id}/events` sends `snapshot`, `update`, `delta` and `done`, so the console shows model output as it arrives.
@@ -124,6 +141,11 @@ Every transition is saved before the next network call: step count, `previous_re
 
 React + Vite in `web/`. It talks to the real API through the dev-server proxy (`/api` to `:8082`, `/auth` to `:8081`), so the runs list, a single run, and its live trace are real data, not fixtures.
 
+![The run list](docs/screenshots/console-run-list.png)
+
+*The run list: runs, clean rate, median run, tokens and steps for the last seven days, and every run's
+status at a glance.*
+
 A tool call that changed files shows the change as a diff: `get_diff`'s own unified diff, and the `edit_file` and `write_file` arguments rebuilt as removed and added lines, per file, with a +/- count. `web/src/lib/diff.ts` reads the diff text and `web/src/lib/diffForEvent.ts` decides which tool calls have one; a call they cannot read keeps the plain key/value detail.
 
 ### The sandbox
@@ -139,6 +161,10 @@ and Node 18. Every run gets the same limits:
 | `--pids-limit` | `256` | Stops a fork bomb from exhausting the host's process table |
 | `--cap-drop ALL` | - | No `NET_RAW`, no `SYS_ADMIN`, no ability to mount or change ownership |
 | `--security-opt no-new-privileges` | - | `setuid` binaries inside the image cannot raise privilege |
+| `--read-only` | on | The image is read-only at run time, so a command cannot leave anything behind outside the workspace. `SANDBOX_READ_ONLY_ROOT=false` turns it off |
+| `--tmpfs` | `/tmp` 256m, `/run` 16m, `/var/tmp` 64m, `/home/agent` 256m | The writable paths a compiler, a package manager or git actually needs under a read-only root. They are memory, not disk, and they are gone with the container |
+| `--security-opt seccomp=` | `sandbox/seccomp.json` | An allowlist pinned in the repo, not the runtime's default: a syscall it does not name fails with `EPERM` |
+| `--security-opt apparmor=` | unset | `SANDBOX_APPARMOR_PROFILE` sets one where the host has a profile loaded; unset keeps `docker-default` |
 | `--init` | - | Child processes get reaped; without it a long run fills the container with zombies |
 | `--network` | `none` | See below |
 
@@ -149,6 +175,11 @@ because `/workspace` is a host directory, and everything outside it dies with th
 adoption by name, and what the sandbox is not.
 
 ## Measured
+
+![Grafana during the 400-run ramp](docs/screenshots/grafana-400-runs.png)
+
+*The cluster under the ramp: 1,760 runs started in the hour, no HTTP 5xx counted, no harness pod restarts,
+run outcomes per minute, and the p95 of run duration, admission wait and sandbox startup side by side.*
 
 ### One box, 16 December 2026
 
@@ -334,9 +365,10 @@ directory.
 - **Not covered by `mvn test`.** It starts no container: the Docker command lines are asserted against a
   fake executor. `DockerSandboxIT` builds the image and runs a command in it, under
   `mvn -Pdocker-it verify`, and CI runs that profile on every push.
-- **The three limits that decide whether you can use it as it stands.** No seccomp or AppArmor profile
-  and no read-only root filesystem; 60 seconds per command; 12 tool steps per run. The other eight are in
-  [docs/known-issues.md](docs/known-issues.md).
+- **The three limits that decide whether you can use it as it stands.** The sandbox is not a security
+  boundary against a kernel bug, though the pinned seccomp allowlist, the read-only root, dropped
+  capabilities and `no-new-privileges` close the obvious paths; 60 seconds per command; 12 tool steps per
+  run. The other eight are in [docs/known-issues.md](docs/known-issues.md).
 - **`tracer/` is a proof of concept.** No Maven profile, no CI job, no tests, and its runner is
   PowerShell, so the Linux CI cannot run it.
 
