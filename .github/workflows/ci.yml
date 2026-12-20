@@ -71,7 +71,8 @@ jobs:
           AWS_REGION: ap-south-1
           AWS_ACCESS_KEY_ID: minioadmin
           AWS_SECRET_ACCESS_KEY: minioadmin
-        run: mvn -B -ntp test -Dtest.postgres=true -Dtest.redis=true -Dtest.s3=true
+        # Central rate-limits under load; a 429 on a plugin download is retried, a failing test is not.
+        run: ./.github/scripts/mvn-with-retry.sh mvn -B -ntp test -Dtest.postgres=true -Dtest.redis=true -Dtest.s3=true
       - name: fail when a live test skipped instead of running
         env:
           DATABASE_URI: postgresql://postgres:postgres@localhost:5432/theharness
@@ -104,7 +105,9 @@ jobs:
           java-version: '21'
           cache: maven
       - run: docker version
-      - run: mvn -B -ntp -Pdocker-it verify
+      # maven-failsafe-plugin is only needed by this profile, so it is not in the Maven cache until a
+      # docker-it run succeeds: the one place a 429 from Central reliably lands. See the script.
+      - run: ./.github/scripts/mvn-with-retry.sh mvn -B -ntp -Pdocker-it verify
 
   web:
     name: console tests (node)
