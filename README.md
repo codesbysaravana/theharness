@@ -173,6 +173,36 @@ The run counts and latencies above are the load generator's own records, not the
 did not export run counters at the time, so the run and load panels in Grafana were showing the load
 generator's numbers.
 
+### EKS, 20 December 2026: three replicas, real model calls, a failover drill
+
+The Kubernetes path was run again at commit `a48528a` with **real gpt-4o-mini calls** instead of the stub,
+three replicas instead of two, and a failover drill. Full numbers, commands and caveats:
+[`docs/eks-distributed-2026-12-20.md`](docs/eks-distributed-2026-12-20.md).
+
+Conditions: EKS `theharness` in `ap-south-1`, 9-10 x `t3.xlarge`, three harness replicas with required pod
+anti-affinity, workspace on EFS `ReadWriteMany`, Postgres 17 on a gp3 volume, Redis 7, sandbox pods at
+150m CPU / 192 MiB, `MAX_CONCURRENT_RUNS=250` and a 400-deep admission queue. Each run is one model call,
+one `run_command` in a sandbox pod and one final model call; the client is a Job in the cluster hitting the
+Service, so all three replicas share the work.
+
+| concurrency | accepted | completed | p50 | p95 | p99 | sandbox ready p50 | first model call p50 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 100 | 100 | 15.4s | 23.4s | 24.4s | 12.1s | 174ms |
+| 200 | 200 | 200 | 23.2s | 34.9s | 38.4s | 19.6s | 26ms |
+| 300 | 300 | 300 | 24.7s | 45.4s | 59.8s | 21.3s | 36ms |
+| 400 | 400 | 374 | 31.3s | 59.2s | 64.5s | 27.7s | 29ms |
+
+300 concurrent held with nothing rejected and nothing failed. At 400 nothing was rejected either, but 26
+of 400 runs had not finished inside a four-minute client window. The cost at every stage is sandbox pod
+startup, not the model: the first model call stays under 200 ms while sandbox readiness climbs from 12 s to
+28 s (p95 56 s), against a 1.6 s warm floor.
+
+**Failover drill.** 120 runs in flight across the three replicas (41/40/39), the replica holding 41 leases
+force-deleted: 79 runs completed, **41 were marked `INTERRUPTED` with `Run interrupted after stale
+heartbeat`** — the lease TTL (20 s) plus one reclaim pass (5 s), so recovery in about 20-28 s. Nothing ran
+twice. A reclaimed run finishes on a surviving replica only through `POST /resume`, and a run interrupted
+mid-tool-call refuses to resume without `retry_running=true` rather than repeating the side effect.
+
 ### EKS, 19-20 December 2026
 
 The Kubernetes path was run on a live EKS cluster in `ap-south-1` on the night of 2026-12-19/20, at commit
@@ -313,7 +343,8 @@ directory.
 ## Docs
 
 - [BENCHMARKS.md](BENCHMARKS.md): the one-box load tests, the cold-start timings and the clone cache.
-- [docs/eks-measured-2026-12-20.md](docs/eks-measured-2026-12-20.md): the EKS run, command by command.
+- [docs/eks-distributed-2026-12-20.md](docs/eks-distributed-2026-12-20.md): three replicas, real model calls, the failover drill, command by command.
+- [docs/eks-measured-2026-12-20.md](docs/eks-measured-2026-12-20.md): the earlier EKS run with the stub provider.
 - [docs/api.md](docs/api.md): every route, its request shape and its status codes.
 - [docs/architecture.md](docs/architecture.md): conversations, streaming, auth and the startup clock.
 - [docs/sandbox.md](docs/sandbox.md): the image, the limits, and every tool that touches the workspace.
@@ -375,7 +406,7 @@ workspaces/conversations/    one workspace directory per conversation (gitignore
 docs/                        api, architecture, sandbox, configuration, operations, testing, known issues, kubernetes, EKS run
 ```
 
-`BENCHMARKS.md` records the one-box load tests and the container cold-start measurements; `docs/eks-measured-2026-12-20.md` records the EKS run.
+`BENCHMARKS.md` records the one-box load tests and the container cold-start measurements; `docs/eks-distributed-2026-12-20.md` records the three-replica EKS run with real model calls and the failover drill, and `docs/eks-measured-2026-12-20.md` the earlier stub-provider run.
 
 ## License
 

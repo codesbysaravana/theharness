@@ -1,0 +1,52 @@
+image:
+  registry: 021461613547.dkr.ecr.ap-south-1.amazonaws.com
+  tag: latest
+  pullPolicy: Always
+
+envSecret: theharness-env
+
+otel:
+  enabled: true
+  agentPath: /otel/aws-opentelemetry-agent.jar
+  endpoint: http://otel-collector.observability.svc.cluster.local:4318
+  environment: eks
+
+sandbox:
+  backend: kubernetes
+  image: ""
+  networkEnabled: false
+  pinToNode: false
+
+console:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 30080
+
+harness:
+  replicas: 3
+  strategy: RollingUpdate
+  spreadAcrossNodes: true
+  storage:
+    size: 20Gi
+    storageClass: efs-rwx
+    accessMode: ReadWriteMany
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 2Gi}
+  env:
+    MAX_SANDBOX_CONTAINERS: "250"
+    SANDBOX_CPUS: "150m"
+    SANDBOX_MEMORY: "192Mi"
+    SANDBOX_POD_READY_SECONDS: "300"
+    SANDBOX_IMAGE_ENSURE: "false"
+
+auth:
+  replicas: 2
+
+serviceMonitor:
+  enabled: true
+  labels:
+    release: kube-prometheus-stack
+dashboard:
+  enabled: true
