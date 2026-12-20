@@ -18,9 +18,9 @@ This README describes what the code does today, including what does not work yet
 
 ## ⚠️ Status (read this first)
 
-- **It has run on a real machine.** Last checked on `main`, 18 December 2026: `mvn clean test` passed on JDK 21 (Temurin 21.0.13.1) with Maven 3.9.9 on a box with no Docker. The suite is 234 tests as of this commit. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
+- **It has run on a real machine.** Last checked on `main` at `b0a5f12`, 20 December 2026: `mvn clean test` from a fresh clone passed on JDK 21 (Temurin 21.0.13.1) with Maven 3.9.9 on a box with no Docker: 288 tests, 0 failures, 8 skipped because the Postgres, Redis and S3 tests skip themselves when those services are absent. CI runs all 288 against live Postgres 16, Redis 7 and an S3 stand-in. The harness, the authentication service and the console have also run together on an Ubuntu 24.04 EC2 box in ap-south-1 (see BENCHMARKS.md).
 - **The sandbox image builds and runs.** `docker build -t theharness-sandbox:latest sandbox/` was run on that box and `run_command` has executed real commands in a real container there. At startup the harness looks for the image once and builds it from `sandbox/` when neither the image nor a saved tarball is on the box.
-- **One box runs the whole thing.** The harness on `8082`, the authentication service on `8081`, and the console served by nginx, which redirects `80` to `443` behind a self-signed certificate until there is a domain pointing at it. `deploy/nginx/` holds that config and `deploy/alert/` the health timer. `deploy/eks/README.md` treats this box as the deployment that keeps serving and the EKS cluster as the same build running beside it. CI runs `mvn test`, the `docker-it` profile and the console's node tests on every push and pull request.
+- **One box runs the whole thing.** The harness on `8082`, the authentication service on `8081`, and the console served by nginx, which redirects `80` to `443` behind a self-signed certificate until there is a domain pointing at it. `deploy/nginx/` holds that config and `deploy/alert/` the health timer. `deploy/eks/README.md` treats this box as the deployment that keeps serving and the EKS cluster as the same build running beside it. CI runs four jobs on every push and pull request: `mvn test` with live Postgres, Redis and S3, the `docker-it` profile, the console's node tests, and the authentication module's gradle tests.
 - **`mvn test` starts no container.** The Docker command lines are asserted against a fake executor there. One test does start a real container, `DockerSandboxIT`, which only runs under the `docker-it` profile (`mvn -Pdocker-it verify`), and CI runs that profile on every push and pull request. See Testing below.
 
 ## ✨ What it does
@@ -267,6 +267,29 @@ place in a queue that only moves when that user's own runs end. The count lives 
 restart starts at zero and a run a dead process left behind holds nothing; the slot goes back when the
 run stops, which is the same moment it gives its global slot back.
 
+### Measured on one EC2 box, 16 December 2026
+
+The one-box path, measured before the Kubernetes work. Conditions: one `t3.xlarge` (4 vCPU / 16 GiB) in
+`ap-south-1` running the harness, the authentication service and nginx; the load generator on a separate
+`t3.medium`; commit `6ea18b3` plus the workspace fix; `MAX_CONCURRENT_RUNS=4`; sandbox 1 GB / 1 CPU; every
+run a one-command prompt (`ls -la /workspace`) against a real `gpt-4o-mini` call.
+
+| what | number | conditions |
+|---|---|---|
+| Concurrency ramp, 3 rounds a stage | POST ~450 ms, run 5.0-5.1 s at 1, 2, 4, 8 and 16 concurrent | cap 4, nothing failed |
+| Requests rejected by the cap | 0 up to 4 concurrent; 12 at 8; 36 at 16 | a rejection costs the same ~450 ms as an accept |
+| p95 of the accepted runs at 16 concurrent | 10.7 s, median flat | cap 4 |
+| 20-minute soak | 194 completed, 0 failed, 212 rejected | cap 4, closed loop |
+| Run latency in the soak | p50 2.8 s, p95 6.5 s, p99 10.4 s | same |
+| Time to the first step | 1.85 s | same |
+| Host CPU / memory in the soak | 10-30% / 1.4 of 15.4 GiB | same |
+| Sandbox container peak | 129 MB of its 1 GB limit | same |
+| JVM in use / max GC pause | ~19 MiB of a 2 GiB heap / 12 ms | after the metrics PR |
+
+The run counts and latencies above are the load generator's own records, not the service's: the harness
+did not export run counters at the time, so the run and load panels in Grafana were showing the load
+generator's numbers.
+
 ## ☸️ Kubernetes
 
 `deploy/` carries a second way to run the same services, on EKS, next to the one-box setup above. `deploy/eks/README.md` is the operator's document for it: the cluster, the box it was built beside, and the day-to-day commands.
@@ -282,25 +305,54 @@ run stops, which is the same moment it gives its global slot back.
 
 ### Measured on EKS
 
-A run of the Kubernetes path on a live EKS cluster in `ap-south-1`, 2026-12-20, is written up in
-[`docs/eks-measured-2026-12-20.md`](docs/eks-measured-2026-12-20.md) with the command and the output
-behind every claim. The conditions travel with the numbers: EKS v1.37.3, two replicas on two nodes
-with required anti-affinity, the workspace on an EFS `ReadWriteMany` claim, sandbox pods with no
-service account token and no capabilities, and the **stub** model provider, so each number measures the
-harness and the cluster rather than a model.
+The Kubernetes path was run on a live EKS cluster in `ap-south-1` on the night of 2026-12-19/20, at commit
+`aebbe7b` for the checks and `2b4f893` for the console check. Every line below is a command that was run and
+what it printed; [`docs/eks-measured-2026-12-20.md`](docs/eks-measured-2026-12-20.md) carries the command and
+the output behind each one.
 
-| what | number | conditions |
+The conditions, once: EKS `theharness`, Kubernetes v1.37.3-eks-609cc31; two `t3.large` nodes (2 vCPU / 8 GiB
+each), one in ap-south-1a and one in ap-south-1b; two harness replicas with required pod anti-affinity, one
+per node; the workspace on an EFS `ReadWriteMany` claim mounted by both replicas and every sandbox pod;
+Postgres 17 for the run store, conversations and leases, Redis 7 for the admission queue and the event
+bridge; sandbox pods at 1 CPU / 1 GiB, with no service account token and all capabilities dropped. The load
+ramp used the **stub** model provider, with no network and no tokens spent and one `run_command` per run, so
+it measures the harness and the cluster rather than a model.
+
+**The nine checks**
+
+| what | result | conditions |
 |---|---|---|
-| Two replicas, one per node, both Ready | 2/2 | 2 x t3.large, ap-south-1a + 1b |
-| Sandbox pod on the other node from the admitting replica | yes | scheduler's choice, no pinning |
-| A file written on one node read on the other | yes | EFS ReadWriteMany |
-| Trace of a run streamed from the replica not running it | 9 events | Redis pub/sub bridge |
-| Admission cap across the cluster | 4 active, 2 queued | `MAX_CONCURRENT_RUNS=4`, two replicas |
-| Run resumed on the other replica after its own was killed | COMPLETED, 62.3s | no repeated side effect (1 line) |
-| Sandbox egress to internet and metadata | closed | VPC CNI policy agent on |
-| Highest concurrency that held | **200 of 200 completed** | 6 x t3.xlarge, stub, one `run_command` per run |
-| p50 / p95 / p99 end to end at 200 | 45.5s / 62.4s / 63.1s | same |
-| What binds at 200 | sandbox pod startup, 61-75s | first tool call at ~600ms |
+| Cluster, both nodes Ready, in different zones | 2 nodes, 1a and 1b | 2 x t3.large |
+| Two harness replicas, one per node | 2/2 Running | required anti-affinity on `kubernetes.io/hostname` |
+| A sandbox pod landing on the other node from the replica that admitted it | yes | scheduler's choice, no nodeSelector, no affinity |
+| A file written by a sandbox on one node read by a sandbox on the other | yes | EFS ReadWriteMany |
+| A run admitted on one replica streaming its trace to a client on the other | 9 events | Redis pub/sub bridge |
+| The admission cap across the cluster, not per replica | 4 active, 2 queued, all 6 completed | `MAX_CONCURRENT_RUNS=4`, two replicas |
+| A run whose replica is killed finishing on the other | COMPLETED, 62.3 s, side effect 1 line | no repeated side effect; a call killed mid-flight ends FAILED instead |
+| The console served in the cluster and driven end to end in a browser | run completed 30.19 s, 6 events, 2,176 tokens, $0.000384 | commit `2b4f893`, `gpt-4o-mini`, the one check on a real model |
+| Sandbox pod egress to the internet and to the metadata endpoint | closed | VPC CNI policy agent enabled |
+
+**The load ramp**
+
+Six `t3.xlarge` load clients (4 vCPU / 16 GiB each), `MAX_CONCURRENT_RUNS=200`, `MAX_SANDBOX_CONTAINERS=200`,
+sandbox memory 256 MiB, stub provider with one `run_command` per run, and a 90 s client timeout so a timeout
+means a run that did not finish rather than a slow one. Each stage fires N concurrent `POST /chat` and waits
+for all of them.
+
+| concurrent | sent | HTTP 200 | rejected | p50 | p95 | p99 | max |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 32 | 32 | 0 | 10.87 s | 16.94 s | 18.06 s | 18.06 s |
+| 64 | 64 | 64 | 0 | 15.78 s | 29.17 s | 30.68 s | 31.78 s |
+| 100 | 100 | 100 | 0 | 23.54 s | 42.05 s | 43.64 s | 43.71 s |
+| 200 | 200 | 200 | 0 | 45.51 s | 62.41 s | 63.14 s | 76.25 s |
+
+**200 of 200 runs completed at the configured cap of 200, with nothing rejected**, because the admission
+queue (400 deep) takes what the cap cannot start at once. Latency grows roughly linearly with concurrency,
+and the run records say where it goes: at 200 concurrent the time from "this run needs a sandbox" to "the
+sandbox pod is ready" (`startup_ms`) is **61-75 s**, against **1.6 s** at low concurrency, where the image is
+already on the node and the pod is warm. Time to the first tool call stays at **~600 ms** throughout. The
+queue is not the model, Postgres or the network: it is starting 200 sandbox pods (scheduling, image pull, the
+EFS mount), and that is what binds on this deployment.
 
 **There is no console in the chart.** The harness image is built from `pom.xml`, `src/` and `sandbox/` only (`.dockerignore` excludes everything else), so `web/` is not in it, and the chart has no nginx and no static files. What the EKS path serves is the API on `8082` and the metrics endpoint on `9091`, both reached with `kubectl port-forward`; nothing in it is exposed to the internet.
 
@@ -452,9 +504,11 @@ Fixed in code today: port `8082`, 64 KB request bodies, 2 minutes to create a co
 
 ## 🧪 Testing
 
-`mvn test`, 234 tests, JUnit 5, no network and no Docker needed. Use `mvn clean test` once a test file has
-changed: Maven recompiles only the sources whose timestamps moved, so an incremental build can pass while a
-test file no longer compiles, and the first clean build is CI's.
+`mvn test`, 288 tests, JUnit 5, no network and no Docker needed. Measured on a fresh clone of `b0a5f12` on
+20 December 2026 with JDK 21 and Maven 3.9.9: 288 run, 0 failed, 8 skipped, the skips being the Postgres,
+Redis and S3 tests, which skip when those services are absent and run in CI where they are up. Use
+`mvn clean test` once a test file has changed: Maven recompiles only the sources whose timestamps moved, so
+an incremental build can pass while a test file no longer compiles, and the first clean build is CI's.
 
 | Suite | What it covers |
 | :--- | :--- |
@@ -491,7 +545,7 @@ The console has its own tests, with no framework and no network: `cd web && npm 
 
 What `mvn test` does not do: start a container. The git tools are the exception to the fakes: they run real `git` in a temp directory, and skip themselves when git is not on the PATH. Every Docker call is asserted against a fake executor, so a broken `sandbox/Dockerfile` or a Docker version that rejects a flag is what `DockerSandboxIT` is there to catch: it builds the image, runs a command in it, and reads the output and exit code back. It is a `*IT` class, so surefire never runs it, and it needs Docker on the machine.
 
-CI runs three jobs on every push and every pull request (`.github/workflows/ci.yml`): `mvn -B -ntp test` on Ubuntu with JDK 21 (Temurin) and the `~/.m2` cache, `mvn -B -ntp -Pdocker-it verify` with Docker available for `DockerSandboxIT`, and `npm ci && npm test` in `web/` on Node 22. The first job needs no services and no Docker.
+CI runs four jobs on every push and every pull request (`.github/workflows/ci.yml`): `mvn -B -ntp test -Dtest.postgres=true -Dtest.redis=true -Dtest.s3=true` on Ubuntu with JDK 21 (Temurin) and the `~/.m2` cache, against throwaway Postgres 16, Redis 7 and an S3 stand-in, with a step that fails the job if a live test skipped instead of running; `mvn -B -ntp -Pdocker-it verify` with Docker available for `DockerSandboxIT`; `npm ci && npm test` in `web/` on Node 22; and `./gradlew test` in `authentication/` on JDK 21. The first job needs the three services and no Docker.
 
 ## ⚠️ Known issues
 
