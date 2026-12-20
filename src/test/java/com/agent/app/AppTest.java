@@ -71,6 +71,52 @@ public class AppTest {
     }
 
     @Test
+    void aRunAnotherInstanceHoldsTheLeaseForKeepsItsSandboxEvenWithAStaleHeartbeat(@TempDir Path runsDir) throws Exception {
+        FileRunStore backing = new FileRunStore(runsDir);
+        long now = 2_000_000L;
+
+        // One long tool call with no checkpoint: the heartbeat is stale, but the run is alive.
+        RunRecord slow = new RunRecord("run-slow", "p1");
+        slow.status = RunStatus.RUNNING;
+        slow.startedAt = now - 600_000L;
+        slow.lastHeartbeatAt = now - 300_000L;
+        backing.save(slow);
+
+        com.agent.app.runs.RunStore leaseHeldElsewhere = new com.agent.app.runs.RunStore() {
+            @Override
+            public void save(RunRecord record) {
+                backing.save(record);
+            }
+
+            @Override
+            public java.util.Optional<RunRecord> load(String runId) {
+                return backing.load(runId);
+            }
+
+            @Override
+            public java.util.List<RunRecord> listAll() {
+                return backing.listAll();
+            }
+
+            @Override
+            public RunLock acquireLock(String runId) {
+                throw new com.agent.app.runs.LeaseConflictException("Run is already locked: " + runId);
+            }
+        };
+
+        AtomicReference<Set<String>> keptLiveIds = new AtomicReference<>();
+        int reaped = App.reapOrphanedSandboxes(leaseHeldElsewhere, now, 60_000L, live -> {
+            keptLiveIds.set(live);
+            return 0;
+        });
+
+        assertEquals(0, reaped);
+        assertEquals(Set.of("run-slow"), keptLiveIds.get(),
+                "another instance holds the lease, so the run is alive there and its sandbox is not a leftover");
+        assertEquals(RunStatus.RUNNING, backing.load("run-slow").orElseThrow().status);
+    }
+
+    @Test
     void prunesExpiredWorkspacesOnItsOwnWhileTheProcessStaysUp() throws Exception {
         AtomicInteger prunes = new AtomicInteger();
         ScheduledExecutorService scheduler = App.scheduleWorkspacePrune(prunes::incrementAndGet, 20L);

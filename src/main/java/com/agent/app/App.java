@@ -379,7 +379,12 @@ public class App {
                             }
                             runStore.save(latest);
                         }
-                    } catch (IllegalStateException ignoredLockedByLiveInstance) {
+                    } catch (IllegalStateException heldByLiveOwner) {
+                        // Another instance holds the lease, so the run is alive there whatever its
+                        // heartbeat says: a single tool call can outlast the timeout, and the record
+                        // only beats when a step writes one. Its sandbox is that instance's, not a
+                        // leftover of this process.
+                        liveRunIds.add(record.runId);
                     }
                 }
             }
