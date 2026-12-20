@@ -47,7 +47,7 @@ Read from the environment first, then from a `.env` at the repo root.
 | `MAX_TOOL_STEPS` | `12` | Tool calls one run may make before it fails |
 | `RUN_WALL_CLOCK_SECONDS` | `300` | Wall-clock limit for one run |
 | `RUN_STALE_TIMEOUT_MS` | `60000` | A run with no heartbeat for this long is marked `INTERRUPTED` at startup |
-| `RUN_RECLAIM_INTERVAL_MS` | `30000` | How often a process that stays up looks for a run whose heartbeat went stale and whose lease it can take, and marks it `INTERRUPTED`. This is what ends a run an instance died holding while the other replicas keep serving. `0` turns it off |
+| `RUN_RECLAIM_INTERVAL_MS` | `30000` | With the Postgres store, how often a process that stays up looks for a run whose heartbeat went stale and whose lease it can take, and marks it `INTERRUPTED`. This is what ends a run an instance died holding while the other replicas keep serving. `0` turns it off |
 | `WORKSPACE_RETENTION_DAYS` | `7` | Conversation workspaces untouched for this long are pruned at startup and then once an hour |
 | `METRICS_PORT` | `9091` | Where `GET /metrics` is served, on `METRICS_BIND` (`127.0.0.1` by default), separate from the API port |
 | `STREAM_MODEL_OUTPUT` | `true` | Whether a model call streams its output while it runs, as `delta` events on the SSE stream. `false` gives one response per call. The stub provider never streams |

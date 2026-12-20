@@ -174,7 +174,10 @@ public class App {
                 WORKSPACE_PRUNE_INTERVAL.toMillis());
         ScheduledExecutorService runReclaimer = null;
         long reclaimIntervalMs = Config.getRunReclaimIntervalMs();
-        if (reclaimIntervalMs > 0L) {
+        // Only the Postgres store has another instance to reclaim from. A file store is one process
+        // on one box: a crash there is a restart, and the startup sweep already handles it, while a
+        // timer would read every run file on disk to learn nothing.
+        if ("postgres".equals(Config.getRunStoreMode()) && reclaimIntervalMs > 0L) {
             runReclaimer = scheduleRunReclaim(
                     () -> {
                         Reclaim reclaim = reapStaleRuns(runStore, System.currentTimeMillis(), Config.getStaleRunTimeoutMs());
