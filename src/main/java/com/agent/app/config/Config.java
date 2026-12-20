@@ -571,6 +571,28 @@ public class Config {
         return parsePositiveLong("RUN_STALE_TIMEOUT_MS", get("RUN_STALE_TIMEOUT_MS"), 60_000L);
     }
 
+    /**
+     * How often a process that stays up looks for runs whose lease expired and marks them
+     * INTERRUPTED. Zero turns the sweep off; a harness with the file store has nothing to reclaim
+     * from another instance, and one process is all there is.
+     */
+    public static long getRunReclaimIntervalMs() {
+        String raw = get("RUN_RECLAIM_INTERVAL_MS");
+        if (raw == null || raw.isBlank()) {
+            return 30_000L;
+        }
+        long parsed;
+        try {
+            parsed = Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("RUN_RECLAIM_INTERVAL_MS must be a whole number, got: " + raw);
+        }
+        if (parsed < 0L) {
+            throw new IllegalStateException("RUN_RECLAIM_INTERVAL_MS must be 0 or more, got: " + parsed);
+        }
+        return parsed;
+    }
+
     static long parsePositiveLong(String key, String value, long fallback) {
         if (value == null || value.isBlank()) {
             return fallback;

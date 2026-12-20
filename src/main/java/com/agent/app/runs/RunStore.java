@@ -94,6 +94,20 @@ public interface RunStore {
     }
 
     /**
+     * The runs that have not finished yet. A reaper, a startup sweep or a prune only ever wants
+     * these, and a store with a table behind it should answer without reading every run ever made.
+     */
+    default List<RunRecord> listActive() {
+        List<RunRecord> active = new ArrayList<>();
+        for (RunRecord record : listAll()) {
+            if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
+                active.add(record);
+            }
+        }
+        return active;
+    }
+
+    /**
      * The newest runs first, the caller's own when {@code userId} is given, and no more than
      * {@code limit} of them (a null limit means all).
      *

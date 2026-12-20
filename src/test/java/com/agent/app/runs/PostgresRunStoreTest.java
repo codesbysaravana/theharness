@@ -48,6 +48,20 @@ class PostgresRunStoreTest {
     }
 
     @Test
+    void listActiveAsksForUnfinishedRunsOnly() {
+        List<String> executedSql = new ArrayList<>();
+        PostgresRunStore store = new PostgresRunStore(
+                stubDataSource(executedSql, true, 1, true), Duration.ofSeconds(30), "inst-1", Clock.systemUTC());
+
+        assertTrue(store.listActive().isEmpty());
+
+        assertEquals(1, executedSql.size());
+        String sql = executedSql.get(0);
+        assertTrue(sql.contains("status IN ('IN_PROGRESS', 'RUNNING')"), sql);
+        assertTrue(sql.startsWith("SELECT"), sql);
+    }
+
+    @Test
     void heartbeatTriggersLeaseLostAndBlocksSubsequentWritesWithFencedRunException() throws Exception {
         List<String> executedSql = new ArrayList<>();
         DataSource ds = stubDataSource(executedSql, true, 1, true);

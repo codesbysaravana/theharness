@@ -172,6 +172,19 @@ public class App {
         ScheduledExecutorService workspacePruner = scheduleWorkspacePrune(
                 () -> pruneExpiredWorkspaces(runStore, workspaces),
                 WORKSPACE_PRUNE_INTERVAL.toMillis());
+        ScheduledExecutorService runReclaimer = null;
+        long reclaimIntervalMs = Config.getRunReclaimIntervalMs();
+        if (reclaimIntervalMs > 0L) {
+            runReclaimer = scheduleRunReclaim(
+                    () -> {
+                        Reclaim reclaim = reapStaleRuns(runStore, System.currentTimeMillis(), Config.getStaleRunTimeoutMs());
+                        if (reclaim.interrupted() > 0) {
+                            System.out.println("Reclaimed " + reclaim.interrupted()
+                                    + " run(s) whose lease had expired");
+                        }
+                    },
+                    reclaimIntervalMs);
+        }
         RunEventBus eventBus = new RunEventBus();
         RedisRunEventBridge redisEventBridge = null;
         if (redisUri != null) {
@@ -269,6 +282,9 @@ public class App {
         } catch (Exception e) {
             System.out.print(e);
         } finally {
+            if (runReclaimer != null) {
+                runReclaimer.shutdownNow();
+            }
             workspacePruner.shutdownNow();
             sandboxExecutor.close();
             if (redisEventBridge != null) {
@@ -356,44 +372,61 @@ public class App {
             long staleTimeoutMs,
             java.util.function.ToIntFunction<Set<String>> orphanSweeper
     ) {
-        java.util.Set<String> liveRunIds = new java.util.HashSet<>();
-        for (RunRecord record : runStore.listAll()) {
-            if (record.status == RunStatus.IN_PROGRESS || record.status == RunStatus.RUNNING) {
-                long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
-                if (nowMillis - heartbeat < staleTimeoutMs) {
-                    // Its heartbeat is fresh, so it may be running right now in another replica. The
-                    // sandbox for it belongs to that replica, not to this process's leftovers.
-                    liveRunIds.add(record.runId);
-                } else {
-                    try (RunStore.RunLock ignored = runStore.acquireLock(record.runId)) {
-                        RunRecord latest = runStore.load(record.runId).orElse(record);
-                        long latestHeartbeat = latest.lastHeartbeatAt > 0L ? latest.lastHeartbeatAt : latest.startedAt;
-                        if ((latest.status == RunStatus.IN_PROGRESS || latest.status == RunStatus.RUNNING)
-                                && nowMillis - latestHeartbeat >= staleTimeoutMs) {
-                            HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_INTERRUPTED,
-                                    java.time.Duration.ofMillis(Math.max(0L, nowMillis - latest.startedAt)));
-                            latest.status = RunStatus.INTERRUPTED;
-                            latest.endedAt = nowMillis;
-                            if (latest.error == null || latest.error.isBlank()) {
-                                latest.error = "Run interrupted after stale heartbeat";
-                            }
-                            runStore.save(latest);
-                        }
-                    } catch (IllegalStateException heldByLiveOwner) {
-                        // Another instance holds the lease, so the run is alive there whatever its
-                        // heartbeat says: a single tool call can outlast the timeout, and the record
-                        // only beats when a step writes one. Its sandbox is that instance's, not a
-                        // leftover of this process.
-                        liveRunIds.add(record.runId);
-                    }
-                }
-            }
-        }
-        int reaped = orphanSweeper.applyAsInt(java.util.Set.copyOf(liveRunIds));
+        Reclaim reclaim = reapStaleRuns(runStore, nowMillis, staleTimeoutMs);
+        int reaped = orphanSweeper.applyAsInt(java.util.Set.copyOf(reclaim.liveRunIds()));
         if (reaped > 0) {
             System.out.println("Reaped " + reaped + " sandbox container(s) left behind by an earlier harness process");
         }
         return reaped;
+    }
+
+    /** What one reclaim pass found: the runs that are still somebody's, and the ones it interrupted. */
+    record Reclaim(Set<String> liveRunIds, int interrupted) {}
+
+    /**
+     * Marks every unfinished run whose heartbeat has gone stale as INTERRUPTED, and returns the ids of
+     * the runs that are still somebody's: those with a fresh heartbeat, plus the ones this process
+     * cannot take the lease for because another instance is holding it.
+     *
+     * <p>Taking the lease is what makes a reclaim safe. A stale heartbeat alone does not prove the
+     * owner is gone: the record only beats when a step writes one, so one long tool call can outlast
+     * the timeout. The lease is renewed on its own timer, so a run whose lease this process can take
+     * has no live worker behind it, and the epoch bump that comes with taking it fences the old worker
+     * out if it ever wakes up.
+     */
+    static Reclaim reapStaleRuns(RunStore runStore, long nowMillis, long staleTimeoutMs) {
+        Set<String> liveRunIds = new HashSet<>();
+        int interrupted = 0;
+        for (RunRecord record : runStore.listActive()) {
+            long heartbeat = record.lastHeartbeatAt > 0L ? record.lastHeartbeatAt : record.startedAt;
+            if (nowMillis - heartbeat < staleTimeoutMs) {
+                // Its heartbeat is fresh, so it may be running right now in another replica. The
+                // sandbox for it belongs to that replica, not to this process's leftovers.
+                liveRunIds.add(record.runId);
+                continue;
+            }
+            try (RunStore.RunLock ignored = runStore.acquireLock(record.runId)) {
+                RunRecord latest = runStore.load(record.runId).orElse(record);
+                long latestHeartbeat = latest.lastHeartbeatAt > 0L ? latest.lastHeartbeatAt : latest.startedAt;
+                if ((latest.status == RunStatus.IN_PROGRESS || latest.status == RunStatus.RUNNING)
+                        && nowMillis - latestHeartbeat >= staleTimeoutMs) {
+                    HarnessMetrics.runFinished(HarnessMetrics.OUTCOME_INTERRUPTED,
+                            java.time.Duration.ofMillis(Math.max(0L, nowMillis - latest.startedAt)));
+                    latest.status = RunStatus.INTERRUPTED;
+                    latest.endedAt = nowMillis;
+                    if (latest.error == null || latest.error.isBlank()) {
+                        latest.error = "Run interrupted after stale heartbeat";
+                    }
+                    runStore.save(latest);
+                    interrupted++;
+                }
+            } catch (IllegalStateException heldByLiveOwner) {
+                // Another instance holds the lease, so the run is alive there whatever its heartbeat
+                // says. Its sandbox is that instance's, not a leftover.
+                liveRunIds.add(record.runId);
+            }
+        }
+        return new Reclaim(liveRunIds, interrupted);
     }
 
     /**
@@ -419,6 +452,30 @@ public class App {
      * reaper, a daemon thread on a fixed period, so a failure is logged and the next hour tries again
      * rather than taking the harness down.
      */
+    /**
+     * A process that stays up has to reclaim too. When an instance dies while another keeps serving,
+     * its runs stay RUNNING with a lease that has expired, and without this nothing notices until some
+     * instance restarts: the client's stream is gone with the dead process and its run never ends.
+     */
+    static ScheduledExecutorService scheduleRunReclaim(Runnable reclaim, long intervalMillis) {
+        if (intervalMillis < 1L) {
+            throw new IllegalArgumentException("reclaim interval must be positive");
+        }
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "run-reclaimer");
+            t.setDaemon(true);
+            return t;
+        });
+        scheduler.scheduleAtFixedRate(() -> {
+            try {
+                reclaim.run();
+            } catch (RuntimeException e) {
+                System.err.println("Run reclaim failed: " + e.getMessage());
+            }
+        }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        return scheduler;
+    }
+
     static ScheduledExecutorService scheduleWorkspacePrune(Runnable prune, long intervalMillis) {
         if (intervalMillis < 1L) {
             throw new IllegalArgumentException("prune interval must be positive");

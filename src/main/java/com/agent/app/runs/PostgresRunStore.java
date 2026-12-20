@@ -185,6 +185,10 @@ public class PostgresRunStore implements RunStore {
     private static final String LIST_ALL_RUNS_SQL =
             "SELECT " + RUN_COLUMNS + " FROM runs ORDER BY last_heartbeat_at DESC, started_at DESC, run_id ASC";
 
+    private static final String LIST_ACTIVE_RUNS_SQL =
+            "SELECT " + RUN_COLUMNS + " FROM runs WHERE status IN ('IN_PROGRESS', 'RUNNING')"
+                    + " ORDER BY last_heartbeat_at ASC";
+
     private static final String LIST_ALL_RUNS_LIMIT_SQL =
             LIST_ALL_RUNS_SQL + " LIMIT ?";
 
@@ -605,6 +609,21 @@ public class PostgresRunStore implements RunStore {
     @Override
     public List<RunRecord> listAll() {
         return listRecent(null, null);
+    }
+
+    @Override
+    public List<RunRecord> listActive() {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(LIST_ACTIVE_RUNS_SQL);
+             ResultSet rs = ps.executeQuery()) {
+            List<RunRecord> rows = new ArrayList<>();
+            while (rs.next()) {
+                rows.add(mapRunRow(rs));
+            }
+            return rows;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to list active run records", e);
+        }
     }
 
     @Override
