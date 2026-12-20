@@ -1,0 +1,60 @@
+# The shape a 100-concurrent-run measurement runs on: eight t3.xlarge nodes, two harness replicas, one
+# per node, a ReadWriteMany claim on EFS, and one sandbox pod per run at a quarter of a core so a
+# hundred of them fit on the cluster with room to spare.
+#
+#   deploy/eks/up.sh cluster && deploy/eks/up.sh nodes && deploy/eks/up.sh addons
+#   deploy/eks/up.sh kubeconfig && deploy/eks/up.sh efs
+#   helm upgrade --install theharness deploy/helm/theharness -n theharness \
+#     -f deploy/eks/values-burst.yaml --set image.tag=<sha>
+#
+# NODE_COUNT=8 NODE_TYPE=t3.xlarge deploy/eks/up.sh nodes, and the secret carries MAX_CONCURRENT_RUNS
+# and the rest of the admission settings; see deploy/eks/README.md.
+image:
+  registry: 021461613547.dkr.ecr.ap-south-1.amazonaws.com
+  tag: latest
+  pullPolicy: Always
+
+envSecret: theharness-env
+
+otel:
+  enabled: false
+
+sandbox:
+  backend: kubernetes
+  image: ""
+  networkEnabled: false
+  pinToNode: false
+
+console:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 30080
+
+harness:
+  replicas: 2
+  strategy: RollingUpdate
+  spreadAcrossNodes: true
+  storage:
+    size: 20Gi
+    storageClass: efs-rwx
+    accessMode: ReadWriteMany
+  # Fifty concurrent runs per replica, each holding a virtual thread, a streaming response and a
+  # workspace. 2 GiB of heap leaves room for the trace buffers the deltas go through.
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 2Gi}
+  env:
+    MAX_SANDBOX_CONTAINERS: "100"
+    # A quarter of a core and 256 MiB per sandbox: an agent waiting on a model needs almost no CPU,
+    # and at this size a hundred sandbox pods fit on eight 4-vCPU nodes.
+    SANDBOX_CPUS: "250m"
+    SANDBOX_MEMORY: "256Mi"
+
+auth:
+  replicas: 1
+
+serviceMonitor:
+  enabled: false
+dashboard:
+  enabled: false

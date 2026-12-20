@@ -18,6 +18,14 @@ if [ -n "$IN" ]; then
   cp "$IN/Dockerfile" "$IN/.dockerignore" "$SRC/"
 fi
 
+# A repository that has never been created is the one failure this script cannot retry its way out of:
+# the image builds, then the push is refused. Create it on first use.
+for svc in app auth sandbox; do
+  aws ecr describe-repositories --region ap-south-1 --repository-names "theharness/$svc" >/dev/null 2>&1 \
+    || aws ecr create-repository --region ap-south-1 --repository-name "theharness/$svc" \
+         --image-scanning-configuration scanOnPush=false >/dev/null
+done
+
 aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "$REG"
 
 # app and auth are the services; sandbox is the image every sandbox pod runs, and with the

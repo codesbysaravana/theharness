@@ -27,3 +27,16 @@ it in a browser: that is check 8 in [eks-measured-2026-12-20.md](eks-measured-20
 The images come from `deploy/eks/box-build.sh`, which exports the committed tree with `git archive` so no `.env` or untracked file reaches the image, and pushes `theharness/app` and `theharness/auth` to ECR tagged with the short commit. Both Dockerfiles are in that tree at the paths they build from (`Dockerfile`, `authentication/Dockerfile`), so nothing has to be renamed first; a directory given as its argument replaces the two root files. `deploy/eks/box-secret.sh` copies the box's `/srv/theharness/.env` into the `theharness-env` secret the chart reads.
 
 The observability release reads an existing `grafana-admin` secret and never creates one, so Grafana will not start without it: `deploy/eks/grafana-secret.sh` makes that secret, with a random password, and the `observability` namespace it lives in. `deploy/eks/box-secret.sh` makes the `theharness` namespace the same way.
+
+## An in-cluster Postgres needs `?sslmode=disable`
+
+`DATABASE_URI` is read as a `postgres://` URL, and for any host that is not `localhost` or `127.0.0.1`
+the harness asks the driver for TLS (`sslmode=require`), because that is what a managed database wants.
+The test fixture in `deploy/eks/stack.yaml` is a plain `postgres:17-alpine` pod with no TLS, so a URL
+pointed at it fails at startup with `The server does not support SSL`. Append `?sslmode=disable`:
+
+```
+DATABASE_URI=postgres://theharness:theharness@postgres.theharness.svc.cluster.local:5432/theharness?sslmode=disable
+```
+
+A managed Postgres (RDS, Supabase) keeps TLS and needs no change.
