@@ -1,10 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import Noise from '../components/reactbits/Noise';
 import SplitWords from '../components/SplitWords';
 import { restoreSession, signIn, signUp, useAuth } from '../lib/auth';
 import { useSpringPointer } from '../lib/motion';
 import { useDocumentTitle } from '../lib/hooks';
+import { afterSignIn } from '../lib/returnTo';
 
 export default function SignInPage() {
   const auth = useAuth();
@@ -13,6 +14,8 @@ export default function SignInPage() {
   useDocumentTitle(isSignUp ? 'Create account' : 'Sign in');
 
   const navigate = useNavigate();
+  const location = useLocation();
+  const returnTo = afterSignIn(location.state);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [reveal, setReveal] = useState(false);
@@ -27,7 +30,7 @@ export default function SignInPage() {
   }, [auth.status]);
 
   if (auth.authenticated) {
-    return <Navigate to="/runs" replace />;
+    return <Navigate to={returnTo} replace />;
   }
 
   const submit = async (event: FormEvent) => {
@@ -37,7 +40,7 @@ export default function SignInPage() {
     try {
       const action = isSignUp ? signUp : signIn;
       await action(email.trim(), password);
-      navigate('/runs');
+      navigate(returnTo, { replace: true });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : isSignUp ? 'Sign-up failed.' : 'Sign-in failed.');
       setBusy(false);

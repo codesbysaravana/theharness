@@ -19,6 +19,7 @@ function ScrollReset() {
 export default function Shell() {
   const auth = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const { progress, scrolled } = usePageScroll();
 
@@ -60,7 +61,9 @@ export default function Shell() {
   }
 
   if (!auth.authenticated) {
-    return <Navigate to="/signin" replace />;
+    // Carry the page that was asked for through sign-in, so a deep link opens where it points
+    // instead of dumping everyone on the runs list.
+    return <Navigate to="/signin" replace state={{ from: location }} />;
   }
 
   const handleSignOut = async () => {
