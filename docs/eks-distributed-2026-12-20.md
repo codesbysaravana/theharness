@@ -157,6 +157,7 @@ kubectl -n theharness exec -i deploy/postgres -- psql -U theharness -d theharnes
 helm upgrade --install theharness deploy/helm/theharness -n theharness -f deploy/eks/values-distributed.yaml
 ```
 
-The load generator and the drill live beside this doc in the run's scratch space, not in the repo:
-`loadgen.py` (N concurrent runs, one JSON per run) and `stats.py` (percentiles). `deploy/eks/down.sh`
-removes everything.
+The load generator and the drill are in `deploy/eks/`: `loadgen.py` (N concurrent runs, one JSON per
+run, `--base` takes a comma-separated list so the load can be spread across replicas), `stats.py`
+(percentiles from those JSON lines) and `drill.sh` (kill the replica holding the most leases and show
+what the others do). `deploy/eks/down.sh` removes everything.
