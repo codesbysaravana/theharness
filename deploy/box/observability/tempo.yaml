@@ -1,0 +1,56 @@
+# Tempo on the harness box: it receives OTLP from the collector on localhost only, keeps 72 hours
+# of traces on local disk, and turns every span into the span-metrics series the dashboard's
+# aggregate panels read (traces_spanmetrics_*), written into Prometheus on the same box.
+server:
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3200
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: 9095
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 127.0.0.1:14317
+        http:
+          endpoint: 127.0.0.1:14318
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/lib/tempo/blocks
+    wal:
+      path: /var/lib/tempo/wal
+
+compactor:
+  compaction:
+    # Three days is enough to answer "where did that run go" without filling the box's disk.
+    block_retention: 72h
+
+# One span in, one row of span metrics out. The dashboard's "where a run spends its time" panels
+# are these series, not a guess computed in the browser.
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+  storage:
+    path: /var/lib/tempo/generator/wal
+    remote_write:
+      - url: http://127.0.0.1:9090/api/v1/write
+        send_exemplars: true
+  traces_storage:
+    path: /var/lib/tempo/generator/traces
+  processor:
+    span-metrics:
+      enable_target_info: false
+      # Buckets wide enough to tell 1.6 s warm startup from the tens of seconds a cold, contended
+      # box takes, which is the number the dashboard exists to show.
+      histogram_buckets: [0.05, 0.1, 0.25, 0.5, 1, 1.6, 2.5, 5, 10, 15, 20, 30, 45, 60, 90, 120, 300]
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [span-metrics]

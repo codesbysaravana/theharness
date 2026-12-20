@@ -1,0 +1,27 @@
+# The collector the harness box runs (container theharness-otel, config bind-mounted from here).
+# It is the one place the app points at: the OpenTelemetry java agent in the harness sends OTLP to
+# 127.0.0.1:4318 and knows nothing about where the traces end up.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+      grpc:
+        endpoint: 127.0.0.1:4317
+processors:
+  batch: {}
+exporters:
+  # Tempo on the same box, localhost only, which is what the dashboard reads.
+  otlp/tempo:
+    endpoint: 127.0.0.1:14317
+    tls:
+      insecure: true
+  # Kept from the original box setup: the same spans also go to AWS X-Ray through the instance role.
+  awsxray:
+    region: ap-south-1
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/tempo, awsxray]
