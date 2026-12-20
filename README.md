@@ -334,9 +334,10 @@ it measures the harness and the cluster rather than a model.
 
 **The load ramp**
 
-Six `t3.xlarge` load clients (4 vCPU / 16 GiB each), `MAX_CONCURRENT_RUNS=200`, `MAX_SANDBOX_CONTAINERS=200`,
-sandbox memory 256 MiB, stub provider with one `run_command` per run, and a 90 s client timeout so a timeout
-means a run that did not finish rather than a slow one. Each stage fires N concurrent `POST /chat` and waits
+The load client was the build box, 6 x `t3.xlarge` nodes (4 vCPU / 16 GiB each), with
+`MAX_CONCURRENT_RUNS=200`, `MAX_SANDBOX_CONTAINERS=200`, sandbox memory 256 MiB, the stub provider with one
+`run_command` per run, and a 90 s client timeout so a timeout means a run that did not finish rather than a
+slow one. Each stage fires N concurrent `POST /chat` and waits
 for all of them.
 
 | concurrent | sent | HTTP 200 | rejected | p50 | p95 | p99 | max |
@@ -350,7 +351,7 @@ for all of them.
 queue (400 deep) takes what the cap cannot start at once. Latency grows roughly linearly with concurrency,
 and the run records say where it goes: at 200 concurrent the time from "this run needs a sandbox" to "the
 sandbox pod is ready" (`startup_ms`) is **61-75 s**, against **1.6 s** at low concurrency, where the image is
-already on the node and the pod is warm. Time to the first tool call stays at **~600 ms** throughout. The
+already on the node and the pod is warm. At 200 concurrent the time to the first tool call is still **~600 ms**. The
 queue is not the model, Postgres or the network: it is starting 200 sandbox pods (scheduling, image pull, the
 EFS mount), and that is what binds on this deployment.
 
