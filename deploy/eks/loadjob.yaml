@@ -1,0 +1,27 @@
+# The load generator as a Job in the cluster, so the traffic goes through the Service and is balanced
+# across replicas instead of pinning one through a port-forward. Create the configmap first:
+#   kubectl -n theharness create configmap loadgen --from-file=loadgen.py=deploy/eks/loadgen.py
+# Then set --n and apply. The results are printed after the ===JSONL=== marker in the Job's logs,
+# one JSON object per run, which is what stats.py and phases.py read.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: loadgen
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: loadgen
+          image: python:3.12-slim
+          command: ["sh", "-c"]
+          args:
+            - >-
+              python3 /scripts/loadgen.py --base http://harness:8082 --auth http://auth:8081
+              --n 100 --timeout 240 --out /tmp/load.jsonl && echo ===JSONL=== && cat /tmp/load.jsonl
+          volumeMounts:
+            - {name: scripts, mountPath: /scripts}
+      volumes:
+        - name: scripts
+          configMap: {name: loadgen}
