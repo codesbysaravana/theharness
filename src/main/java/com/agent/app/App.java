@@ -24,6 +24,7 @@ import com.agent.app.handlers.OpenaiHandler;
 
 import com.agent.app.router.DispatcherHandler;
 import com.agent.app.router.Router;
+import com.agent.app.router.SecurityHeadersHandler;
 import com.agent.app.runs.FileRunStore;
 import com.agent.app.runs.PostgresDataSource;
 import com.agent.app.runs.PostgresRunLeaseStore;
@@ -260,6 +261,9 @@ public class App {
         EventLoopGroup bossGroup = new NioEventLoopGroup(1); //for now 1thread acccepts
         EventLoopGroup workerGroup = new NioEventLoopGroup(); //2xCpu cores default
 
+        Runtime.getRuntime().addShutdownHook(
+                shutdownHook(llmService, sandboxExecutor, Duration.ofSeconds(10)));
+
         try {
             ServerBootstrap b = new ServerBootstrap()
                     .group(bossGroup, workerGroup)
@@ -270,7 +274,13 @@ public class App {
                             ChannelPipeline p = ch.pipeline();
                             p.addLast(new HttpServerCodec()); // bytes -> httpRequest
                             p.addLast(new HttpObjectAggregator(65536)); // chunks httpRequest to FullHttpRequest
-                            p.addLast(createCorsHandler());
+                            // Before the dispatcher, so every answer written from a handler passes
+                            // through it, including the 401s and 404s that never reach a handler.
+                            p.addLast(new SecurityHeadersHandler());
+                            CorsHandler cors = createCorsHandler();
+                            if (cors != null) {
+                                p.addLast(cors);
+                            }
                             // After the aggregator so it sees one full request, before the dispatcher so
                             // it is in the pipeline for every answer, including the 404s.
                             p.addLast(new HttpMetricsHandler(router));
@@ -515,7 +525,22 @@ public class App {
     }
 
     public static CorsHandler createCorsHandler() {
-        CorsConfig corsConfig = CorsConfigBuilder.forAnyOrigin()
+        return createCorsHandler(Config.getCorsAllowedOrigins());
+    }
+
+    /**
+     * CORS for the origins the operator named, and nothing at all when they named none. The console
+     * is served from the same origin as the API (nginx proxies both), so the default deployment needs
+     * no CORS: a wildcard would only let some other page a signed-in user visits read this API.
+     */
+    public static CorsHandler createCorsHandler(java.util.List<String> allowedOrigins) {
+        if (allowedOrigins == null || allowedOrigins.isEmpty()) {
+            return null;
+        }
+        CorsConfigBuilder builder = allowedOrigins.contains("*")
+                ? CorsConfigBuilder.forAnyOrigin()
+                : CorsConfigBuilder.forOrigins(allowedOrigins.toArray(String[]::new));
+        CorsConfig corsConfig = builder
                 .allowedRequestMethods(HttpMethod.GET, HttpMethod.POST, HttpMethod.OPTIONS)
                 .allowedRequestHeaders(
                         HttpHeaderNames.CONTENT_TYPE.toString(),
@@ -524,5 +549,43 @@ public class App {
                 )
                 .build();
         return new CorsHandler(corsConfig);
+    }
+
+    /**
+     * What a process that is going away tells the runs it was working on.
+     *
+     * <p>Without this, a deploy or a node drain kills the JVM with runs still RUNNING: their records
+     * say RUNNING until the next process sweeps them, their sandboxes outlive the run, and whoever was
+     * watching sees a stream that just stops. The runs are marked INTERRUPTED, which is the state that
+     * says "this was not the run's fault and it can be resumed", and the hook waits a bounded time for
+     * the records to be written before letting the JVM go.
+     */
+    static Thread shutdownHook(LLMService llmService, SandboxExecutor sandboxExecutor, Duration grace) {
+        return new Thread(() -> {
+            try {
+                int active = llmService.interruptActiveRuns("the harness is shutting down");
+                if (active > 0) {
+                    System.out.println("Shutdown: marking " + active
+                            + " in-flight run(s) INTERRUPTED so they can be resumed");
+                    long deadline = System.currentTimeMillis() + grace.toMillis();
+                    while (llmService.activeRuns() > 0 && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(50L);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            } catch (RuntimeException e) {
+                System.err.println("Shutdown: could not interrupt in-flight runs: " + e.getMessage());
+            } finally {
+                try {
+                    sandboxExecutor.close();
+                } catch (RuntimeException e) {
+                    System.err.println("Shutdown: could not close the sandbox executor: " + e.getMessage());
+                }
+            }
+        }, "harness-shutdown");
     }
 }
