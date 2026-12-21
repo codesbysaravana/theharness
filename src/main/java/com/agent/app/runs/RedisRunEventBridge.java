@@ -2,6 +2,7 @@ package com.agent.app.runs;
 
 import com.agent.app.runs.RunRecord.TraceEvent;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.agent.app.metrics.HarnessMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.lettuce.core.RedisClient;
@@ -252,7 +253,14 @@ public final class RedisRunEventBridge implements RunEventBus.Bridge {
 
         @Override
         public void publish(String channel, String payload) {
-            pubConn.async().publish(channel, payload);
+            // The future is the only place a publish failure shows up: without this, a replica that
+            // lost Redis keeps answering locally while every other replica's watchers see nothing.
+            pubConn.async().publish(channel, payload).whenComplete((received, failure) -> {
+                if (failure != null) {
+                    HarnessMetrics.redisPublishFailed();
+                    System.err.println("Redis publish failed on " + channel + ": " + failure.getMessage());
+                }
+            });
         }
 
         @Override

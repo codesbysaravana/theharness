@@ -510,7 +510,7 @@ public class OpenaiHandler implements RouteHandler {
                         HttpResponseStatus status = mapErrorStatus(cause);
                         Integer retryAfter = cause instanceof CapacityException capacityEx
                                 ? capacityEx.retryAfterSeconds()
-                                : null;
+                                : (status == HttpResponseStatus.SERVICE_UNAVAILABLE ? 5 : null);
                         responses.sendBody(ctx, status, RunView.error(runId, clientMessage(cause)), keepAlive, retryAfter);
                         return;
                     }
@@ -539,6 +539,19 @@ public class OpenaiHandler implements RouteHandler {
         return message == null || message.isBlank() ? status.reasonPhrase() : message;
     }
 
+    /** Whether this failure, or anything it wraps, is an instance of {@code type}. */
+    private static boolean hasCause(Throwable cause, Class<? extends Throwable> type) {
+        for (Throwable current = cause; current != null; current = current.getCause()) {
+            if (type.isInstance(current)) {
+                return true;
+            }
+            if (current.getCause() == current) {
+                break;
+            }
+        }
+        return false;
+    }
+
     private HttpResponseStatus mapErrorStatus(Throwable cause) {
         if (cause instanceof CapacityException) {
             return HttpResponseStatus.TOO_MANY_REQUESTS;
@@ -555,6 +568,12 @@ public class OpenaiHandler implements RouteHandler {
         }
         if (cause instanceof NoSuchElementException) {
             return HttpResponseStatus.NOT_FOUND;
+        }
+        if (hasCause(cause, java.sql.SQLTransientException.class)) {
+            // The database was momentarily unavailable: the pool was empty, the connection dropped,
+            // or a transaction lost a deadlock. Nothing is wrong with the request, and asking again in
+            // a few seconds is the right answer, not a 500 that blames the harness.
+            return HttpResponseStatus.SERVICE_UNAVAILABLE;
         }
         if (cause instanceof IllegalStateException || cause instanceof CancellationException) {
             return HttpResponseStatus.CONFLICT;

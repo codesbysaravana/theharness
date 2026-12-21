@@ -43,6 +43,8 @@ public final class HarnessMetrics {
     public static final String RUN_REJECTED = "harness.runs.rejected";
     /** Model API responses the provider asked us to retry (429, 500, 502, 503), tagged by status. */
     public static final String MODEL_RETRIES = "harness.model.retries";
+    /** Redis pub/sub publishes that failed, so cross-instance streaming went quiet. */
+    public static final String REDIS_PUBLISH_FAILURES = "harness.redis.publish.failures";
     /** Every HTTP request, tagged by method, route template and status. */
     public static final String HTTP_REQUESTS = "http.server.requests";
 
@@ -53,6 +55,17 @@ public final class HarnessMetrics {
     public static final String OUTCOME_INTERRUPTED = "interrupted";
 
     private HarnessMetrics() {}
+
+    /**
+     * A publish to the Redis bridge failed. It is counted because nothing else shows it: the local
+     * watchers still get their updates, so the only symptom is another instance's stream going quiet.
+     */
+    public static void redisPublishFailed() {
+        Counter.builder(REDIS_PUBLISH_FAILURES)
+                .description("Redis pub/sub publishes that failed")
+                .register(Metrics.globalRegistry)
+                .increment();
+    }
 
     public static void runStarted() {
         Counter.builder(RUNS_STARTED)

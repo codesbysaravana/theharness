@@ -91,6 +91,25 @@ class OpenaiHandlerErrorLeakTest {
         channel.finish();
     }
 
+    @Test
+    void aDatabaseOutageIsAnsweredWithATryAgainRatherThanA500() {
+        java.sql.SQLTransientConnectionException poolEmpty =
+                new java.sql.SQLTransientConnectionException("HikariPool-1 - Connection is not available, request timed out");
+        OpenaiHandler handler = new OpenaiHandler(serviceReturning(CompletableFuture.failedFuture(
+                new IllegalStateException("Failed to record fencing epoch in Postgres for run: r1", poolEmpty))));
+        Router router = new Router();
+        router.addRoute(HttpMethod.GET, "/runs", handler::listRuns);
+        EmbeddedChannel channel = new EmbeddedChannel(new DispatcherHandler(router));
+
+        channel.writeInbound(new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/runs"));
+        channel.runPendingTasks();
+        FullHttpResponse response = channel.readOutbound();
+
+        assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE, response.status());
+        response.release();
+        channel.finish();
+    }
+
     private LLMService serviceReturning(CompletableFuture<List<RunRecord>> answer) {
         return new LLMService(new ToolRegistry(), new com.agent.app.runs.InMemoryRunStore(),
                 new CannedModelProvider(body -> {
