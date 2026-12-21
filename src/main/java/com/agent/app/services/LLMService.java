@@ -93,6 +93,12 @@ public class LLMService {
         final long fencingToken;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         final AtomicBoolean fenced = new AtomicBoolean(false);
+        /**
+         * Set when the process itself is going away rather than the user asking for the run to stop.
+         * Both end the work the same way; only the record differs, because one can be resumed and the
+         * other was the caller's own decision.
+         */
+        final AtomicBoolean interrupted = new AtomicBoolean(false);
         final AtomicReference<Runnable> cancelHook = new AtomicReference<>();
 
         ActiveRun(long fencingToken) {
@@ -846,7 +852,7 @@ public class LLMService {
                     throw new FencedRunException("Run lease lost before step: " + record.runId);
                 }
                 if (active.cancelled.get() || runStore.isCancelRequested(record.runId)) {
-                    return failCancelled(record, fencingToken);
+                    return failCancelled(record, fencingToken, active);
                 }
                 checkWallClock(deadlineMs);
 
@@ -859,7 +865,7 @@ public class LLMService {
                     throw new FencedRunException("Run lease lost during tools: " + record.runId);
                 }
                 if (active.cancelled.get() || runStore.isCancelRequested(record.runId)) {
-                    return failCancelled(record, fencingToken);
+                    return failCancelled(record, fencingToken, active);
                 }
                 checkWallClock(deadlineMs);
 
@@ -897,7 +903,7 @@ public class LLMService {
                     throw new FencedRunException("Run lease lost during model call: " + record.runId);
                 }
                 if (active.cancelled.get() || runStore.isCancelRequested(record.runId)) {
-                    return failCancelled(record, fencingToken);
+                    return failCancelled(record, fencingToken, active);
                 }
 
                 Integer tokensIn = reply.inputTokens();
@@ -948,7 +954,7 @@ public class LLMService {
                 throw new FencedRunException("Run lease lost (fenced) for run: " + record.runId);
             }
             if (active.cancelled.get()) {
-                return failCancelled(record, fencingToken);
+                return failCancelled(record, fencingToken, active);
             }
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
@@ -1002,16 +1008,51 @@ public class LLMService {
     }
 
     private RunResult failCancelled(RunRecord record, long fencingToken) {
+        return failCancelled(record, fencingToken, null);
+    }
+
+    /**
+     * Ends a run that was stopped from outside the loop. A run the user cancelled says so; a run this
+     * process stopped because it is shutting down says INTERRUPTED instead, which is what tells a
+     * reader the work can be resumed rather than that someone changed their mind.
+     */
+    private RunResult failCancelled(RunRecord record, long fencingToken, ActiveRun active) {
+        boolean interrupted = active != null && active.interrupted.get();
+        String reason = interrupted
+                ? "The harness stopped while this run was in progress; resume with retry_running=true to continue it"
+                : "Run cancelled by user";
         releaseSandbox(record);
         checkpointWorkspaceQuietly(record, fencingToken);
-        trace.emit(record, trace.error(record.step + 1, "run cancelled", "Run cancelled by user"), fencingToken);
-        record.status = RunStatus.CANCELLED;
-        record.error = "Run cancelled by user";
+        trace.emit(record, trace.error(record.step + 1, interrupted ? "run interrupted" : "run cancelled", reason),
+                fencingToken);
+        record.status = interrupted ? RunStatus.INTERRUPTED : RunStatus.CANCELLED;
+        record.error = reason;
         record.endedAt = clock.millis();
-        recordFinish(HarnessMetrics.OUTCOME_CANCELLED, record);
+        recordFinish(interrupted ? HarnessMetrics.OUTCOME_INTERRUPTED : HarnessMetrics.OUTCOME_CANCELLED, record);
         trace.save(record, fencingToken);
         recordTurnOutcome(record);
-        throw new CancellationException("Run cancelled by user");
+        throw new CancellationException(reason);
+    }
+
+    /**
+     * Stops every run this process is working on, because the process is going away.
+     *
+     * <p>The work stops the way a cancel stops it, but each record is written INTERRUPTED and keeps
+     * its tool-call state, so the run can be resumed on another instance instead of looking like the
+     * user cancelled it. Returns how many runs were told to stop.
+     */
+    public int interruptActiveRuns(String reason) {
+        String detail = reason == null || reason.isBlank() ? "the harness is shutting down" : reason.trim();
+        int interrupted = 0;
+        for (ActiveRun active : activeRuns.values()) {
+            active.interrupted.set(true);
+            active.cancel();
+            interrupted++;
+        }
+        if (interrupted > 0) {
+            System.out.println("Interrupting " + interrupted + " in-flight run(s): " + detail);
+        }
+        return interrupted;
     }
 
     /**
