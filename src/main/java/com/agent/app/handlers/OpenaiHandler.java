@@ -145,7 +145,7 @@ public class OpenaiHandler implements RouteHandler {
                     }
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
-                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, cause.getMessage()), keepAlive);
+                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, clientMessage(cause)), keepAlive);
                         return;
                     }
                     if (record.status == RunStatus.COMPLETED) {
@@ -184,7 +184,7 @@ public class OpenaiHandler implements RouteHandler {
                     }
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
-                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(null, cause.getMessage()), keepAlive);
+                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(null, clientMessage(cause)), keepAlive);
                         return;
                     }
                     responses.sendBody(ctx, HttpResponseStatus.OK, RunView.list(runs), keepAlive);
@@ -207,7 +207,7 @@ public class OpenaiHandler implements RouteHandler {
                     }
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
-                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, cause.getMessage()), keepAlive);
+                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, clientMessage(cause)), keepAlive);
                         return;
                     }
                     responses.sendBody(ctx, HttpResponseStatus.OK, RunView.detail(record), keepAlive);
@@ -251,7 +251,7 @@ public class OpenaiHandler implements RouteHandler {
                     }
                     if (err != null) {
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
-                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, cause.getMessage()), keepAlive);
+                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, clientMessage(cause)), keepAlive);
                         return;
                     }
                     responses.sendBody(ctx, HttpResponseStatus.OK, RunView.detail(record), keepAlive);
@@ -317,7 +317,7 @@ public class OpenaiHandler implements RouteHandler {
                         closeQuietly(subscriptionRef.get());
                         closeQuietly(deltaSubscriptionRef.get());
                         Throwable cause = err.getCause() != null ? err.getCause() : err;
-                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, cause.getMessage()), keepAlive);
+                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(runId, clientMessage(cause)), keepAlive);
                         return;
                     }
 
@@ -511,7 +511,7 @@ public class OpenaiHandler implements RouteHandler {
                         Integer retryAfter = cause instanceof CapacityException capacityEx
                                 ? capacityEx.retryAfterSeconds()
                                 : null;
-                        responses.sendBody(ctx, status, RunView.error(runId, cause.getMessage()), keepAlive, retryAfter);
+                        responses.sendBody(ctx, status, RunView.error(runId, clientMessage(cause)), keepAlive, retryAfter);
                         return;
                     }
                     responses.sendBody(ctx, HttpResponseStatus.OK, RunView.result(result), keepAlive);
@@ -519,9 +519,33 @@ public class OpenaiHandler implements RouteHandler {
         );
     }
 
+    /**
+     * What the caller is told about a failure. A 4xx is the caller's own mistake and its wording is
+     * the point; a 5xx is ours, and its message can carry a file path, a SQL fragment or a host name,
+     * so it is logged and replaced with one fixed sentence.
+     */
+    private String clientMessage(Throwable cause) {
+        if (cause == null) {
+            return "Internal server error";
+        }
+        HttpResponseStatus status = mapErrorStatus(cause);
+        // Only the 500 bucket is "we do not know what this was": a 502 from the model provider or a
+        // 503 carries a message that was written for a reader.
+        if (status == HttpResponseStatus.INTERNAL_SERVER_ERROR) {
+            System.err.println("Request failed (" + status.code() + "): " + cause);
+            return "Internal server error";
+        }
+        String message = cause.getMessage();
+        return message == null || message.isBlank() ? status.reasonPhrase() : message;
+    }
+
     private HttpResponseStatus mapErrorStatus(Throwable cause) {
         if (cause instanceof CapacityException) {
             return HttpResponseStatus.TOO_MANY_REQUESTS;
+        }
+        if (cause instanceof com.agent.app.services.ModelCallException) {
+            // The model provider is upstream of this service and its failure is the caller's to see.
+            return HttpResponseStatus.BAD_GATEWAY;
         }
         if (cause instanceof IllegalArgumentException) {
             return HttpResponseStatus.BAD_REQUEST;

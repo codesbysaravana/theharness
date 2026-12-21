@@ -83,7 +83,9 @@ class OpenaiHandlerTest {
             assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, res.status());
             JsonNode json = mapper.readTree(res.content().toString(CharsetUtil.UTF_8));
             assertFalse(json.path("run_id").asText().isBlank());
-            assertEquals("OpenAI timeout", json.path("error").asText());
+            // The run id is what lets the caller resume, so it survives; an unexpected internal
+            // failure does not get to put its own message in the answer.
+            assertEquals("Internal server error", json.path("error").asText());
         } finally {
             res.release();
         }
@@ -241,7 +243,7 @@ class OpenaiHandlerTest {
     }
 
     @Test
-    void corsAllowsPreflightAndBrowserRequests() throws Exception {
+    void corsAnswersAPreflightOnlyForAConfiguredOrigin() throws Exception {
         Router router = new Router();
         OpenaiHandler handler = new OpenaiHandler(new StubLLMService() {
             @Override
@@ -252,7 +254,7 @@ class OpenaiHandlerTest {
         router.addRoute(HttpMethod.GET, "/runs", handler::listRuns);
         router.addRoute(HttpMethod.POST, "/chat", handler);
 
-        EmbeddedChannel preflightChannel = new EmbeddedChannel(App.createCorsHandler(), new DispatcherHandler(router));
+        EmbeddedChannel preflightChannel = new EmbeddedChannel(App.createCorsHandler(List.of("http://localhost:5173")), new DispatcherHandler(router));
         FullHttpRequest preflightReq = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.OPTIONS, "/chat");
         preflightReq.headers().set(HttpHeaderNames.ORIGIN, "http://localhost:5173");
         preflightReq.headers().set(HttpHeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "POST");
@@ -261,13 +263,14 @@ class OpenaiHandlerTest {
         FullHttpResponse preflightRes = preflightChannel.readOutbound();
         try {
             assertEquals(HttpResponseStatus.OK, preflightRes.status());
-            assertEquals("*", preflightRes.headers().get(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN));
+            assertEquals("http://localhost:5173",
+                    preflightRes.headers().get(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN));
             assertTrue(preflightRes.headers().get(HttpHeaderNames.ACCESS_CONTROL_ALLOW_METHODS).contains("POST"));
         } finally {
             preflightRes.release();
         }
 
-        EmbeddedChannel getChannel = new EmbeddedChannel(App.createCorsHandler(), new DispatcherHandler(router));
+        EmbeddedChannel getChannel = new EmbeddedChannel(App.createCorsHandler(List.of("http://localhost:5173")), new DispatcherHandler(router));
         FullHttpRequest getReq = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/runs");
         getReq.headers().set(HttpHeaderNames.ORIGIN, "http://localhost:5173");
         getChannel.writeInbound(getReq);
@@ -275,7 +278,8 @@ class OpenaiHandlerTest {
         FullHttpResponse getRes = getChannel.readOutbound();
         try {
             assertEquals(HttpResponseStatus.OK, getRes.status());
-            assertEquals("*", getRes.headers().get(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN));
+            assertEquals("http://localhost:5173",
+                    getRes.headers().get(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN));
         } finally {
             getRes.release();
         }
