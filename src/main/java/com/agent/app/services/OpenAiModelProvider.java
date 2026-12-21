@@ -17,7 +17,13 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.DoubleSupplier;
 
@@ -34,6 +40,19 @@ public class OpenAiModelProvider implements ModelProvider {
     private static final long MAX_RETRY_AFTER_MS = 10_000L;
     private static final Set<Integer> RETRYABLE_STATUS_CODES = Set.of(429, 500, 502, 503);
 
+    /**
+     * Closes a stream that has gone quiet. A response header arriving is not the same as a response
+     * finishing: the HTTP timeout stops applying once the headers are in, so without this a server
+     * that opens a stream and then says nothing holds the run's virtual thread, and the run slot it
+     * sits in, until the process is restarted.
+     */
+    private static final ScheduledExecutorService STREAM_WATCHDOG =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "model-stream-watchdog");
+                thread.setDaemon(true);
+                return thread;
+            });
+
     private final ObjectMapper mapper = new ObjectMapper();
     private final HttpClient httpClient;
     private final String apiKey;
@@ -41,6 +60,7 @@ public class OpenAiModelProvider implements ModelProvider {
     private final String reasoningEffort;
     private final BackoffSleeper sleeper;
     private final DoubleSupplier jitterSource;
+    private final Duration streamIdleTimeout;
 
     public OpenAiModelProvider(HttpClient httpClient, String apiKey) {
         this(
@@ -49,7 +69,8 @@ public class OpenAiModelProvider implements ModelProvider {
                 Config.getModelName(),
                 Config.getReasoningEffort(),
                 Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble()
+                () -> ThreadLocalRandom.current().nextDouble(),
+                Config.getStreamIdleTimeout()
         );
     }
 
@@ -61,12 +82,28 @@ public class OpenAiModelProvider implements ModelProvider {
             BackoffSleeper sleeper,
             DoubleSupplier jitterSource
     ) {
+        this(httpClient, apiKey, modelName, reasoningEffort, sleeper, jitterSource, Config.getStreamIdleTimeout());
+    }
+
+    public OpenAiModelProvider(
+            HttpClient httpClient,
+            String apiKey,
+            String modelName,
+            String reasoningEffort,
+            BackoffSleeper sleeper,
+            DoubleSupplier jitterSource,
+            Duration streamIdleTimeout
+    ) {
         this.httpClient = httpClient;
         this.apiKey = apiKey;
         this.modelName = modelName;
         this.reasoningEffort = reasoningEffort;
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
         this.jitterSource = jitterSource != null ? jitterSource : () -> ThreadLocalRandom.current().nextDouble();
+        this.streamIdleTimeout = streamIdleTimeout != null && !streamIdleTimeout.isNegative()
+                && !streamIdleTimeout.isZero()
+                ? streamIdleTimeout
+                : Duration.ofSeconds(120);
     }
 
     @Override
@@ -121,7 +158,7 @@ public class OpenAiModelProvider implements ModelProvider {
 
         for (int attempt = 0; ; attempt++) {
             if (deadline != null && deadline.passed()) {
-                throw new RuntimeException(deadline.message());
+                throw new ModelCallException(deadline.message());
             }
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
@@ -131,14 +168,14 @@ public class OpenAiModelProvider implements ModelProvider {
             }
 
             if (!RETRYABLE_STATUS_CODES.contains(status) || attempt >= MAX_HTTP_RETRIES) {
-                throw new RuntimeException(
+                throw new ModelCallException(
                         "OpenAI API error (" + status + "): " + response.body()
                 );
             }
 
             long delayMs = computeBackoffMs(attempt, response);
             if (deadline != null && deadline.now().getAsLong() + delayMs >= deadline.epochMs()) {
-                throw new RuntimeException(deadline.message());
+                throw new ModelCallException(deadline.message());
             }
             HarnessMetrics.modelRetry(status);
             try {
@@ -175,7 +212,7 @@ public class OpenAiModelProvider implements ModelProvider {
 
         for (int attempt = 0; ; attempt++) {
             if (deadline != null && deadline.passed()) {
-                throw new RuntimeException(deadline.message());
+                throw new ModelCallException(deadline.message());
             }
             HttpResponse<InputStream> response = sendStreamingRequest(request);
             int status = response.statusCode();
@@ -191,11 +228,11 @@ public class OpenAiModelProvider implements ModelProvider {
                 errorBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             }
             if (!RETRYABLE_STATUS_CODES.contains(status) || attempt >= MAX_HTTP_RETRIES) {
-                throw new RuntimeException("OpenAI API error (" + status + "): " + errorBody);
+                throw new ModelCallException("OpenAI API error (" + status + "): " + errorBody);
             }
             long delayMs = computeBackoffMs(attempt, response);
             if (deadline != null && deadline.now().getAsLong() + delayMs >= deadline.epochMs()) {
-                throw new RuntimeException(deadline.message());
+                throw new ModelCallException(deadline.message());
             }
             HarnessMetrics.modelRetry(status);
             try {
@@ -218,22 +255,49 @@ public class OpenAiModelProvider implements ModelProvider {
         BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         StringBuilder data = new StringBuilder();
         JsonNode finished = null;
-        String line;
-        while ((line = reader.readLine()) != null) {
-            if (deadline != null && deadline.passed()) {
-                throw new RuntimeException(deadline.message());
+        AtomicBoolean stalled = new AtomicBoolean(false);
+        // One guard, re-armed on every line the server sends: it fires only when the stream has been
+        // silent for the whole idle window, which is what a half-open connection looks like.
+        AtomicReference<ScheduledFuture<?>> guard = new AtomicReference<>();
+        Runnable arm = () -> guard.set(STREAM_WATCHDOG.schedule(() -> {
+            stalled.set(true);
+            closeQuietly(in);
+        }, streamIdleTimeout.toMillis(), TimeUnit.MILLISECONDS));
+        arm.run();
+        try {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                ScheduledFuture<?> pending = guard.getAndSet(null);
+                if (pending != null) {
+                    pending.cancel(false);
+                }
+                arm.run();
+                if (deadline != null && deadline.passed()) {
+                    throw new ModelCallException(deadline.message());
+                }
+                if (line.isEmpty()) {
+                    JsonNode done = handleStreamEvent(data.toString(), sink);
+                    data.setLength(0);
+                    if (done != null) {
+                        finished = done;
+                    }
+                } else if (line.startsWith("data:")) {
+                    if (data.length() > 0) {
+                        data.append('\n');
+                    }
+                    data.append(line.substring(5).stripLeading());
+                }
             }
-            if (line.isEmpty()) {
-                JsonNode done = handleStreamEvent(data.toString(), sink);
-                data.setLength(0);
-                if (done != null) {
-                    finished = done;
-                }
-            } else if (line.startsWith("data:")) {
-                if (data.length() > 0) {
-                    data.append('\n');
-                }
-                data.append(line.substring(5).stripLeading());
+        } catch (IOException readFailure) {
+            if (stalled.get()) {
+                throw new ModelCallException("The model stream sent nothing for "
+                        + streamIdleTimeout.toSeconds() + "s, so the connection was closed and this run failed");
+            }
+            throw readFailure;
+        } finally {
+            ScheduledFuture<?> pending = guard.getAndSet(null);
+            if (pending != null) {
+                pending.cancel(false);
             }
         }
         if (data.length() > 0) {
@@ -243,7 +307,7 @@ public class OpenAiModelProvider implements ModelProvider {
             }
         }
         if (finished == null) {
-            throw new RuntimeException("The model stream ended without a completed response");
+            throw new ModelCallException("The model stream ended without a completed response");
         }
         return finished;
     }
@@ -260,9 +324,9 @@ public class OpenAiModelProvider implements ModelProvider {
             case "response.completed", "response.incomplete" -> {
                 return event.path("response");
             }
-            case "response.failed" -> throw new RuntimeException(
+            case "response.failed" -> throw new ModelCallException(
                     "OpenAI API error: " + event.path("response").path("error").path("message").asText("response failed"));
-            case "error" -> throw new RuntimeException(
+            case "error" -> throw new ModelCallException(
                     "OpenAI API error: " + event.path("message").asText(event.path("error").path("message").asText("stream error")));
             default -> { }
         }
@@ -282,6 +346,17 @@ public class OpenAiModelProvider implements ModelProvider {
             }
         }
         return jitteredMs;
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // The stream is being abandoned; a failure to close it changes nothing.
+        }
     }
 
     private static long parseRetryAfterMs(String headerValue) {

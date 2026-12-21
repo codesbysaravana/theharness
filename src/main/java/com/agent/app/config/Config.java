@@ -370,6 +370,36 @@ public class Config {
         return raw == null || raw.isBlank() || !"false".equalsIgnoreCase(raw.trim());
     }
 
+    /**
+     * How long a model stream may stay silent before the harness closes it and fails the run. The HTTP
+     * timeout stops applying once the response headers arrive, so this is the only thing standing
+     * between a half-open connection and a run that never ends.
+     */
+    public static java.time.Duration getStreamIdleTimeout() {
+        return java.time.Duration.ofSeconds(
+                parsePositiveLong("STREAM_IDLE_TIMEOUT_SECONDS", get("STREAM_IDLE_TIMEOUT_SECONDS"), 120L));
+    }
+
+    /**
+     * Browser origins allowed to call the API cross-origin. Empty by default: the console is served
+     * from the same origin as the API, so nothing legitimate needs CORS, and a wildcard would let any
+     * page a signed-in user visits read this API's answers.
+     */
+    public static java.util.List<String> getCorsAllowedOrigins() {
+        String raw = get("CORS_ALLOWED_ORIGINS");
+        java.util.List<String> origins = new java.util.ArrayList<>();
+        if (raw == null || raw.isBlank()) {
+            return origins;
+        }
+        for (String piece : raw.split(",")) {
+            String origin = piece.trim();
+            if (!origin.isEmpty()) {
+                origins.add(origin);
+            }
+        }
+        return origins;
+    }
+
     public static final String MODEL_PROVIDER_OPENAI = "openai";
     public static final String MODEL_PROVIDER_STUB = "stub";
 
