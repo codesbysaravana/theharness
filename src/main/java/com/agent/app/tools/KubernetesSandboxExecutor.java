@@ -154,6 +154,11 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
     private final ConcurrentHashMap<String, PodSlot> slots = new ConcurrentHashMap<>();
     private final ScheduledExecutorService reaperScheduler;
     private final Semaphore podPermits;
+    /**
+     * Collects the pod's startup phases off the run's own thread. The collection is two extra kubectl
+     * calls, and doing them inline would push the very startup window they measure.
+     */
+    private final java.util.concurrent.ExecutorService phaseCollector;
 
     public KubernetesSandboxExecutor() {
         this(
@@ -200,6 +205,11 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
         }
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.podPermits = new Semaphore(options.maxPods(), true);
+        this.phaseCollector = Executors.newFixedThreadPool(4, r -> {
+            Thread t = new Thread(r, "sandbox-startup-phases");
+            t.setDaemon(true);
+            return t;
+        });
 
         if (startBackgroundReaper) {
             long intervalMs = Math.max(1_000L, Math.min(10_000L, idleTtl.toMillis() / 2));
@@ -289,6 +299,7 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
                 }
 
                 String podName;
+                long createRequestedAt = clock.millis();
                 long podStart = System.nanoTime();
                 // A pod is ready in about 1.6 s warm and 20 s or more at a hundred concurrent runs.
                 // That gap is the point of this span.
@@ -309,6 +320,7 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
                 slot.podName = podName;
                 slot.ready = true;
                 readySink.accept(podName);
+                collectPhasesAsync(podName, createRequestedAt, request.onSandboxPhases());
                 return execInPod(podName, command, timeout, chunkSink, cancel);
             } finally {
                 slot.lock.unlock();
@@ -704,6 +716,99 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
             return Math.round(cores * 1000) + "m";
         } catch (NumberFormatException notANumber) {
             return value;
+        }
+    }
+
+    /**
+     * Reads the pod's own account of its startup - the timestamps on its conditions, its container
+     * status, and the events the scheduler and kubelet wrote for it - and hands the caller one JSON
+     * object of epoch milliseconds. It runs off the run's thread because it is two extra kubectl calls
+     * and the window it measures is the one the run is waiting on.
+     */
+    private void collectPhasesAsync(String podName, long requestedAt, Consumer<String> sink) {
+        if (phaseCollector == null) {
+            return;
+        }
+        phaseCollector.execute(() -> {
+            try {
+                sink.accept(podPhases(podName, requestedAt));
+            } catch (Exception e) {
+                System.err.println("Could not read sandbox startup phases for " + podName + ": " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * The startup phases of one pod, as epoch millis, from the cluster's own record of it:
+     * {@code requested_ms} (this harness asked for the pod), {@code created_ms} (the API server made
+     * it), {@code scheduled_ms} (a node accepted it), {@code pulling_ms} and {@code pulled_ms} (the
+     * image), {@code containers_created_ms} (the runtime made the container, which is after the
+     * kubelet mounted the workspace claim), {@code started_ms} (the container process started) and
+     * {@code ready_ms} (the pod's Ready condition flipped, which is when this harness stops waiting).
+     * A phase the cluster did not report is -1 rather than zero, so a missing event is never read as
+     * a free one.
+     */
+    String podPhases(String podName, long requestedAt) throws IOException, InterruptedException {
+        ExecutionResult pod = kubectl.runSimple(
+                List.of(options.kubectl(), "-n", options.namespace(), "get", "pod", podName, "-o",
+                        "jsonpath={.metadata.creationTimestamp}{\"|\"}"
+                                + "{.status.conditions[?(@.type==\"PodScheduled\")].lastTransitionTime}{\"|\"}"
+                                + "{.status.conditions[?(@.type==\"Ready\")].lastTransitionTime}{\"|\"}"
+                                + "{.status.containerStatuses[0].state.running.startedAt}"),
+                REAP_TIMEOUT
+        );
+        ExecutionResult events = kubectl.runSimple(
+                List.of(options.kubectl(), "-n", options.namespace(), "get", "events",
+                        "--field-selector", "involvedObject.name=" + podName, "-o",
+                        "jsonpath={range .items[*]}{.reason}{\"=\"}{.lastTimestamp}{\";\"}{end}"),
+                REAP_TIMEOUT
+        );
+        String[] fields = (pod.output() == null ? "" : pod.output()).split("\\|", -1);
+        long created = fields.length > 0 ? epochMillis(fields[0]) : -1L;
+        long scheduled = fields.length > 1 ? epochMillis(fields[1]) : -1L;
+        long ready = fields.length > 2 ? epochMillis(fields[2]) : -1L;
+        long started = fields.length > 3 ? epochMillis(fields[3]) : -1L;
+
+        java.util.Map<String, Long> eventTimes = new java.util.LinkedHashMap<>();
+        String rawEvents = events.output() == null ? "" : events.output();
+        for (String entry : rawEvents.split(";")) {
+            int eq = entry.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String reason = entry.substring(0, eq).trim();
+            long at = epochMillis(entry.substring(eq + 1));
+            if (at > 0L && !eventTimes.containsKey(reason)) {
+                eventTimes.put(reason, at);
+            }
+        }
+
+        StringBuilder json = new StringBuilder(384);
+        json.append('{')
+                .append("\"requested_ms\":").append(requestedAt)
+                .append(",\"created_ms\":").append(created)
+                .append(",\"scheduled_ms\":").append(scheduled)
+                .append(",\"pulling_ms\":").append(eventTimes.getOrDefault("Pulling", -1L))
+                .append(",\"pulled_ms\":").append(eventTimes.getOrDefault("Pulled", -1L))
+                .append(",\"containers_created_ms\":").append(eventTimes.getOrDefault("Created", -1L))
+                .append(",\"started_ms\":").append(started > 0L ? started : eventTimes.getOrDefault("Started", -1L))
+                .append(",\"ready_ms\":").append(ready)
+                .append(",\"events\":\"")
+                .append(rawEvents.replace("\\", "/").replace("\"", "'"))
+                .append("\"}");
+        return json.toString();
+    }
+
+    /** An RFC 3339 timestamp as epoch millis, or -1 when it is absent or unparseable. */
+    static long epochMillis(String timestamp) {
+        String value = timestamp == null ? "" : timestamp.trim();
+        if (value.isEmpty()) {
+            return -1L;
+        }
+        try {
+            return java.time.Instant.parse(value).toEpochMilli();
+        } catch (RuntimeException notATimestamp) {
+            return -1L;
         }
     }
 

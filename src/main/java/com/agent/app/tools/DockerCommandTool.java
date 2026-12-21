@@ -84,7 +84,8 @@ public final class DockerCommandTool {
                                 execution.onOutputChunk(),
                                 cancelControl,
                                 execution.onSandboxReady(),
-                                execution.onSlotWait()
+                                execution.onSlotWait(),
+                                execution.onSandboxPhases()
                         ));
                         if (result.cancelled()) {
                             return formatResult("Command cancelled", result.output());

@@ -267,7 +267,7 @@ class DockerSandboxExecutorTest {
         Thread t = new Thread(() -> {
             try {
                 waiter.set(executor.execute(new SandboxExecutor.Request("run-b", workspaces.ensureWorkspace("run-b"), "true", Duration.ofSeconds(5),
-                        chunk -> {}, SandboxExecutor.CancelControl.NONE, ref -> {}, waitedMs::addAndGet)));
+                        chunk -> {}, SandboxExecutor.CancelControl.NONE, ref -> {}, waitedMs::addAndGet, null)));
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -423,6 +423,7 @@ class DockerSandboxExecutorTest {
                     @Override public boolean isCancelled() { return cancelled.get(); }
                     @Override public void onCancel(Runnable hook) { cancelHook.set(hook); }
                 },
+                null,
                 null,
                 null
         ));

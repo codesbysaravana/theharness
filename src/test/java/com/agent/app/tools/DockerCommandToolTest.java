@@ -105,7 +105,7 @@ class DockerCommandToolTest {
         Tool.Context context = new Tool.Context(
                 "run-7",
                 workspaceRoot,
-                new Tool.Execution(chunk -> {}, hook -> {}, () -> false, reported::set, null)
+                new Tool.Execution(chunk -> {}, hook -> {}, () -> false, reported::set, null, null)
         );
 
         String output = tool.handler().apply(context, mapper.createObjectNode().put("command", "true"));

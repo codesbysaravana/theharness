@@ -70,6 +70,23 @@ final class TraceRecorder {
         );
     }
 
+    /**
+     * The sandbox pod's startup, split into the phases it actually spent its time in. One event per
+     * pod, carrying the timestamps the cluster reported for it, so the split sits on the run instead
+     * of in a log line someone has to line up by hand.
+     */
+    TraceEvent sandboxPhases(String phasesJson) {
+        return new TraceEvent(
+                clock.millis(),
+                "ev-sandbox-phases",
+                "sandbox",
+                2,
+                "sandbox startup phases",
+                phasesJson,
+                null, null, null, null, null, null, null
+        );
+    }
+
     /** The run ended badly, with the line the reader sees. */
     TraceEvent error(String label, String message) {
         return error(0, label, message);

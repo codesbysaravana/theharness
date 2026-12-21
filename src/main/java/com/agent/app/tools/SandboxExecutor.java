@@ -54,18 +54,25 @@ public interface SandboxExecutor extends AutoCloseable {
             Consumer<String> onOutputChunk,
             CancelControl cancelControl,
             Consumer<String> onSandboxReady,
-            LongConsumer onSlotWait
+            LongConsumer onSlotWait,
+            /**
+             * Called once per pod with a JSON object of epoch-millisecond timestamps for the phases of
+             * its startup, so a run's startup window can be split instead of only totalled. A backend
+             * that has nothing to report simply never reads it.
+             */
+            Consumer<String> onSandboxPhases
     ) {
         public Request {
             onOutputChunk = onOutputChunk != null ? onOutputChunk : chunk -> {};
             cancelControl = cancelControl != null ? cancelControl : CancelControl.NONE;
             onSandboxReady = onSandboxReady != null ? onSandboxReady : ref -> {};
             onSlotWait = onSlotWait != null ? onSlotWait : waitedMs -> {};
+            onSandboxPhases = onSandboxPhases != null ? onSandboxPhases : phases -> {};
         }
 
         /** A request that wants only the answer: no streaming, no cancel, no timing. */
         public static Request of(String runId, Path workspace, String command, Duration timeout) {
-            return new Request(runId, workspace, command, timeout, null, null, null, null);
+            return new Request(runId, workspace, command, timeout, null, null, null, null, null);
         }
     }
 

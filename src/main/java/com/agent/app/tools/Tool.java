@@ -93,10 +93,16 @@ public record Tool(
              * Called with the milliseconds a run spent waiting for a free container slot, so the
              * wait shows on the run instead of having to be inferred. Not called when it did not wait.
              */
-            java.util.function.LongConsumer onSlotWait
+            java.util.function.LongConsumer onSlotWait,
+            /**
+             * Called once with a JSON object of the sandbox's startup phases, for a backend that can
+             * see them (the Kubernetes one reads the pod's own conditions and events). Empty for a
+             * backend that cannot.
+             */
+            Consumer<String> onSandboxPhases
     ) {
         public static final Execution NONE = new Execution(
-                chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {});
+                chunk -> {}, hook -> {}, () -> false, ref -> {}, ms -> {}, phases -> {});
 
         public Execution {
             onOutputChunk = onOutputChunk != null ? onOutputChunk : chunk -> {};
@@ -104,6 +110,7 @@ public record Tool(
             isCancelled = isCancelled != null ? isCancelled : () -> false;
             onSandboxReady = onSandboxReady != null ? onSandboxReady : ref -> {};
             onSlotWait = onSlotWait != null ? onSlotWait : ms -> {};
+            onSandboxPhases = onSandboxPhases != null ? onSandboxPhases : phases -> {};
         }
     }
 }

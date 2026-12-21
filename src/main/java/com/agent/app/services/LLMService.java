@@ -1155,7 +1155,8 @@ public class LLMService {
                                     record.sandboxReadyAt = clock.millis();
                                 }
                             },
-                            waitedMs -> record.sandboxWaitMs += waitedMs
+                            waitedMs -> record.sandboxWaitMs += waitedMs,
+                            phases -> trace.emit(record, trace.sandboxPhases(phases), active.fencingToken)
                     )
             );
             String output = tool.handler().apply(context, args);
