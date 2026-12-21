@@ -88,6 +88,8 @@ serviceMonitor:
   enabled: true
   labels:
     release: kube-prometheus-stack
+  # The namespace that holds Prometheus. The metrics port is opened to this namespace only.
+  namespace: observability
 
 dashboard:
   enabled: true

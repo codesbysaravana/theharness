@@ -1,0 +1,25 @@
+{{- if .Values.serviceMonitor.enabled }}
+# Prometheus scrapes a pod by its IP, so the metrics port cannot be loopback-only while a
+# ServiceMonitor is on. This is the narrow version of "open": the API port stays reachable as it was,
+# and 9091 answers only inside the namespace that runs Prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: harness-metrics
+  labels:
+    {{- include "theharness.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 8082}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.serviceMonitor.namespace }}
+      ports:
+        - {protocol: TCP, port: 9091}
+{{- end }}

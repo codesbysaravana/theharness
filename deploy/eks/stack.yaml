@@ -39,7 +39,13 @@ spec:
           env:
             - {name: POSTGRES_DB, value: theharness}
             - {name: POSTGRES_USER, value: theharness}
-            - {name: POSTGRES_PASSWORD, value: theharness}
+            # Never a literal: deploy/eks/box-secret.sh generates one and keeps it in this secret,
+            # so the repository does not carry a working database credential.
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: theharness-pg
+                  key: password
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "theharness"]

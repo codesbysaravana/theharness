@@ -99,7 +99,10 @@ spec:
           env:
             - {name: SANDBOX_BACKEND, value: "{{ .Values.sandbox.backend }}"}
             - {name: AUTH_SERVICE_URL, value: "http://auth:8081"}
-            - {name: METRICS_BIND, value: "0.0.0.0"}
+            # Loopback unless a Prometheus in the cluster scrapes this pod, which it can only do on
+            # the pod IP. When it does, the NetworkPolicy beside this template is what keeps the
+            # port to the monitoring namespace alone.
+            - {name: METRICS_BIND, value: "{{ if .Values.serviceMonitor.enabled }}0.0.0.0{{ else }}127.0.0.1{{ end }}"}
             - {name: SANDBOX_WORKSPACE_DIR, value: /data/workspaces}
             - {name: CONVERSATIONS_DIR, value: /data/conversations}
             - {name: CLONE_CACHE_DIR, value: /data/cache/repos}

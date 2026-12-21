@@ -19,3 +19,19 @@ kubectl get namespace theharness >/dev/null 2>&1 || kubectl create namespace the
 kubectl -n theharness create secret generic theharness-env --from-env-file="$tmp" \
   --dry-run=client -o yaml | kubectl apply -f -
 echo "secret theharness-env holds $(wc -l < "$tmp") keys"
+
+# The in-cluster Postgres password is generated here, once, and kept in the cluster: the repository
+# never carries a working database credential. Re-running keeps the existing one, so a redeploy does
+# not lock the database away from a running harness.
+if ! kubectl -n theharness get secret theharness-pg >/dev/null 2>&1; then
+  pg_pw=$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)
+  kubectl -n theharness create secret generic theharness-pg --from-literal=password="$pg_pw"
+  echo "created secret theharness-pg with a generated password"
+  if ! grep -q '^DATABASE_URI=' "$ENV_FILE"; then
+    echo "DATABASE_URI is not in $ENV_FILE: add"
+    echo "  DATABASE_URI=postgres://theharness:$pg_pw@postgres.theharness.svc.cluster.local:5432/theharness"
+    echo "then run this script again so the harness reads it."
+  fi
+else
+  echo "secret theharness-pg already exists; keeping its password"
+fi
