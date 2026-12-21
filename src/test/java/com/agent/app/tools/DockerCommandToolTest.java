@@ -28,6 +28,29 @@ class DockerCommandToolTest {
     }
 
     @Test
+    void anOutOfMemoryKillSaysSoInsteadOfBareNumber(@TempDir Path workspaceRoot) {
+        WorkspaceManager workspaces = new WorkspaceManager(workspaceRoot);
+        SandboxExecutor killed = new SandboxExecutor() {
+            @Override
+            public ExecutionResult execute(SandboxExecutor.Request request) {
+                return new ExecutionResult(137, "Killed", false);
+            }
+
+            @Override public void release(String runId) {}
+            @Override public int sweepOrphans(Set<String> liveRunIds) { return 0; }
+        };
+
+        Tool tool = DockerCommandTool.create(spec(workspaceRoot), killed, workspaces, Duration.ofSeconds(30));
+        String output = tool.handler().apply(
+                new Tool.Context("run-oom"),
+                mapper.createObjectNode().put("command", "python build.py"));
+
+        assertTrue(output.contains("137"), output);
+        assertTrue(output.contains("out of memory"), output);
+        assertTrue(DockerCommandTool.isFailure(output), "a killed command is a failed tool call");
+    }
+
+    @Test
     void delegatesRunCommandWithWorkspaceAndFormatsOutput(@TempDir Path workspaceRoot) {
         AtomicReference<Path> seenWorkspace = new AtomicReference<>();
         AtomicReference<String> seenCommand = new AtomicReference<>();

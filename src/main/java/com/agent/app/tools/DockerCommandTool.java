@@ -93,7 +93,7 @@ public final class DockerCommandTool {
                         if (result.timedOut()) {
                             return formatResult("Command timed out after " + timeout.toSeconds() + "s", result.output());
                         }
-                        return formatResult("exit_code: " + result.exitCode(), result.output());
+                        return formatResult(describeExit(result.exitCode()), result.output());
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         return "Error: command execution interrupted";
@@ -103,6 +103,23 @@ public final class DockerCommandTool {
                 },
                 DockerCommandTool::isFailure
         );
+    }
+
+    /**
+     * An exit code that means something other than "your command returned this".
+     *
+     * <p>137 is what a kernel sends when it kills a process for using too much memory, and it is also
+     * what a container gets when it is stopped from outside: a bare number there reads like a bug in
+     * the command, and the fix is somewhere else entirely. Naming it saves the model, and whoever
+     * reads the trace, from guessing.
+     */
+    static String describeExit(int exitCode) {
+        return switch (exitCode) {
+            case 137 -> "exit_code: 137 (SIGKILL: the sandbox ran out of memory or the container was stopped)";
+            case 143 -> "exit_code: 143 (SIGTERM: the command was asked to stop)";
+            case 139 -> "exit_code: 139 (SIGSEGV: the command crashed the process)";
+            default -> "exit_code: " + exitCode;
+        };
     }
 
     /**
