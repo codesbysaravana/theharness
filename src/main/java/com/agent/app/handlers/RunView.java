@@ -41,6 +41,9 @@ final class RunView {
         if (run.finalResponse != null) {
             node.put("final_response", run.finalResponse);
         }
+        if (run.failure != null) {
+            node.set("failure", failure(run.failure));
+        }
         ArrayNode calls = node.putArray("current_tool_calls");
         if (run.currentToolCalls != null) {
             for (ToolCall call : run.currentToolCalls) {
@@ -71,6 +74,49 @@ final class RunView {
             items.add(summaryFields(run));
         }
         return root;
+    }
+
+    /**
+     * GET /errors: the caller's failed runs with the exception behind each one, newest first. It
+     * carries the same summary a list row does plus the failure, so the errors view does not have to
+     * fetch every run again to draw its rows.
+     */
+    static ObjectNode errors(List<RunRecord> runs) {
+        ObjectNode root = NODES.objectNode();
+        ArrayNode items = root.putArray("errors");
+        for (RunRecord run : runs) {
+            ObjectNode node = summaryFields(run);
+            if (run.conversationId != null) {
+                node.put("conversation_id", run.conversationId);
+            }
+            if (run.failure != null) {
+                node.set("failure", failure(run.failure));
+            }
+            items.add(node);
+        }
+        return root;
+    }
+
+    /** One failure, in the wire's spelling: snake_case, and no field a reader cannot use. */
+    private static ObjectNode failure(RunRecord.Failure failure) {
+        ObjectNode node = NODES.objectNode();
+        node.put("at", failure.at());
+        if (failure.kind() != null) {
+            node.put("kind", failure.kind());
+        }
+        if (failure.exception() != null) {
+            node.put("exception", failure.exception());
+        }
+        if (failure.message() != null) {
+            node.put("message", failure.message());
+        }
+        if (failure.stackTrace() != null) {
+            node.put("stack_trace", failure.stackTrace());
+        }
+        if (failure.step() != null) {
+            node.put("step", failure.step());
+        }
+        return node;
     }
 
     /** The answer to a run that was accepted but has not finished. */

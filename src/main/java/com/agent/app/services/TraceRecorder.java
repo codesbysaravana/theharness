@@ -105,6 +105,32 @@ final class TraceRecorder {
         );
     }
 
+    /**
+     * The run died. The event carries the exception's class and the boundary it came from, so the
+     * timeline says what broke as well as that something did; the frames themselves stay on the run.
+     */
+    TraceEvent failure(int stepNumber, RunRecord.Failure failure) {
+        String thrown = failure != null && failure.exception() != null ? failure.exception() : "unknown";
+        return new TraceEvent(
+                clock.millis(),
+                "ev-failure-" + stepNumber,
+                "error",
+                0,
+                "run failed: " + simpleName(thrown),
+                (failure != null && failure.kind() != null ? failure.kind() + " - " : "") + thrown,
+                null, null, null, null, null, null,
+                failure != null ? failure.message() : null
+        );
+    }
+
+    private static String simpleName(String className) {
+        if (className == null || className.isBlank()) {
+            return "unknown";
+        }
+        int dot = className.lastIndexOf('.');
+        return dot >= 0 ? className.substring(dot + 1) : className;
+    }
+
     /** One tool call, re-emitted as it goes from pending to running to finished. */
     TraceEvent tool(ToolCall call, Long latencyMs) {
         return new TraceEvent(

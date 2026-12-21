@@ -8,6 +8,7 @@ import com.agent.app.conversations.ConversationService;
 import com.agent.app.conversations.ConversationStore;
 import com.agent.app.conversations.InMemoryConversationStore;
 import com.agent.app.conversations.Turn;
+import com.agent.app.runs.Failures;
 import com.agent.app.runs.FencedRunException;
 import com.agent.app.runs.InMemoryRunStore;
 import com.agent.app.runs.LeaseConflictException;
@@ -614,6 +615,50 @@ public class LLMService {
         return runStore.listRecent(userId, limit);
     }
 
+    /** The caller's runs that failed, newest first: what the errors view reads. */
+    public List<RunRecord> listFailures(String userId, Integer limit) {
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
+        }
+        return runStore.listRecentFailures(userId, limit);
+    }
+
+    public CompletableFuture<List<RunRecord>> listFailuresAsync(String userId, Integer limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return listFailures(userId, limit);
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, VIRTUAL_EXECUTOR);
+    }
+
+    /**
+     * Puts a failure on a run from outside the run's own worker: a request that broke on its way out
+     * of the API, or a run another instance stopped. Only the first failure is kept, because a run
+     * has one reason it died and a second one would overwrite the cause with a symptom.
+     */
+    public void noteFailure(String runId, Throwable cause) {
+        if (runId == null || runId.isBlank() || cause == null) {
+            return;
+        }
+        try {
+            runStore.load(runId).ifPresent(record -> {
+                if (record.failure != null) {
+                    return;
+                }
+                record.failure = Failures.of(cause, Failures.kindOf(cause), record.step, clock.millis());
+                if (record.error == null || record.error.isBlank()) {
+                    record.error = cause.getMessage();
+                }
+                trace.emit(record, trace.failure(record.step, record.failure), 0L);
+                runStore.saveSystem(record);
+            });
+        } catch (RuntimeException ignored) {
+            // The caller is already reporting a failure; failing to note it must not replace that.
+        }
+    }
+
     public RunRecord cancelRun(String runId, String userId) {
         RunRecord existing = getRun(runId, userId);
         if (isFinished(existing)) {
@@ -958,11 +1003,12 @@ public class LLMService {
             }
             record.status = RunStatus.FAILED;
             record.error = e.getMessage();
+            record.failure = Failures.of(e, null, record.step + 1, clock.millis());
             record.endedAt = clock.millis();
             recordFinish(HarnessMetrics.OUTCOME_FAILED, record);
             releaseSandbox(record);
             checkpointWorkspaceQuietly(record, fencingToken);
-            trace.emit(record, trace.error(record.step + 1, "run failed", e.getMessage()), fencingToken);
+            trace.emit(record, trace.failure(record.step + 1, record.failure), fencingToken);
             trace.save(record, fencingToken);
             recordTurnOutcome(record);
             throw e;

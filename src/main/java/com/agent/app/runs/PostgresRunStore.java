@@ -41,6 +41,7 @@ public class PostgresRunStore implements RunStore {
 
     private static final TypeReference<List<ToolCall>> TOOL_CALL_LIST_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<List<String>>> DETAIL_LIST_TYPE = new TypeReference<>() {};
+    private static final TypeReference<RunRecord.Failure> FAILURE_TYPE = new TypeReference<>() {};
 
     private static final String READ_EPOCH_FLOOR_SQL = "SELECT writer_epoch FROM runs WHERE run_id = ?";
 
@@ -72,12 +73,12 @@ public class PostgresRunStore implements RunStore {
             INSERT INTO runs (
                 run_id, user_id, conversation_id, turn_id, status, step,
                 last_response_id, container_id, current_tool_calls, prompt,
-                final_response, error, total_tokens, next_seq, next_rev, writer_epoch,
+                final_response, error, failure, total_tokens, next_seq, next_rev, writer_epoch,
                 started_at, admitted_at, sandbox_ready_at, sandbox_wait_ms,
                 queue_wait_ms, first_model_call_at, first_model_token_at, first_tool_call_at,
                 last_heartbeat_at, ended_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::jsonb, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (run_id) DO UPDATE
                 SET user_id = EXCLUDED.user_id,
                     conversation_id = EXCLUDED.conversation_id,
@@ -90,6 +91,7 @@ public class PostgresRunStore implements RunStore {
                     prompt = EXCLUDED.prompt,
                     final_response = EXCLUDED.final_response,
                     error = EXCLUDED.error,
+                    failure = EXCLUDED.failure,
                     total_tokens = EXCLUDED.total_tokens,
                     next_rev = runs.next_rev + 1,
                     writer_epoch = EXCLUDED.writer_epoch,
@@ -156,7 +158,7 @@ public class PostgresRunStore implements RunStore {
     private static final String RUN_COLUMNS = """
             run_id, user_id, conversation_id, turn_id, status, step,
             last_response_id, container_id, current_tool_calls, prompt,
-            final_response, error, total_tokens, started_at, admitted_at,
+            final_response, error, failure, total_tokens, started_at, admitted_at,
             sandbox_ready_at, sandbox_wait_ms, queue_wait_ms,
             first_model_call_at, first_model_token_at, first_tool_call_at, last_heartbeat_at, ended_at
             """;
@@ -197,6 +199,18 @@ public class PostgresRunStore implements RunStore {
 
     private static final String LIST_USER_RUNS_LIMIT_SQL =
             LIST_USER_RUNS_SQL + " LIMIT ?";
+
+    private static final String LIST_FAILED_RUNS_SQL =
+            "SELECT " + RUN_COLUMNS + " FROM runs WHERE status = 'FAILED'"
+                    + " ORDER BY last_heartbeat_at DESC, started_at DESC, run_id ASC";
+
+    private static final String LIST_FAILED_USER_RUNS_SQL =
+            "SELECT " + RUN_COLUMNS + " FROM runs WHERE status = 'FAILED' AND user_id = ?"
+                    + " ORDER BY last_heartbeat_at DESC, started_at DESC, run_id ASC";
+
+    private static final String LIST_FAILED_RUNS_LIMIT_SQL = LIST_FAILED_RUNS_SQL + " LIMIT ?";
+
+    private static final String LIST_FAILED_USER_RUNS_LIMIT_SQL = LIST_FAILED_USER_RUNS_SQL + " LIMIT ?";
 
     private static final ScheduledExecutorService LEASE_RENEWER = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "run-lease-renewer");
@@ -659,6 +673,39 @@ public class PostgresRunStore implements RunStore {
         }
     }
 
+    @Override
+    public List<RunRecord> listRecentFailures(String userId, Integer limit) {
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
+        }
+        String sql;
+        if (userId != null) {
+            sql = limit != null ? LIST_FAILED_USER_RUNS_LIMIT_SQL : LIST_FAILED_USER_RUNS_SQL;
+        } else {
+            sql = limit != null ? LIST_FAILED_RUNS_LIMIT_SQL : LIST_FAILED_RUNS_SQL;
+        }
+
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            int idx = 1;
+            if (userId != null) {
+                ps.setString(idx++, userId);
+            }
+            if (limit != null) {
+                ps.setInt(idx, limit);
+            }
+            List<RunRecord> rows = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rows.add(mapRunRow(rs));
+                }
+            }
+            return rows;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to list failed run records", e);
+        }
+    }
+
     private long saveWithEpoch(Connection conn, RunRecord record, long writerEpoch, long now) throws SQLException {
         String toolCallsJson = writeJson(record.currentToolCalls == null ? List.of() : record.currentToolCalls);
         long cursor;
@@ -676,6 +723,7 @@ public class PostgresRunStore implements RunStore {
             ps.setString(i++, record.prompt != null ? record.prompt : "");
             setNullableString(ps, i++, record.finalResponse);
             setNullableString(ps, i++, record.error);
+            setNullableString(ps, i++, record.failure == null ? null : writeJson(record.failure));
             ps.setInt(i++, record.totalTokens);
             ps.setLong(i++, writerEpoch);
             ps.setLong(i++, record.startedAt);
@@ -829,6 +877,10 @@ public class PostgresRunStore implements RunStore {
         rec.prompt = rs.getString("prompt");
         rec.finalResponse = rs.getString("final_response");
         rec.error = rs.getString("error");
+        String failureJson = rs.getString("failure");
+        rec.failure = (failureJson == null || failureJson.isBlank())
+                ? null
+                : readJson(failureJson, FAILURE_TYPE);
         rec.totalTokens = rs.getInt("total_tokens");
         rec.startedAt = rs.getLong("started_at");
         rec.admittedAt = rs.getLong("admitted_at");

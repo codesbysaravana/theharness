@@ -192,6 +192,31 @@ public class OpenaiHandler implements RouteHandler {
         );
     }
 
+    /** GET /errors: the caller's failed runs, with the exception that ended each one. */
+    public void listFailures(ChannelHandlerContext ctx, FullHttpRequest req) {
+        boolean keepAlive = HttpUtil.isKeepAlive(req);
+        Integer limit;
+        try {
+            limit = parseLimitParam(req);
+        } catch (IllegalArgumentException e) {
+            responses.sendBody(ctx, HttpResponseStatus.BAD_REQUEST, RunView.error(null, e.getMessage()), keepAlive);
+            return;
+        }
+        llmService.listFailuresAsync(callerUserId(ctx), limit).whenComplete((runs, err) ->
+                ctx.executor().execute(() -> {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
+                    if (err != null) {
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        responses.sendBody(ctx, mapErrorStatus(cause), RunView.error(null, clientMessage(cause)), keepAlive);
+                        return;
+                    }
+                    responses.sendBody(ctx, HttpResponseStatus.OK, RunView.errors(runs), keepAlive);
+                })
+        );
+    }
+
     public void cancelRun(ChannelHandlerContext ctx, FullHttpRequest req) {
         boolean keepAlive = HttpUtil.isKeepAlive(req);
         String runId = extractRunId(ctx, req);
@@ -511,6 +536,9 @@ public class OpenaiHandler implements RouteHandler {
                         Integer retryAfter = cause instanceof CapacityException capacityEx
                                 ? capacityEx.retryAfterSeconds()
                                 : (status == HttpResponseStatus.SERVICE_UNAVAILABLE ? 5 : null);
+                        // The caller still gets one fixed sentence, and the run keeps the exception:
+                        // the detail belongs on the owner's authenticated view, not in the response.
+                        llmService.noteFailure(runId, cause);
                         responses.sendBody(ctx, status, RunView.error(runId, clientMessage(cause)), keepAlive, retryAfter);
                         return;
                     }

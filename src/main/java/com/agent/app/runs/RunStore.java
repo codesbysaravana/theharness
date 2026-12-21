@@ -133,6 +133,27 @@ public interface RunStore {
         return recent;
     }
 
+    /**
+     * The newest runs that failed, the caller's own when {@code userId} is given, and no more than
+     * {@code limit} of them (a null limit means all). The errors view reads this; a store with a
+     * table behind it answers it without reading every run ever made.
+     */
+    default List<RunRecord> listRecentFailures(String userId, Integer limit) {
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
+        }
+        List<RunRecord> failures = new ArrayList<>();
+        for (RunRecord record : listRecent(userId, null)) {
+            if (record.status == RunStatus.FAILED || record.failure != null) {
+                failures.add(record);
+                if (limit != null && failures.size() >= limit) {
+                    break;
+                }
+            }
+        }
+        return failures;
+    }
+
     default RunLock acquireLock(String runId) {
         return () -> {};
     }

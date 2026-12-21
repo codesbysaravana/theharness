@@ -21,6 +21,27 @@ public class RunRecord {
     ) {}
 
     /**
+     * Why a run stopped working, with the exception that caused it. The run's {@code error} is the
+     * sentence a reader sees; this is the machine detail behind it, kept on the run rather than only
+     * in the process log, so a page can show the class, the message and the frames of the throw.
+     *
+     * @param at         epoch millis when the failure was recorded
+     * @param kind       the boundary that broke: model, sandbox, tool, store, lease, admission, internal
+     * @param exception  the thrown class, fully qualified
+     * @param message    its message, which may be null (an NPE carries none)
+     * @param stackTrace the formatted stack trace, causes included
+     * @param step       the step the run was on
+     */
+    public record Failure(
+            long at,
+            String kind,
+            String exception,
+            String message,
+            String stackTrace,
+            Integer step
+    ) {}
+
+    /**
      * One line of a run's timeline. {@code ts} is epoch millis from the harness clock at the moment the
      * event was made, so a run record on its own can say when each step happened. The event ids only
      * ever carried {@link System#nanoTime()}, which is not a wall clock.
@@ -78,6 +99,8 @@ public class RunRecord {
     public String prompt;
     public String finalResponse;
     public String error;
+    /** Why the run failed, when it did. Null on a run that finished or is still going. */
+    public Failure failure;
     public long startedAt;
     /**
      * When the harness accepted the run, before any model call. The gap between this and
@@ -133,6 +156,7 @@ public class RunRecord {
         copy.prompt = prompt;
         copy.finalResponse = finalResponse;
         copy.error = error;
+        copy.failure = failure;
         copy.startedAt = startedAt;
         copy.admittedAt = admittedAt;
         copy.sandboxReadyAt = sandboxReadyAt;
