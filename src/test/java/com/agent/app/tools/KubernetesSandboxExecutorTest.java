@@ -76,6 +76,13 @@ class KubernetesSandboxExecutorTest {
                     applies.incrementAndGet();
                     phase = "Pending";
                     return new ExecutionResult(0, "pod/created", false);
+                case "create":
+                    if (!"NotFound".equals(phase)) {
+                        return new ExecutionResult(1, "Error from server (AlreadyExists): pods \"x\" already exists", false);
+                    }
+                    applies.incrementAndGet();
+                    phase = "Pending";
+                    return new ExecutionResult(0, "pod/created", false);
                 case "wait":
                     phase = "Running";
                     return new ExecutionResult("0".equals(waitExit) ? 0 : 1, "", false);

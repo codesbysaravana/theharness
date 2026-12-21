@@ -153,6 +153,15 @@ public class Config {
      * Where prebuilt sandbox image tarballs live. {@code sandbox/build.sh --save} writes them here, and
      * the harness loads one when the image is missing instead of building it again.
      */
+    /**
+     * The CPU a sandbox pod requests, separate from the CPU it may use. A request is what the
+     * scheduler reserves; at four hundred concurrent runs a request equal to the limit reserves the
+     * whole cluster and pods wait for capacity instead of starting. Empty means "same as SANDBOX_CPUS".
+     */
+    public static String getSandboxCpuRequest() {
+        return get("SANDBOX_CPU_REQUEST");
+    }
+
     public static java.nio.file.Path getSandboxImageStore() {
         String configured = get("SANDBOX_IMAGE_STORE");
         if (configured != null && !configured.isBlank()) {

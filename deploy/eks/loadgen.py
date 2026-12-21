@@ -80,6 +80,13 @@ def main():
                     if last and last.get("status") in TERMINAL:
                         break
                 time.sleep(0.5)
+            # The sandbox startup phases are collected on a side thread once the pod is ready, so the
+            # event can land just after the run reaches a terminal state. One more read picks it up.
+            time.sleep(0.5)
+            c, r, _ = call("GET", base + "/runs/" + run_id, None, token)
+            if c == 200:
+                try: last = json.loads(r)
+                except Exception: pass
             rec["final"] = last
             rec["done_ms"] = round((time.time() - (time.time() - post_ms)) * 0)  # placeholder, replaced below
         results[i] = rec

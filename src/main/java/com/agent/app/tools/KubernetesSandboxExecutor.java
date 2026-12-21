@@ -500,34 +500,50 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
         String podName = podNameFor(runId);
         String subPath = workspaceSubPath(workspace);
 
-        ExecutionResult phase = kubectl.runSimple(
-                List.of(options.kubectl(), "-n", options.namespace(), "get", "pod", podName,
-                        "-o", "jsonpath={.status.phase}"),
-                SETUP_TIMEOUT
-        );
-        if (phase.exitCode() == 0 && !phase.timedOut()) {
-            String status = phase.output() == null ? "" : phase.output().trim();
-            if ("Running".equalsIgnoreCase(status)) {
-                return new PodReady(podName, requestedAt, requestedAt, clock.millis());
-            }
-            // Pending, Failed, Succeeded or anything else: it cannot run a command, so replace it.
-            deletePod(podName);
-        }
-
+        // One process, not two: a create that comes back AlreadyExists is the adoption path, because
+        // the pod's name is derived from the run id. The old shape spent a `get` on every run just to
+        // find out that the pod did not exist yet, which at four hundred concurrent runs is four
+        // hundred extra processes and round trips on the API server for no information.
         Path manifest = Files.createTempFile("sandbox-pod-", ".yaml");
         long appliedAt;
+        boolean adopted;
         try {
             Files.writeString(manifest, podManifest(podName, runId, subPath), StandardCharsets.UTF_8);
             ExecutionResult created = kubectl.runSimple(
-                    List.of(options.kubectl(), "-n", options.namespace(), "apply", "-f", manifest.toString()),
+                    List.of(options.kubectl(), "-n", options.namespace(), "create", "-f", manifest.toString()),
                     SETUP_TIMEOUT
             );
             appliedAt = clock.millis();
-            if (created.timedOut() || created.exitCode() != 0) {
-                throw new IOException("Failed to create sandbox pod: " + oneLine(created.output()));
+            if (created.timedOut()) {
+                throw new IOException("Timed out creating sandbox pod " + podName);
+            }
+            String detail = created.output() == null ? "" : created.output();
+            adopted = created.exitCode() != 0 && detail.contains("AlreadyExists");
+            if (created.exitCode() != 0 && !adopted) {
+                throw new IOException("Failed to create sandbox pod: " + oneLine(detail));
             }
         } finally {
             Files.deleteIfExists(manifest);
+        }
+
+        if (adopted) {
+            // The pod already existed: this is a warm slot or a pod a previous harness left behind.
+            // One read says which. A pod that can run is adopted as it is; a dead one is replaced,
+            // which is the same thing the old pre-check did, just only when there is something to
+            // check instead of on every run.
+            ExecutionResult phase = kubectl.runSimple(
+                    List.of(options.kubectl(), "-n", options.namespace(), "get", "pod", podName,
+                            "-o", "jsonpath={.status.phase}"),
+                    SETUP_TIMEOUT
+            );
+            String status = phase.output() == null ? "" : phase.output().trim();
+            if ("Running".equalsIgnoreCase(status)) {
+                return new PodReady(podName, requestedAt, appliedAt, clock.millis());
+            }
+            if (!"Pending".equalsIgnoreCase(status)) {
+                deletePod(podName);
+                return ensurePod(runId, workspace, requestedAt);
+            }
         }
 
         ExecutionResult ready = kubectl.runSimple(
@@ -544,8 +560,11 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
                             "-o", "jsonpath={.status.conditions[*].message}"),
                     REAP_TIMEOUT
             );
+            // An adopted pod that never came ready is a leftover, not this run's work: replace it so
+            // the next attempt starts clean.
             deletePod(podName);
             throw new IOException("Sandbox pod " + podName + " did not become ready"
+                    + (adopted ? " (adopted an existing pod)" : "")
                     + (detail.isEmpty() ? "" : ": " + detail)
                     + (describe.output() == null || describe.output().isBlank() ? "" : " (" + oneLine(describe.output()) + ")"));
         }
@@ -623,7 +642,10 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
         }
         yaml.append("      resources:\n")
                 .append("        requests:\n")
-                .append("          cpu: \"").append(cpuQuantity(spec.cpus())).append("\"\n")
+                // What the scheduler reserves is not what the sandbox may use: a request equal to the
+                // limit reserves the whole cluster at four hundred concurrent runs, and the pods queue
+                // for capacity instead of starting. The limit stays where it was.
+                .append("          cpu: \"").append(cpuQuantity(requestedCpu())).append("\"\n")
                 .append("          memory: \"").append(memoryQuantity(spec.memory())).append("\"\n")
                 .append("        limits:\n")
                 .append("          cpu: \"").append(cpuQuantity(spec.cpus())).append("\"\n")
@@ -866,6 +888,12 @@ public final class KubernetesSandboxExecutor implements SandboxExecutor {
         } catch (RuntimeException notATimestamp) {
             return -1L;
         }
+    }
+
+    /** The CPU request for a sandbox pod: SANDBOX_CPU_REQUEST when set, otherwise SANDBOX_CPUS. */
+    private String requestedCpu() {
+        String configured = Config.getSandboxCpuRequest();
+        return configured == null || configured.isBlank() ? spec.cpus() : configured.trim();
     }
 
     private ExecutionResult execInPod(
