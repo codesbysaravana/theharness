@@ -31,6 +31,7 @@ spec:
             - {name: POSTGRES_DB, value: theharness}
             - {name: POSTGRES_USER, value: theharness}
             - {name: POSTGRES_PASSWORD, value: theharness}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
           args: ["-c", "max_connections=300"]
           readinessProbe:
             exec: {command: ["pg_isready", "-U", "theharness"]}

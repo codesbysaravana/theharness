@@ -28,6 +28,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods/status"]
     verbs: ["get", "watch"]
+  # The pod's startup phases come from the events the scheduler and the kubelet wrote for it: when it
+  # was scheduled, when the image pull started and finished, when the container was created and
+  # started. Reading them needs events, which is a different resource than the pod.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
