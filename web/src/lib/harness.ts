@@ -5,7 +5,7 @@ export { signIn, signUp, signOut, useAuth, restoreSession, authorizedFetch, isAu
 
 export type RunStatus = 'IN_PROGRESS' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'INTERRUPTED' | 'CANCELLED';
 export type ToolCallStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';
-export type TraceKind = 'step' | 'request' | 'tool' | 'stdout' | 'message' | 'error';
+export type TraceKind = 'step' | 'request' | 'tool' | 'stdout' | 'message' | 'error' | 'sandbox';
 
 export interface ToolCall {
   callId: string;
@@ -17,6 +17,8 @@ export interface ToolCall {
 
 export interface TraceEvent {
   id: string;
+  /** Epoch millis from the harness clock when the event was made. */
+  ts?: number;
   kind: TraceKind;
   depth: number;
   label: string;
@@ -28,6 +30,19 @@ export interface TraceEvent {
   tokensOut?: number;
   status?: ToolCallStatus;
   error?: string;
+}
+
+/**
+ * Why a run stopped: the thrown class, its message and its frames. The run's `error` is the sentence
+ * a reader sees; this is the machine detail behind it.
+ */
+export interface Failure {
+  at: number;
+  kind?: string;
+  exception?: string;
+  message?: string;
+  stackTrace?: string;
+  step?: number;
 }
 
 export interface Run {
@@ -45,6 +60,7 @@ export interface Run {
   events: TraceEvent[];
   finalResponse?: string;
   error?: string;
+  failure?: Failure;
   hasInterruptedTool?: boolean;
 }
 
@@ -69,6 +85,15 @@ export interface RunSummary {
 export const MAX_TOOL_STEPS = 12;
 export const SERVER = ':8082';
 
+interface BackendFailure {
+  at: number;
+  kind?: string;
+  exception?: string;
+  message?: string;
+  stack_trace?: string;
+  step?: number;
+}
+
 interface BackendRunSummary {
   run_id: string;
   user_id?: string;
@@ -81,6 +106,7 @@ interface BackendRunSummary {
   started_at?: number;
   ended_at?: number;
   tokens?: number;
+  failure?: BackendFailure;
 }
 
 interface BackendTraceEvent {
@@ -110,6 +136,15 @@ interface BackendToolCall {
 
 interface BackendRunDetail extends BackendRunSummary {
   last_response_id?: string;
+  admitted_at?: number;
+  sandbox_ready_at?: number;
+  startup_ms?: number;
+  total_ms?: number;
+  first_model_call_at?: number;
+  first_model_token_at?: number;
+  first_tool_call_at?: number;
+  sandbox_wait_ms?: number;
+  queue_wait_ms?: number;
   final_response?: string;
   current_tool_calls?: BackendToolCall[];
   events?: BackendTraceEvent[];
@@ -135,6 +170,7 @@ function mapTraceEvent(ev: BackendTraceEvent, model: string): TraceEvent {
     ev.cost_usd ?? (ev.tokens_in !== undefined || ev.tokens_out !== undefined ? costOf(model, ev.tokens_in, ev.tokens_out) : undefined);
   return {
     id: ev.id,
+    ts: ev.ts,
     kind: ev.kind,
     depth: ev.depth,
     label: ev.label,
@@ -153,6 +189,18 @@ function mapTraceEvent(ev: BackendTraceEvent, model: string): TraceEvent {
  * The model a run actually called, read off its own trace. The console used to print a constant here,
  * which is a lie as soon as MODEL_NAME is set: the first request event carries the model that was used.
  */
+function mapFailure(failure: BackendFailure | undefined): Failure | undefined {
+  if (!failure) return undefined;
+  return {
+    at: failure.at,
+    kind: failure.kind,
+    exception: failure.exception,
+    message: failure.message,
+    stackTrace: failure.stack_trace,
+    step: failure.step
+  };
+}
+
 function modelOf(events: BackendTraceEvent[]): string {
   const first = events.find((e) => e.kind === 'request' && e.meta && !e.meta.startsWith('previous_response_id'));
   return first?.meta ?? '';
@@ -211,7 +259,40 @@ function mapRunDetail(data: BackendRunDetail): Run {
     events,
     finalResponse: data.final_response,
     error: data.error,
+    failure: mapFailure(data.failure),
     hasInterruptedTool: (data.current_tool_calls ?? []).some((tc) => tc.status === 'RUNNING')
+  };
+}
+
+/** The timing figures a run keeps for itself, which the trace view reads instead of re-deriving. */
+export interface RunTiming {
+  admittedAt?: number;
+  sandboxReadyAt?: number;
+  startupMs?: number;
+  totalMs?: number;
+  firstModelCallAt?: number;
+  firstModelTokenAt?: number;
+  firstToolCallAt?: number;
+  sandboxWaitMs?: number;
+  queueWaitMs?: number;
+}
+
+export async function getRunTiming(runId: string): Promise<RunTiming> {
+  const res = await authorizedFetch(`/api/runs/${encodeURIComponent(runId)}`);
+  if (!res.ok) {
+    return {};
+  }
+  const data = (await res.json()) as BackendRunDetail;
+  return {
+    admittedAt: data.admitted_at,
+    sandboxReadyAt: data.sandbox_ready_at,
+    startupMs: data.startup_ms,
+    totalMs: data.total_ms,
+    firstModelCallAt: data.first_model_call_at,
+    firstModelTokenAt: data.first_model_token_at,
+    firstToolCallAt: data.first_tool_call_at,
+    sandboxWaitMs: data.sandbox_wait_ms,
+    queueWaitMs: data.queue_wait_ms
   };
 }
 
@@ -244,6 +325,35 @@ export async function listRuns(limit = 100): Promise<RunSummary[]> {
       error: r.error
     };
   });
+}
+
+/** A failed run, as the errors view reads it: the summary row plus the exception behind it. */
+export interface FailedRun {
+  runId: string;
+  title: string;
+  status: RunStatus;
+  startedAt: number;
+  endedAt?: number;
+  error?: string;
+  failure?: Failure;
+}
+
+export async function listFailures(limit = 50): Promise<FailedRun[]> {
+  const res = await authorizedFetch(`/api/errors?limit=${encodeURIComponent(String(limit))}`);
+  if (!res.ok) {
+    throw new Error(`Failed to load failures (${res.status}).`);
+  }
+  const data = (await res.json()) as { errors?: BackendRunSummary[] };
+  const rows = Array.isArray(data.errors) ? data.errors : [];
+  return rows.map((row) => ({
+    runId: row.run_id,
+    title: titleFromPrompt(row.prompt, row.run_id),
+    status: row.status,
+    startedAt: row.started_at ?? Date.now(),
+    endedAt: row.ended_at,
+    error: row.error,
+    failure: mapFailure(row.failure)
+  }));
 }
 
 export async function getRun(runId: string): Promise<Run | null> {

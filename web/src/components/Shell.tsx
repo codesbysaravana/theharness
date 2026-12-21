@@ -100,6 +100,7 @@ export default function Shell() {
         <nav className="nav">
           <NavLink to="/conversations">Conversations</NavLink>
           <NavLink to="/runs">Runs</NavLink>
+          <NavLink to="/trace">Trace</NavLink>
         </nav>
 
         <div className="topbar__right">

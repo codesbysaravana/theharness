@@ -5,6 +5,7 @@ import Shell from './components/Shell';
 import ConversationPage from './pages/ConversationPage';
 import ConversationsPage from './pages/ConversationsPage';
 import RunPage from './pages/RunPage';
+import TracePage from './pages/TracePage';
 import RunsPage from './pages/RunsPage';
 import NotFoundPage from './pages/NotFoundPage';
 import SignInPage from './pages/SignInPage';
@@ -33,6 +34,7 @@ export default function App() {
           <Route path="conversations/:conversationId" element={<ConversationPage />} />
           <Route path="runs" element={<RunsPage />} />
           <Route path="runs/:runId" element={<RunPage />} />
+          <Route path="trace" element={<TracePage />} />
           <Route path="*" element={<NotFoundPage />} />
         </Route>
         <Route path="signin" element={<SignInPage />} />
