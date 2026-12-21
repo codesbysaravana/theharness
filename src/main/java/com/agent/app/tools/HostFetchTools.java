@@ -178,6 +178,10 @@ public final class HostFetchTools {
 
             if (isRedirect(response.status())) {
                 String location = response.location();
+                // The redirect body is never read, so it is released here: a stream left open holds
+                // its pooled connection, and a run that follows a chain of redirects would leak one
+                // connection per hop until the client pool is empty.
+                closeQuietly(response.body());
                 if (location == null || location.isBlank()) {
                     return "Error: " + uri + " answered HTTP " + response.status() + " without a location";
                 }
@@ -196,6 +200,7 @@ public final class HostFetchTools {
             }
 
             if (response.status() < 200 || response.status() >= 300) {
+                closeQuietly(response.body());
                 return "Error: " + uri + " answered HTTP " + response.status();
             }
 
@@ -410,6 +415,17 @@ public final class HostFetchTools {
             }
         }
         return hosts;
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // The caller has already decided what to answer; a close failure cannot change it.
+        }
     }
 
     private static boolean isRedirect(int status) {

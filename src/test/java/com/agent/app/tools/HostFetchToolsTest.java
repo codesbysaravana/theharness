@@ -305,6 +305,45 @@ class HostFetchToolsTest {
     }
 
     /** Answers in the order it was given, and records every URL it was asked for. */
+    @Test
+    void aRedirectReleasesTheResponseBodyItDoesNotRead() {
+        TrackingStream redirectBody = new TrackingStream("");
+        FakeFetcher fetcher = new FakeFetcher(
+                new HostFetchTools.FetchResponse(302, "https://github.com/other", "", redirectBody),
+                new HostFetchTools.FetchResponse(200, null, "text/plain", stream("arrived")));
+
+        String output = HostFetchTools.handleFetch(ALLOWED, fetcher, args("url", "https://github.com/o/n"));
+
+        assertTrue(output.startsWith("status: 200"), output);
+        assertTrue(redirectBody.closed, "the redirect's body is closed instead of left holding a connection");
+    }
+
+    @Test
+    void anErrorStatusReleasesTheResponseBodyItDoesNotRead() {
+        TrackingStream errorBody = new TrackingStream("not found");
+        FakeFetcher fetcher = new FakeFetcher(
+                new HostFetchTools.FetchResponse(404, null, "text/plain", errorBody));
+
+        String output = HostFetchTools.handleFetch(ALLOWED, fetcher, args("url", "https://github.com/o/n"));
+
+        assertTrue(output.contains("answered HTTP 404"), output);
+        assertTrue(errorBody.closed, "an error body is closed instead of left holding a connection");
+    }
+
+    /** A body that records whether it was closed, which is the whole point of the leak test. */
+    private static final class TrackingStream extends ByteArrayInputStream {
+        private volatile boolean closed;
+
+        TrackingStream(String text) {
+            super(text.getBytes(StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
     private static final class FakeFetcher implements HostFetchTools.Fetcher {
         private final List<HostFetchTools.FetchResponse> responses;
         private final List<URI> requested = new ArrayList<>();
