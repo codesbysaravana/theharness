@@ -30,6 +30,7 @@ Read from the environment first, then from a `.env` at the repo root.
 | `CLONE_CACHE_DIR` | `~/.cache/theharness/repos` | One bare mirror per repository `git_clone` has fetched |
 | `CLONE_CACHE_TTL_SECONDS` | `300` | How long a mirror serves clones before it asks the remote again |
 | `CLONE_CACHE_ENABLED` | `true` | `false` clones every repository straight from the remote |
+| `CLONE_CACHE_MAX_BYTES` | `2147483648` | Disk the mirrors may take before the least recently used one is dropped, files and all |
 | `SANDBOX_MEMORY` | `1g` | `--memory` and `--memory-swap` |
 | `SANDBOX_CPUS` | `1.0` | `--cpus` |
 | `SANDBOX_PIDS_LIMIT` | `256` | `--pids-limit` |

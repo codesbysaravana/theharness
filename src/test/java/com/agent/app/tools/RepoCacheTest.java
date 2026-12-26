@@ -63,6 +63,8 @@ class RepoCacheTest {
         final List<List<String>> commands = new ArrayList<>();
         boolean mirrorCloneWorks = true;
         boolean fetchWorks = true;
+        /** Bytes of packfile each mirror gets, so a test can fill a weight budget on purpose. */
+        long bytesPerMirror = 0;
 
         @Override
         public ExecutionResult run(List<String> command, Duration timeout) {
@@ -74,6 +76,9 @@ class RepoCacheTest {
                 Path mirror = Path.of(command.get(command.size() - 1));
                 try {
                     Files.createDirectories(mirror.resolve("refs"));
+                    if (bytesPerMirror > 0) {
+                        Files.write(mirror.resolve("objects.pack"), new byte[(int) bytesPerMirror]);
+                    }
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
@@ -111,6 +116,61 @@ class RepoCacheTest {
         assertEquals(0, git.fetches(), "a fresh mirror is not refreshed again");
         assertEquals(List.of("git", "-c", "credential.helper=", "clone", "--mirror", "--quiet", "--", URL, first.toString()),
                 git.commands.get(0));
+    }
+
+    @Test
+    void aSecondLookupIsAHitAndDoesNotCloneAgain() throws Exception {
+        FakeGit git = new FakeGit();
+        RepoCache cache = new RepoCache(tempDir.resolve("cache"), Duration.ofMinutes(5), new MutableClock(), git);
+
+        Path first = cache.ensure(URL);
+        Path second = cache.ensure(URL);
+
+        assertEquals(first, second, "a hit hands back the same mirror");
+        assertEquals(1, git.mirrorClones(), "the repository is cloned into a mirror once");
+        assertEquals(0, git.fetches(), "a hit does not even ask the remote");
+        assertEquals(1, cache.stats().missCount(), "the first lookup was a miss");
+        assertEquals(1, cache.stats().hitCount(), "the second lookup was a hit");
+        assertEquals(0.5, cache.stats().hitRate(), 1e-9);
+        assertEquals(1, cache.entryCount());
+    }
+
+    @Test
+    void theWeightBudgetDropsTheColdestMirrorAndTakesItsFilesWithIt() throws Exception {
+        FakeGit git = new FakeGit();
+        git.bytesPerMirror = 600;
+        RepoCache cache = new RepoCache(tempDir.resolve("cache"), Duration.ofMinutes(5), new MutableClock(), git, 1_000);
+
+        Path first = cache.ensure("https://github.com/owner/first");
+        Path second = cache.ensure("https://github.com/owner/second");
+
+        assertTrue(Files.isDirectory(second), "the mirror this clone asked for is served");
+        assertFalse(Files.exists(first), "the mirror that had to go is deleted from the disk");
+        assertEquals(1, cache.evictionCount(), "one mirror was dropped to stay inside the budget");
+        assertEquals(1, cache.entryCount());
+        assertTrue(cache.weightBytes() <= 1_000, "held bytes " + cache.weightBytes() + " stay inside the budget");
+
+        assertEquals(second, cache.ensure("https://github.com/owner/second"));
+        assertEquals(2, git.mirrorClones(), "a mirror still in the cache is not cloned again");
+
+        Path rebuilt = cache.ensure("https://github.com/owner/first");
+        assertEquals(3, git.mirrorClones(), "a dropped mirror is built again from the remote");
+        assertTrue(Files.isDirectory(rebuilt));
+        assertFalse(Files.exists(second), "and the one it replaces goes the same way");
+    }
+
+    @Test
+    void aMirrorBiggerThanTheWholeBudgetIsServedButNotCached() throws Exception {
+        FakeGit git = new FakeGit();
+        git.bytesPerMirror = 5_000;
+        RepoCache cache = new RepoCache(tempDir.resolve("cache"), Duration.ofMinutes(5), new MutableClock(), git, 1_000);
+
+        Path mirror = cache.ensure(URL);
+
+        assertTrue(Files.isDirectory(mirror), "the clone that asked for it still gets its mirror");
+        assertEquals(0, cache.entryCount(), "it is not kept, because keeping it would evict it on the spot");
+        assertEquals(0, cache.evictionCount());
+        assertEquals(0, cache.weightBytes());
     }
 
     @Test

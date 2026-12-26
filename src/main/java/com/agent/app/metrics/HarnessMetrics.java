@@ -2,8 +2,13 @@ package com.agent.app.metrics;
 
 import java.time.Duration;
 import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
@@ -47,6 +52,19 @@ public final class HarnessMetrics {
     public static final String REDIS_PUBLISH_FAILURES = "harness.redis.publish.failures";
     /** Every HTTP request, tagged by method, route template and status. */
     public static final String HTTP_REQUESTS = "http.server.requests";
+
+    /** Clone mirror cache lookups answered without cloning. */
+    public static final String REPO_CACHE_HITS = "harness.repo.cache.hits";
+    /** Clone mirror cache lookups that had to build or refresh a mirror. */
+    public static final String REPO_CACHE_MISSES = "harness.repo.cache.misses";
+    /** Mirrors dropped to stay inside the disk budget. */
+    public static final String REPO_CACHE_EVICTIONS = "harness.repo.cache.evictions";
+    /** Hits divided by lookups, as a fraction. */
+    public static final String REPO_CACHE_HIT_RATE = "harness.repo.cache.hit.rate";
+    /** Bytes of mirror the cache is holding right now. */
+    public static final String REPO_CACHE_WEIGHT = "harness.repo.cache.weight.bytes";
+    /** Mirrors the cache is holding right now. */
+    public static final String REPO_CACHE_ENTRIES = "harness.repo.cache.entries";
 
     /** The outcome tag values, kept in step with {@code RunStatus} where they overlap. */
     public static final String OUTCOME_COMPLETED = "completed";
@@ -133,6 +151,36 @@ public final class HarnessMetrics {
                 .tag("reason", reason != null ? reason : "unknown")
                 .register(Metrics.globalRegistry)
                 .increment();
+    }
+
+    /**
+     * The clone mirror cache, read from the cache itself: Caffeine counts the hits and misses, and the
+     * cache counts the mirrors it drops, because the budget is enforced before a mirror goes in rather
+     * than by Caffeine's own eviction.
+     */
+    public static void bindRepoCache(
+            Supplier<CacheStats> stats, LongSupplier evictions, LongSupplier weightBytes, LongSupplier entryCount) {
+        FunctionCounter.builder(REPO_CACHE_HITS, stats, s -> s.get().hitCount())
+                .description("Clone mirror cache lookups answered from a mirror already held")
+                .register(Metrics.globalRegistry);
+        FunctionCounter.builder(REPO_CACHE_MISSES, stats, s -> s.get().missCount())
+                .description("Clone mirror cache lookups that had to build or refresh a mirror")
+                .register(Metrics.globalRegistry);
+        FunctionCounter.builder(REPO_CACHE_EVICTIONS, evictions, supplier -> supplier.getAsLong())
+                .description("Mirrors dropped to stay inside the disk budget")
+                .register(Metrics.globalRegistry);
+        Gauge.builder(REPO_CACHE_HIT_RATE, stats, s -> s.get().hitRate())
+                .description("Share of clone mirror cache lookups answered from a mirror already held")
+                .strongReference(true)
+                .register(Metrics.globalRegistry);
+        Gauge.builder(REPO_CACHE_WEIGHT, weightBytes, supplier -> (double) supplier.getAsLong())
+                .description("Bytes of clone mirror held on disk")
+                .strongReference(true)
+                .register(Metrics.globalRegistry);
+        Gauge.builder(REPO_CACHE_ENTRIES, entryCount, supplier -> (double) supplier.getAsLong())
+                .description("Clone mirrors held right now")
+                .strongReference(true)
+                .register(Metrics.globalRegistry);
     }
 
     /**

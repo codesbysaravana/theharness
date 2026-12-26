@@ -20,6 +20,9 @@ import com.agent.app.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -166,6 +169,23 @@ class HarnessMetricsTest {
                 .tag("status", "404")
                 .timer()
                 .count());
+    }
+
+    @Test
+    void theCloneMirrorCacheReadsOutOnTheSameEndpointAsEverythingElse() {
+        Cache<String, String> mirrors = Caffeine.newBuilder().recordStats().build();
+        mirrors.put("a", "a");
+        mirrors.getIfPresent("a");
+        mirrors.getIfPresent("b");
+
+        HarnessMetrics.bindRepoCache(mirrors::stats, () -> 1L, () -> 4096L, () -> 2L);
+
+        assertEquals(1.0, registry.get(HarnessMetrics.REPO_CACHE_HITS).functionCounter().count());
+        assertEquals(1.0, registry.get(HarnessMetrics.REPO_CACHE_MISSES).functionCounter().count());
+        assertEquals(1.0, registry.get(HarnessMetrics.REPO_CACHE_EVICTIONS).functionCounter().count());
+        assertEquals(0.5, registry.get(HarnessMetrics.REPO_CACHE_HIT_RATE).gauge().value(), 1e-9);
+        assertEquals(4096.0, registry.get(HarnessMetrics.REPO_CACHE_WEIGHT).gauge().value(), 1e-9);
+        assertEquals(2.0, registry.get(HarnessMetrics.REPO_CACHE_ENTRIES).gauge().value(), 1e-9);
     }
 
     @Test

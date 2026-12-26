@@ -1,6 +1,7 @@
 package com.agent.app.tools;
 
 import com.agent.app.config.Config;
+import com.agent.app.metrics.HarnessMetrics;
 import com.agent.app.tools.SandboxExecutor.ExecutionResult;
 import com.agent.app.workspace.WorkspaceManager;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -77,8 +78,12 @@ public final class HostFetchTools {
                         Config.getCloneCacheDir(),
                         Duration.ofSeconds(Config.getCloneCacheTtlSeconds()),
                         Clock.systemUTC(),
-                        HostFetchTools::runGit)
+                        HostFetchTools::runGit,
+                        Config.getCloneCacheMaxBytes())
                 : null;
+        if (cache != null) {
+            HarnessMetrics.bindRepoCache(cache::stats, cache::evictionCount, cache::weightBytes, cache::entryCount);
+        }
         return createAll(Config.getFetchAllowedHosts(), HostFetchTools::fetchOverHttp, HostFetchTools::runGit, workspaces, cache);
     }
 

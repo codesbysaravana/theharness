@@ -200,6 +200,14 @@ public class Config {
         return getPositiveInt("CLONE_CACHE_TTL_SECONDS", 300);
     }
 
+    /**
+     * How much disk the mirror cache may take before the least recently used mirror is dropped. Mirrors
+     * differ by orders of magnitude, so the cache is bounded by bytes rather than by how many it holds.
+     */
+    public static long getCloneCacheMaxBytes() {
+        return getPositiveLong("CLONE_CACHE_MAX_BYTES", 2L * 1024 * 1024 * 1024);
+    }
+
     /** {@code false} clones every repository straight from the remote, as before the cache existed. */
     public static boolean isCloneCacheEnabled() {
         return !"false".equalsIgnoreCase(getOrDefault("CLONE_CACHE_ENABLED", "true"));
@@ -803,6 +811,22 @@ public class Config {
 
     private static int getPositiveInt(String key, int fallback) {
         return parsePositiveInt(key, get(key), fallback);
+    }
+
+    private static long getPositiveLong(String key, long fallback) {
+        String value = get(key);
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        try {
+            long parsed = Long.parseLong(value.trim());
+            if (parsed < 1) {
+                throw new IllegalStateException(key + " must be at least 1, got: " + parsed);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(key + " must be a whole number, got: " + value);
+        }
     }
 
     private static String getOrDefault(String key, String fallback) {
