@@ -56,12 +56,15 @@ final class RepoCache {
     /** One mirror per repository and ref. */
     record Key(String url, String ref) {}
 
+    /** A mirror and the bytes it takes, kept together so the cache's weight never has to re-measure it. */
+    record Mirror(Path path, long bytes) {}
+
     private final Path dir;
     private final Duration ttl;
     private final Clock clock;
     private final HostFetchTools.CommandRunner git;
     private final long maxWeightBytes;
-    private final Cache<Key, Path> mirrors;
+    private final Cache<Key, Mirror> mirrors;
     private final AtomicLong heldBytes = new AtomicLong();
     private final LongAdder evictions = new LongAdder();
     private final ConcurrentHashMap<Path, ReentrantLock> locks = new ConcurrentHashMap<>();
@@ -82,7 +85,7 @@ final class RepoCache {
         // this call is about to read.
         this.mirrors = Caffeine.newBuilder()
                 .maximumWeight(this.maxWeightBytes)
-                .weigher((Key key, Path mirror) -> (int) Math.min(sizeOnDisk(mirror), (long) Integer.MAX_VALUE))
+                .weigher((Key key, Mirror mirror) -> (int) Math.min(mirror.bytes(), (long) Integer.MAX_VALUE))
                 .recordStats()
                 .build();
     }
@@ -109,9 +112,9 @@ final class RepoCache {
         Key key = new Key(normalise(url), ref == null || ref.isBlank() ? HEAD : ref.trim());
         Path mirror = dir.resolve(keyFor(key) + ".git");
 
-        Path cached = mirrors.getIfPresent(key);
-        if (cached != null && isFresh(cached)) {
-            return cached;
+        Mirror cached = mirrors.getIfPresent(key);
+        if (cached != null && isFresh(cached.path())) {
+            return cached.path();
         }
 
         ReentrantLock lock = locks.computeIfAbsent(mirror, key2 -> new ReentrantLock());
@@ -172,23 +175,28 @@ final class RepoCache {
      */
     private synchronized void admit(Key key, Path mirror) {
         long bytes = sizeOnDisk(mirror);
+        Mirror previous = mirrors.policy().getIfPresentQuietly(key);
+        if (previous != null) {
+            // A refreshed mirror replaces its own entry: give the old bytes back before taking the new.
+            mirrors.invalidate(key);
+            heldBytes.addAndGet(-previous.bytes());
+        }
         if (bytes > maxWeightBytes) {
             return;
         }
         var eviction = mirrors.policy().eviction();
         while (heldBytes.get() + bytes > maxWeightBytes && eviction.isPresent()) {
-            Map<Key, Path> coldest = eviction.get().coldest(1);
+            Map<Key, Mirror> coldest = eviction.get().coldest(1);
             if (coldest.isEmpty()) {
                 break;
             }
-            Map.Entry<Key, Path> victim = coldest.entrySet().iterator().next();
-            long victimBytes = sizeOnDisk(victim.getValue());
+            Map.Entry<Key, Mirror> victim = coldest.entrySet().iterator().next();
             mirrors.invalidate(victim.getKey());
-            heldBytes.addAndGet(-victimBytes);
+            heldBytes.addAndGet(-victim.getValue().bytes());
             evictions.increment();
-            deleteQuietly(victim.getValue());
+            deleteQuietly(victim.getValue().path());
         }
-        mirrors.put(key, mirror);
+        mirrors.put(key, new Mirror(mirror, bytes));
         heldBytes.addAndGet(bytes);
     }
 

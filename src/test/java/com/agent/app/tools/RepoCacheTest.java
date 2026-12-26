@@ -160,6 +160,23 @@ class RepoCacheTest {
     }
 
     @Test
+    void aRefreshDoesNotCountTheSameMirrorTwice() throws Exception {
+        FakeGit git = new FakeGit();
+        git.bytesPerMirror = 600;
+        MutableClock clock = new MutableClock();
+        RepoCache cache = new RepoCache(tempDir.resolve("cache"), Duration.ofMinutes(5), clock, git, 1_000);
+
+        Path mirror = cache.ensure(URL);
+        clock.advance(Duration.ofMinutes(6));
+        assertEquals(mirror, cache.ensure(URL));
+
+        assertEquals(1, git.fetches(), "the refresh did ask the remote");
+        assertEquals(1, cache.entryCount(), "the mirror replaced its own entry rather than adding one");
+        assertEquals(RepoCache.sizeOnDisk(mirror), cache.weightBytes(), "its bytes are counted once");
+        assertEquals(0, cache.evictionCount(), "and nothing had to be dropped to make room for it");
+    }
+
+    @Test
     void aMirrorBiggerThanTheWholeBudgetIsServedButNotCached() throws Exception {
         FakeGit git = new FakeGit();
         git.bytesPerMirror = 5_000;
